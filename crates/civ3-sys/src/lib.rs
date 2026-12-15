@@ -26,6 +26,7 @@ pub mod control_art;
 pub mod combat_speed;
 pub mod controls;
 pub mod cursor;
+pub mod directplay;
 pub mod hooks;
 pub mod layout;
 pub mod lit_orders;

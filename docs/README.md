@@ -15,4 +15,4 @@
 - [Native audio design](native-audio-design.md): lock-free audio engine and `sound.dll` shim design.
 - [Audio hooks](audio-hooks.md): Miles/DirectSound hook contracts.
 - [Audio troubleshooting](audio-troubleshooting.md): diagnosing native audio issues.
-- [DirectPlay](directplay.md): DirectPlay 8 packaging and registration for LAN/Direct IP multiplayer.
+- [DirectPlay](wow64-windows.md#multiplayer-directplay-in-every-install): DirectPlay 8 packaging and registration for LAN/Direct IP multiplayer.

@@ -1,0 +1,118 @@
+# Missing DirectPlay 8 notice shown over the title menu on WineWoW64onWindows
+# when DirectPlay 8 is not registered (menu::panel format, drawn by
+# `civ3_bridge::directplay`).
+
+[styles.heading]
+face = "Lucida Sans"
+height = 16
+weight = 700
+color = [40, 28, 8]
+
+[styles.subheading]
+face = "Lucida Sans"
+height = 13
+weight = 700
+color = [40, 28, 8]
+
+[styles.label]
+face = "Lucida Sans"
+height = 13
+color = [32, 24, 8]
+
+[styles.caption]
+face = "Lucida Sans"
+height = 11
+color = [72, 60, 36]
+
+[styles.button]
+face = "Lucida Sans"
+height = 12
+color = [40, 30, 12]
+selected_color = [0, 0, 0]
+
+[art.cover]
+image = "Art/PopUpandMenuBackground.pcx"
+rect = [0, 0, 1023, 327]
+keyed = false
+border = [99, 98, 79]
+
+[art.button]
+image = "Art/PlayerSetup/CustomLeadButton.pcx"
+rect = [1, 1, 196, 90]
+keyed = false
+border = [104, 88, 60]
+
+[art.button_hover]
+image = "Art/PlayerSetup/CustomLeadButton.pcx"
+rect = [198, 1, 196, 90]
+keyed = false
+border = [104, 88, 60]
+
+[panels.directplay_missing]
+size = [704, 380]
+anchor = "top-left"
+
+[[panels.directplay_missing.items]]
+image = "cover"
+at = [0, 0]
+size = [704, 380]
+
+[[panels.directplay_missing.items]]
+text = "DirectPlay 8 is not installed"
+style = "heading"
+at = [30, 24]
+
+[[panels.directplay_missing.items]]
+text = "Civilization III requires Microsoft DirectPlay 8 for every multiplayer"
+style = "label"
+at = [30, 62]
+
+[[panels.directplay_missing.items]]
+text = "mode (Internet, LAN, Hotseat, and Play by E-mail)."
+style = "label"
+at = [30, 84]
+
+[[panels.directplay_missing.items]]
+text = "DirectPlay 8 is not registered in Windows' 32-bit registry view, so"
+style = "label"
+at = [30, 118]
+
+[[panels.directplay_missing.items]]
+text = "opening Multiplayer under WineWoW64 would fail or crash."
+style = "label"
+at = [30, 140]
+
+[[panels.directplay_missing.items]]
+text = "How to enable DirectPlay 8:"
+style = "subheading"
+at = [30, 178]
+
+[[panels.directplay_missing.items]]
+text = "1. Re-run install-windows.ps1 as Administrator to register the"
+style = "label"
+at = [30, 204]
+
+[[panels.directplay_missing.items]]
+text = "   bundled Microsoft DirectPlay DLLs automatically, or"
+style = "label"
+at = [30, 226]
+
+[[panels.directplay_missing.items]]
+text = "2. Open Windows Features -> Legacy Components -> DirectPlay."
+style = "label"
+at = [30, 254]
+
+[[panels.directplay_missing.items]]
+text = "Press Escape, Enter, or Close to return to the title menu."
+style = "caption"
+at = [30, 294]
+
+[[panels.directplay_missing.items]]
+choice = "dialog.action"
+value = "close"
+at = [524, 326]
+size = [150, 32]
+text = "Close"
+style = "button"
+normal = "button"
+hover = "button_hover"

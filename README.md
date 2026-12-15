@@ -21,7 +21,7 @@ A GPU-driven replacement renderer and native audio engine for Civilization III: 
 ## Broken
 
 - ⚠️ Steam multiplayer (LAN works)
-- ⚠️ Windows detecting that you are missing the DirectPlay library (if multiplayer works without Civ3Renderer it will work with it)
+- ⚠️ Non-admin Windows installs without Windows' DirectPlay feature enabled cannot open Multiplayer until DirectPlay 8 is registered (admin installs register the bundled DirectPlay DLLs automatically, and Civ3Renderer shows a notice if it is missing)
 
 ## Wishlist (all very close to done)
 

@@ -32,6 +32,7 @@ pub mod city_labels;
 pub mod city_screen;
 pub mod city_site;
 pub mod cursor;
+pub mod directplay;
 pub mod district_art;
 pub mod districts;
 pub mod async_popups;

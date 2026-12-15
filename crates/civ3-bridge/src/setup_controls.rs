@@ -7,6 +7,8 @@ use civ3_sys::controls::{Control, ControlKind, TitleLayout};
 /// The title menu's row that opens Preferences (in every language: the
 /// rows are the game's, in its order).
 pub const PREFERENCES_ROW: u64 = 7;
+/// The title menu's row that opens Multiplayer.
+pub const MULTIPLAYER_ROW: u64 = 8;
 
 fn row_id(row: u64) -> u64 {
     (0x9F_86C0u64 << 32) | 0x6000_0000 | row
@@ -15,6 +17,11 @@ fn row_id(row: u64) -> u64 {
 /// The Preferences row among [`title`]'s controls, where it is drawn.
 pub fn preferences(controls: &[Control]) -> Option<[i32; 4]> {
     controls.iter().find(|c| c.id == row_id(PREFERENCES_ROW)).map(|c| c.rect)
+}
+
+/// The Multiplayer row among [`title`]'s controls, where it is drawn.
+pub fn multiplayer(controls: &[Control]) -> Option<[i32; 4]> {
+    controls.iter().find(|c| c.id == row_id(MULTIPLAYER_ROW)).map(|c| c.rect)
 }
 
 pub fn title(frame: &Frame, layout: TitleLayout, mut text_width: impl FnMut(&TextRun) -> i32) -> Vec<Control> {
@@ -75,6 +82,9 @@ mod tests {
         assert_eq!(labels[PREFERENCES_ROW as usize], "Preferences");
         assert_eq!(preferences(&controls), Some([648, 442 + 7 * 38, 107, 38]));
         assert_eq!(preferences(&[]), None);
+        assert_eq!(labels[MULTIPLAYER_ROW as usize], "Multiplayer");
+        assert_eq!(multiplayer(&controls), Some([648, 442 + 8 * 38, 107, 38]));
+        assert_eq!(multiplayer(&[]), None);
         assert_eq!(title(&model.shown_frame(), layout, |_| 87).len(), 10);
         assert_eq!(title(&frame, TitleLayout { first: 0, ..layout }, |_| 87).len(), 11);
         assert!(title(&Frame::default(), layout, |_| 87).is_empty());

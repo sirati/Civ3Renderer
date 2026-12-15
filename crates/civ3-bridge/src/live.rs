@@ -709,6 +709,8 @@ fn publish(
     prefs.launched(fullscreen);
     civ3_sys::combat_speed::set_speed_quarters((prefs.settings().animation.effective_combat_speed() * 4.0) as u8);
     let mut published_prefs: (Vec<menu::panel::Draw>, Option<viewer_settings::Settings>, Option<scene::SettingsPreview>) = (Vec::new(), None, None);
+    let mut directplay = crate::directplay::DirectPlayGuard::new();
+    let mut published_directplay: Vec<menu::panel::Draw> = Vec::new();
     // The open popup's canvas and where it is anchored (`scene::Interface::popup_anchor`).
     let mut popup_anchor_state: Option<(u32, Option<scene::PopupAnchor>)> = None;
     // (The last main panel published, for its log line.)
@@ -1148,8 +1150,9 @@ fn publish(
         {
             preview_input = Some((std::time::Instant::now(), selection_before_ui, ui.clone()));
         }
-        // What our preferences tabs take does not reach the game.
+        // What our preferences tabs or missing-DirectPlay notice take does not reach the game.
         let inputs = prefs.route(inputs, input.viewport);
+        let inputs = directplay.route(inputs, input.viewport);
         presenter.forward_log();
         mark(&mut profile, "preview+input", &mut t);
         let snapshot = if in_game { snapshot(&game) } else { Err(Civ3Error::NoGame) };
@@ -1205,8 +1208,9 @@ fn publish(
         // Combat timing receives committed values; draft-only settings never project here.
         civ3_sys::combat_speed::set_speed_quarters((prefs.settings().animation.effective_combat_speed() * 4.0) as u8);
         let prefs_draws = prefs.draws(&fonts);
+        let directplay_draws = directplay.draws(&fonts);
         mark(&mut profile, "controls: prefs", &mut t);
-        let prefs_changed = published_prefs.0 != prefs_draws || published_prefs.1.as_ref() != Some(prefs.settings()) || published_prefs.2 != prefs.settings_preview();
+        let prefs_changed = published_prefs.0 != prefs_draws || published_prefs.1.as_ref() != Some(prefs.settings()) || published_prefs.2 != prefs.settings_preview() || published_directplay != directplay_draws;
         let texts = if ui.is_some() { Vec::new() } else { trace::recent_texts() };
         // What can be clicked (for the viewer's button snapping): our own
         // title menu's buttons, else the game's controls.
@@ -1236,17 +1240,25 @@ fn publish(
                 label_env.text_width(&font, &run.text)
             }));
         }
+        let title_mp_target = (matches!(shown, Shown::Title(_)) && modal.is_none() && !prefs.is_open())
+            .then(|| native_title.and_then(|_| crate::setup_controls::multiplayer(&controls)))
+            .flatten();
+        directplay.set_multiplayer_target(title_mp_target);
         // (For the first run, next round: the title's Preferences row, and
         // whether the title is up with nothing loading or over it.)
         if prefs.first_run_pending() {
             let building = whole_wanted || schedule.pending() || schedule.running() || !pending_growths.is_empty() || !art_thread.idle();
             first_run_round.target = native_title.and_then(|_| crate::setup_controls::preferences(&controls));
-            first_run_round.ready = input.viewport != (0, 0) && !building && modal.is_none() && !prefs.is_open();
+            first_run_round.ready = input.viewport != (0, 0) && !building && modal.is_none() && !prefs.is_open() && !directplay.is_open();
         }
-        // Our preferences tabs' controls are over the game's.
+        if directplay.is_open() {
+            controls.clear();
+        }
+        // Our preferences tabs' and missing-DirectPlay dialog's controls are over the game's.
         let prefs_looks = prefs.looks(&fonts);
+        let directplay_looks = directplay.looks(&fonts);
         let mut interactables: Vec<scene::Interactable> =
-            prefs_looks.iter().map(|l| scene::Interactable { region: l.region, alt_right_click: false, anchor: l.anchor, rect: l.rect, kind: l.kind, id: l.id }).collect();
+            directplay_looks.iter().chain(&prefs_looks).map(|l| scene::Interactable { region: l.region, alt_right_click: false, anchor: l.anchor, rect: l.rect, kind: l.kind, id: l.id }).collect();
         interactables.extend(match own_title {
             Some((ms, m)) => ms.interactables(m, input.viewport),
             None => ui_screen::interactables(&controls),
@@ -1588,6 +1600,9 @@ fn publish(
         // an underlying advisor here would cover the world when this
         // screen is placed in a pane of its own.
         let mut menu_items = menu_ui.as_ref().filter(|_| screen_part.is_none()).map(|f| with_tabs(menu_memo, f)).unwrap_or_default();
+        if !directplay_draws.is_empty() {
+            menu_items.extend(crate::prefs::items(&directplay_draws));
+        }
         let popup_layers: Vec<_> = popup_frames.iter().map(|part| {
             // Canvas identity survives pushes/pops; depth-based IDs would
             // confuse a replaced dialog with its still-open parent.
@@ -1757,7 +1772,7 @@ fn publish(
         for (_, draws) in control_looks.iter().flat_map(|c| &c.states) {
             looks_art |= ui_screen::add_present_art(&looks_items(draws), &mut screen_art, &mut fonts, &files, &mut absent_art);
         }
-        for (_, draws) in prefs_looks.iter().flat_map(|c| &c.states) {
+        for (_, draws) in prefs_looks.iter().chain(&directplay_looks).flat_map(|c| &c.states) {
             looks_art |= ui_screen::add_present_art(&crate::prefs::items(draws), &mut screen_art, &mut fonts, &files, &mut absent_art);
         }
         mark(&mut profile, "ui items: control source lookup", &mut t);
@@ -2340,9 +2355,10 @@ fn publish(
             (crate::interface_parts::SCREEN_VIEW, None),
         ].into_iter().chain(popup_layers.iter().map(|(id, _, _)| (*id, None))).collect::<Vec<_>>();
         scene.looks = crate::looks::scene_looks(&scene, &control_looks, &looks_views, |d, part| Some(ui_screen::sprites(&looks_items(&crate::looks::in_part(d, part)), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)));
-        // Our preferences tabs' and title menu's controls.
+        // Our preferences tabs', missing-DirectPlay dialog's, and title menu's controls.
         let prefs_looks: Vec<crate::looks::ControlLooks<Vec<menu::panel::Draw>>> = prefs_looks
             .into_iter()
+            .chain(directplay_looks)
             .map(|l| crate::looks::ControlLooks { id: l.id, select: l.select, shown: l.shown, draws: l.draws, states: l.states })
             .collect();
         scene.looks.extend(crate::looks::scene_looks(&scene, &prefs_looks, &looks_views, |d, _| Some(ui_screen::sprites(&crate::prefs::items(d), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines))));
@@ -2420,6 +2436,7 @@ fn publish(
                 previews.published(seq);
             }
             published_prefs = (prefs_draws, Some(prefs.settings().clone()), prefs.settings_preview());
+            published_directplay = directplay_draws;
             last_replay_revision = replay_revision;
         }
         last_camera_focus = published.then_some(camera_focus).flatten();

@@ -297,7 +297,7 @@ fn contains([x, y, w, h]: [i32; 4], (px, py): (i32, i32)) -> bool {
     px >= x && py >= y && px < x + w && py < y + h
 }
 
-fn interactive(input: &Input) -> bool {
+pub(crate) fn interactive(input: &Input) -> bool {
     matches!(input, Input::Key { .. } | Input::WorldKey { .. } | Input::MouseMove { .. }
         | Input::MouseButton { .. } | Input::WorldMove { .. } | Input::WorldButton { .. }
         | Input::Wheel { .. } | Input::Slider { .. } | Input::WorldOrder { .. })
@@ -1161,7 +1161,7 @@ fn changed_controls(active: &Settings, draft: &Settings) -> Vec<String> {
 }
 
 /// Measures text with `fonts` where they are loaded (else estimates).
-fn measurer(fonts: &Fonts) -> impl Fn(&TextStyle, &str) -> TextMetrics + '_ {
+pub(crate) fn measurer(fonts: &Fonts) -> impl Fn(&TextStyle, &str) -> TextMetrics + '_ {
     move |style: &TextStyle, text: &str| {
         fonts
             .metrics(&text_run(style, text, (0, 0)))
