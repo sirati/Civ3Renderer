@@ -16,6 +16,7 @@ A GPU-driven replacement renderer and native audio engine for Civilization III: 
 - [x] Experimental unit + mouse locked splitscreen
 - [x] Experimental snap mouse to UI accessibility (`ALT` toggles it)
 - [x] Visual accessibility features
+- [x] New audio engine
 
 ## Broken
 
