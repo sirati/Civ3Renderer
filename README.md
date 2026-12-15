@@ -35,7 +35,7 @@ A GPU-driven replacement renderer and native audio engine for Civilization III: 
 
 ## Installation and development
 
-- **Easy guided installation (recommended):** follow the [Civ3Renderer-installer README](https://github.com/sirati/Civ3Renderer-installer#readme) (sets up Podman or Docker automatically, launches the shared [Rust installer TUI](https://github.com/sirati/Civ3Renderer-installer-tui), supports local and remote SSH installs, and remembers your choices for updates).
+- **Easy guided installation (recommended):** follow the [Civ3Renderer-installer](https://github.com/sirati/Civ3Renderer-installer#readme)
 - **Manual compilation and installation:** see [Manual installation](docs/manual-install.md) (requires [Nix](docs/nix-setup.md)).
 - **Development environment:** see [Development setup](docs/development.md) (requires [Nix](docs/nix-setup.md)).
 
