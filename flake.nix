@@ -28,12 +28,6 @@
         in
         {
           directplay = pkgs.callPackage ./nix/directplay.nix { };
-          setup-tui = pkgs.runCommandCC "civ3r-setup" {
-            nativeBuildInputs = [ pkgs.rustc ];
-          } ''
-            mkdir -p "$out/bin"
-            rustc --edition 2024 -O ${./crates/civ3r-setup/src/main.rs} -o "$out/bin/civ3r-setup"
-          '';
         });
 
       devShells = forAllSystems (system:
@@ -195,12 +189,6 @@
           ];
         in
         {
-          setup-tui = {
-            type = "app";
-            meta.description = "Interactive Civ3Renderer setup and compilation TUI";
-            program = "${self.packages.${system}.setup-tui}/bin/civ3r-setup";
-          };
-
           build-windows = mkBuildApp "Build the Windows single-process Civ3Renderer bundle" "windows" (
             pkgs.lib.optionalString (system == "x86_64-linux") ''
               export CIV3R_WOW64_RUNTIME="''${CIV3R_WOW64_RUNTIME:-${wine-wow64-windows.packages.x86_64-linux.default}}"

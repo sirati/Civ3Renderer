@@ -1,28 +1,18 @@
 # Documentation
 
-## Getting started
-
-- [Setting up Nix](nix-setup.md): install Nix on WSL, Linux, NixOS, or macOS, including single-user and BubbleWrap options.
-- [Features and controls](features.md): layout, split views, zoom boxes, smooth list scrolling, Alt-mode button snapping, resolution scaling, accessibility, and keybindings.
-- [macOS runtime notes](macos.md): single-process macOS setup, Apple Silicon Wine/FEX tuning, DirectPlay, and `.app` bundle creation.
-- [Windows WoW64 runtime](wow64-windows.md): single-process Windows target via `WineWoW64onWindows` and DirectPlay registration.
-- [Legacy jgl.dll mode (laggy)](legacy-jgl.md): how to compile, install, and run the opt-in legacy `jgl.dll` build for debugging or comparison.
-
-## Architecture and internals
-
-- [Architecture and crates](architecture.md): sibling repositories, workspace crates, GPU tile renderer internals, single-process dual-stack architecture, and Civilization III facts.
-- [Diagnostics, profiling, and testing](diagnostics.md): `civ3-render-errors.log`, frame timing, profiling flags, `civ3-tool`, and test suites.
-- [Concurrency model](concurrency.md): lock-free thread handoffs and actor boundaries.
-- [Generic crate boundaries](generic-crates.md): separation between game-agnostic crates and Civilization III code.
-- [Civilization III map rendering](civ3-map-rendering.md): reverse-engineered map, sprite, label, and terrain rules.
-- [Audio engine](audio-engine.md): native `civ3-audio` engine and `sound.dll` replacement.
-
-## Subsystem design notes
-
-- [Independent camera](independent-camera.md) and [independent animations](independent-animations.md)
-- [World input](world-input.md), [modal input](modal-input.md), and [smooth lists](smooth-lists.md)
-- [Settings transactions](settings-transactions.md), [per-view layers](per-view-layers.md), and [clean map](clean-map.md)
-- [Alt-mode recording](alt-mode-recording.md), [Alt setup controls](alt-setup-controls.md), [Alt status controls](alt-status-controls.md), and [native Alt sliders](native-alt-sliders.md)
-- [Unit map notices](unit-map-notices.md)
-- [JGL replacement](jgl-replacement.md), [JGL object semantics](jgl-object-semantics.md), [JGL contract audit](jgl-contract-audit.md), [JGL window contracts](jgl-window-contracts.md), [JGL mill icons](jgl-mill-icons.md), and [rerender roadmap](rerender-roadmap.md)
-- [Steam multiplayer design](steam-multiplayer.md) and [Trade Net X native port notes](trade-net-x-native.md)
+- [Setting up Nix](nix-setup.md): installing Nix with flakes on Windows (NixOS-WSL or Docker/Podman), Linux, NixOS, and macOS, plus single-user Nix (`--no-daemon`) and `nix-portable` with BubbleWrap.
+- [Manual compilation and installation](manual-install.md): building bundles and Linux `.deb` packages, launching locally, installing from WSL2, and deploying to Windows over SSH.
+- [Development setup](development.md): entering `nix develop`, running unit and cross-target tests, and working across sibling crates.
+- [Features and controls](features.md): GPU rendering, split screen, zoom views, mouse/keyboard input, accessibility, native audio, and multiplayer.
+- [Architecture and crates](architecture.md): single-process WoW64 dual-stack layout, crate map, sibling repositories, and renderer design.
+- [macOS runtime notes](macos.md): Apple Silicon / Intel runtime details, native launcher options, and `.app` bundle setup.
+- [Windows WoW64 runtime](wow64-windows.md): how Civ3Renderer runs natively on x64 Windows via `WineWoW64onWindows`.
+- [Diagnostics, profiling, and testing](diagnostics.md): runtime environment variables, tracing, shader profiling, and test suites.
+- [Legacy jgl.dll mode (laggy)](legacy-jgl.md): how to opt in to the legacy `jgl.dll` build for debugging or comparison.
+- [Civilization III map rendering](civ3-map-rendering.md): reverse-engineered terrain, fog, unit, city, and label drawing rules.
+- [Generic crate boundaries](generic-crates.md): keeping `tilerenderer` and `tilerenderer-gameengine` free of game-specific code.
+- [Smooth lists](smooth-lists.md): pixel-scrolled list views in the bridge and viewer.
+- [Native audio design](native-audio-design.md): lock-free audio engine and `sound.dll` shim design.
+- [Audio hooks](audio-hooks.md): Miles/DirectSound hook contracts.
+- [Audio troubleshooting](audio-troubleshooting.md): diagnosing native audio issues.
+- [DirectPlay](directplay.md): DirectPlay 8 packaging and registration for LAN/Direct IP multiplayer.

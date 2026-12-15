@@ -8,20 +8,20 @@ Every section below gives exact commands you can copy and paste in order.
 
 You can use the interactive PowerShell setup script (which explains every action upfront, asks whether you have administrator privileges, lets you pick a rootless Docker container or NixOS-WSL, shows live TUI progress, and optionally creates Desktop and Start Menu shortcuts), or follow one of the manual procedures below.
 
-### Guided PowerShell TUI (NixOS-WSL or Docker)
+### Guided PowerShell installer (Podman / Docker container + Rust TUI)
 
-In PowerShell, download and run the guided installer script:
+In PowerShell, download and run the guided bootstrapper from [Civ3Renderer-installer](https://github.com/sirati/Civ3Renderer-installer):
 
 ```powershell
-curl.exe -fL "https://raw.githubusercontent.com/sirati/Civ3Renderer/master/tools/windows/build-civ3r-wsl.ps1" -o "$env:TEMP\build-civ3r-wsl.ps1"
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\build-civ3r-wsl.ps1"
+curl.exe -fL "https://raw.githubusercontent.com/sirati/Civ3Renderer-installer/main/install.ps1" -o "$env:TEMP\civ3r-install.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\civ3r-install.ps1"
 ```
 
 What this script does:
 1. Explains its planned actions and asks whether you have Administrator privileges.
-2. Lets you choose between a rootless `nixos/nix` Docker container (easy cleanup, no new WSL distribution) or NixOS-WSL (enables WSL2 if needed and imports NixOS-WSL).
-3. Clones `Civ3Renderer` onto a Linux filesystem, compiles `nix run .#build-windows`, copies the bundle into Windows, installs it into your Civilization III (with C3X) directory, and optionally adds Desktop and Start Menu shortcuts.
-4. Shows how much disk space the build environment uses and lets you keep it (for fast updates) or delete it.
+2. Checks for Podman (preferred) or Docker, offers installation via `winget` if missing, and starts a persistent `nixos/nix` build container.
+3. Launches the shared Rust installer TUI from [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui) (remembering your last settings, supporting local or remote SSH installs, and self-updating on future runs).
+4. Copies the compiled bundle out, installs into your Civilization III (with C3X) folder, optionally creates Desktop and Start Menu shortcuts, reports disk usage, and lets you keep (~100x faster updates) or delete the container.
 
 If you prefer not to run the script, follow one of the manual setups below.
 
@@ -186,14 +186,14 @@ If you cannot enable `systemd` in your WSL distro, use [Single-user Nix](#single
 
 ## Linux (non-NixOS)
 
-### Guided setup (Docker/Podman container or native Nix, optional `.deb` package)
+### Guided installer (Podman / Docker container or native Nix, optional `.deb` package)
 
 ```sh
-curl -fsSL "https://raw.githubusercontent.com/sirati/Civ3Renderer/master/tools/setup.sh" -o /tmp/civ3r-setup.sh
-bash /tmp/civ3r-setup.sh
+curl -fsSL "https://raw.githubusercontent.com/sirati/Civ3Renderer-installer/main/install.sh" -o /tmp/civ3r-install.sh
+bash /tmp/civ3r-install.sh
 ```
 
-This explains what it will do, asks whether you have `sudo` privileges and prefer a rootless `nixos/nix` container or native Nix, runs the shared Rust progress TUI (`civ3r-setup`), optionally packages a native `.deb` installer (`nix run .#build-linux-deb`, installing `/usr/bin/civ3renderer` and an application menu entry), and lets you keep or delete the build container afterwards.
+This script from [Civ3Renderer-installer](https://github.com/sirati/Civ3Renderer-installer) explains what it will do, asks whether you have `sudo` privileges, checks for Podman (preferred) or Docker (offering distro-aware installation via `apt`, `dnf`, `pacman`, `zypper`, or `apk` if missing), forwards your SSH agent into a `nixos/nix` container, launches [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui), optionally packages and installs a `.deb` (`nix run .#build-linux-deb`), and lets you keep or delete the build container afterwards.
 
 ### Manual Option A: NixOS Docker / Podman container (easiest cleanup, optional `.deb`)
 
@@ -297,16 +297,16 @@ nix run .#build-linux
 
 ## macOS
 
-### Guided setup (shared Rust TUI via `setup.sh` or `build-civ3r-macos.zsh`)
+### Guided installer (Podman / Docker container or native Nix)
 
-Download and run the guided setup script:
+Download and run the guided bootstrapper from [Civ3Renderer-installer](https://github.com/sirati/Civ3Renderer-installer):
 
 ```sh
-curl -fsSL "https://raw.githubusercontent.com/sirati/Civ3Renderer/master/tools/setup.sh" -o /tmp/civ3r-setup.sh
-bash /tmp/civ3r-setup.sh
+curl -fsSL "https://raw.githubusercontent.com/sirati/Civ3Renderer-installer/main/install.sh" -o /tmp/civ3r-install.sh
+bash /tmp/civ3r-install.sh
 ```
 
-The script explains upfront what it will do, asks whether you have administrator privileges, lets you pick between a rootless `nixos/nix` container (for Windows cross-builds) or native macOS Nix (required for native macOS Metal builds), runs the shared Rust progress TUI (`civ3r-setup`), reports disk usage, and lets you keep or remove any container afterwards.
+The script explains upfront what it will do, asks whether you have administrator privileges, checks for Podman (preferred) or Docker (or native macOS Nix, required for native macOS Metal builds), forwards your SSH agent, runs [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui), reports disk usage, and lets you keep or remove any container afterwards.
 
 ### Manual Option A: Native macOS Nix (required for native macOS Metal builds)
 
