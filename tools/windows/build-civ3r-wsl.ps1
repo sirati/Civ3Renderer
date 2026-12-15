@@ -171,6 +171,23 @@ function Parse-ActionFile {
     return $map
 }
 
+function Invoke-WslBashB64 {
+    param([string]$Distro, [string]$Script)
+    $lf = $Script -replace "`r`n", "`n"
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($lf))
+    & wsl.exe -d $Distro -- /bin/sh -c "printf '%s' '$b64' | base64 -d | /bin/bash -l"
+    return $LASTEXITCODE
+}
+
+function Invoke-DockerBashB64 {
+    param([string]$Container, [string]$Script, [string[]]$ExtraArgs = @())
+    $lf = $Script -replace "`r`n", "`n"
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($lf))
+    $args = @("exec") + $ExtraArgs + @($Container, "sh", "-c", "printf '%s' '$b64' | base64 -d | sh")
+    & docker @args
+    return $LASTEXITCODE
+}
+
 # ---------------------------------------------------------------------------
 # 1. Upfront disclosure, admin question, backend choice, shortcuts & game dir
 # ---------------------------------------------------------------------------
@@ -256,7 +273,9 @@ if ($Yes -or [Console]::IsInputRedirected) {
             Write-Host "(Prefetching Nix dependencies and evaluating flake in the background...)" -ForegroundColor DarkGray
             $PrefetchJob = Start-Job -ScriptBlock {
                 param($cn, $ref, $br)
-                & docker exec -e HOME=/work/home $cn sh -c "prog=\$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true); [ -n \"\$prog\" ] && printf '%s\n' \"\$prog\" > /work/.prefetched-build-prog; nix --extra-experimental-features 'nix-command flakes' --option sandbox false build --no-link '$ref/$br#setup-tui' >/dev/null 2>&1 || true"
+                $sh = "set -eu`nprog=`$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true)`n[ -n `"`$prog`" ] && printf '%s\n' `"`$prog`" > /work/.prefetched-build-prog || true`nnix --extra-experimental-features 'nix-command flakes' --option sandbox false build --no-link '$ref/$br#setup-tui' >/dev/null 2>&1 || true`n"
+                $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($sh))
+                & docker exec -e HOME=/work/home $cn sh -c "printf '%s' '$b64' | base64 -d | sh"
             } -ArgumentList $ContainerName, $FlakeRef, $Branch
         }
     } elseif ((-not $DryRun) -and $SelectedBackend -eq "NixOsWsl" -and $wslOk) {
@@ -266,7 +285,9 @@ if ($Yes -or [Console]::IsInputRedirected) {
             $PrefetchJob = Start-Job -ScriptBlock {
                 param($dn, $ref, $br)
                 $env:WSL_UTF8 = "1"
-                & wsl.exe -d $dn -- /bin/bash -lc "prog=\$(nix --extra-experimental-features 'nix-command flakes' eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true); [ -n \"\$prog\" ] && printf '%s\n' \"\$prog\" > \"\$HOME/.civ3r-prefetched-build-prog\"; nix --extra-experimental-features 'nix-command flakes' build --no-link '$ref/$br#setup-tui' >/dev/null 2>&1 || true"
+                $sh = "set -eu`nprog=`$(nix --extra-experimental-features 'nix-command flakes' eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true)`n[ -n `"`$prog`" ] && printf '%s\n' `"`$prog`" > `"`$HOME/.civ3r-prefetched-build-prog`" || true`nnix --extra-experimental-features 'nix-command flakes' build --no-link '$ref/$br#setup-tui' >/dev/null 2>&1 || true`n"
+                $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($sh))
+                & wsl.exe -d $dn -- /bin/sh -c "printf '%s' '$b64' | base64 -d | /bin/bash -l"
             } -ArgumentList $existingNow, $FlakeRef, $Branch
         }
     }
@@ -378,7 +399,13 @@ if ($SelectedBackend -eq "Docker") {
     } elseif (($running | Out-String).Trim() -ne "true") {
         & docker start $ContainerName | Out-Null
     }
-    & docker exec $ContainerName sh -c 'mkdir -p /etc/nix /work/home /work/cargo /work/rustup && grep -q experimental-features /etc/nix/nix.conf 2>/dev/null || printf "experimental-features = nix-command flakes\nsandbox = false\n" >> /etc/nix/nix.conf'
+    $null = Invoke-DockerBashB64 -Container $ContainerName -Script @'
+set -eu
+mkdir -p /etc/nix /work/home /work/cargo /work/rustup
+if ! grep -q experimental-features /etc/nix/nix.conf 2>/dev/null; then
+  printf 'experimental-features = nix-command flakes\nsandbox = false\n' >> /etc/nix/nix.conf
+fi
+'@
 
     $savedFlag = @()
     $savedProg = (& docker exec $ContainerName sh -c 'cat /work/.prefetched-build-prog 2>/dev/null || true' | Out-String).Trim()
@@ -418,8 +445,20 @@ if ($SelectedBackend -eq "Docker") {
         if (-not (Test-IsAdministrator)) {
             throw "WSL2 is not enabled yet. Re-run PowerShell as Administrator to install WSL2 automatically, then reboot."
         }
-        Write-Host "==> Enabling WSL2 (wsl --install --no-distribution)..." -ForegroundColor Cyan
+        Write-Host "==> Enabling WSL2..." -ForegroundColor Cyan
         & wsl.exe --install --no-distribution
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "==> Inbox wsl.exe did not support --no-distribution; enabling Windows features and installing Microsoft WSL MSI..." -ForegroundColor Yellow
+            Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart | Out-Null
+            Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -All -NoRestart | Out-Null
+            $rel = Invoke-RestMethod "https://api.github.com/repos/microsoft/WSL/releases/latest"
+            $msiUrl = ($rel.assets | Where-Object { $_.name -like "*x64.msi" } | Select-Object -First 1).browser_download_url
+            $msiPath = Join-Path $CacheDir "wsl.msi"
+            & curl.exe -fL $msiUrl -o $msiPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download Microsoft WSL MSI." }
+            $msiProc = Start-Process msiexec.exe -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru
+            if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "WSL MSI installation failed with exit code $($msiProc.ExitCode)." }
+        }
         if (-not (Test-WslReady)) {
             Write-Host "WSL2 enabled; reboot Windows and re-run this script to finish installing NixOS-WSL." -ForegroundColor Yellow
             exit 0
@@ -445,31 +484,56 @@ if ($SelectedBackend -eq "Docker") {
     }
 
     # Ensure nix-daemon is up (restart once on first NixOS-WSL boot if needed)
-    & wsl.exe -d $DistroName -- /bin/sh -lc "nix --extra-experimental-features 'nix-command flakes' store ping >/dev/null 2>&1"
-    if ($LASTEXITCODE -ne 0) {
+    $rc = Invoke-WslBashB64 -Distro $DistroName -Script "nix --extra-experimental-features 'nix-command flakes' store info >/dev/null 2>&1"
+    if ($rc -ne 0) {
         $null = & wsl.exe --terminate $DistroName 2>$null
         Start-Sleep -Seconds 2
     }
 
     $actionWsl = Convert-WinToWslPath -WinPath $ActionFileHost
     $flagsJoined = ($tuiFlags | ForEach-Object { "'" + ($_ -replace "'", "'\\''") + "'" }) -join " "
-    $wslCmd = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:`$HOME/.nix-profile/bin:`$PATH; " +
-        "export CARGO_BUILD_JOBS=$EffectiveJobs; " +
-        "mkdir -p `$HOME/.config/nix; grep -q experimental-features `$HOME/.config/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\n' >> `$HOME/.config/nix/nix.conf; " +
-        "RAW='$RepoDir'; case `"`$RAW`" in '~') RD=`"`$HOME`" ;; '~/'*) RD=`"`$HOME/`${RAW#~/}`" ;; *) RD=`"`$RAW`" ;; esac; " +
-        "SAVED=''; if [ -s `"`$HOME/.civ3r-prefetched-build-prog`" ]; then SAVED=`"--saved-build-prog `$(cat `"`$HOME/.civ3r-prefetched-build-prog`")`"; fi; " +
-        "nix --extra-experimental-features 'nix-command flakes' --max-jobs $EffectiveJobs --cores $EffectiveJobs run '$FlakeRef/$Branch#setup-tui' -- --backend nixos-wsl --repo-dir `"`$RD`" --action-file '$actionWsl' --log-file `"`$HOME/civ3r-setup.log`" `$SAVED $flagsJoined"
-
-    & wsl.exe -d $DistroName -- /bin/bash -lc $wslCmd
-    if ($LASTEXITCODE -ne 0) { throw "civ3r-setup failed inside NixOS-WSL (exit code $LASTEXITCODE)." }
+    $wslScript = @"
+set -euo pipefail
+export PATH="/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:`$HOME/.nix-profile/bin:`$PATH"
+export CARGO_BUILD_JOBS=$EffectiveJobs
+mkdir -p "`$HOME/.config/nix"
+grep -q experimental-features "`$HOME/.config/nix/nix.conf" 2>/dev/null || printf 'experimental-features = nix-command flakes\n' >> "`$HOME/.config/nix/nix.conf"
+RAW='$RepoDir'
+case "`$RAW" in
+  "~") RD="`$HOME" ;;
+  "~/"*) RD="`$HOME/`${RAW#~/}" ;;
+  *) RD="`$RAW" ;;
+esac
+SAVED_ARGS=()
+if [ -s "`$HOME/.civ3r-prefetched-build-prog" ]; then
+  SAVED_ARGS=(--saved-build-prog "`$(cat "`$HOME/.civ3r-prefetched-build-prog")")
+fi
+nix --extra-experimental-features 'nix-command flakes' --max-jobs $EffectiveJobs --cores $EffectiveJobs \
+  run '$FlakeRef/$Branch#setup-tui' -- \
+  --backend nixos-wsl --repo-dir "`$RD" --action-file '$actionWsl' --log-file "`$HOME/civ3r-setup.log" \
+  "`${SAVED_ARGS[@]}" $flagsJoined
+"@
+    $rc = Invoke-WslBashB64 -Distro $DistroName -Script $wslScript
+    if ($rc -ne 0) { throw "civ3r-setup failed inside NixOS-WSL (exit code $rc)." }
 
     $actions = Parse-ActionFile -Path $ActionFileHost
 
     Write-Host "==> Copying compiled Windows bundle out of WSL to $EffectiveRuntimeDir..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Path $EffectiveRuntimeDir -Force | Out-Null
     $runtimeWsl = Convert-WinToWslPath -WinPath $EffectiveRuntimeDir
-    & wsl.exe -d $DistroName -- /bin/bash -lc "RAW='$RepoDir'; case `"`$RAW`" in '~') RD=`"`$HOME`" ;; '~/'*) RD=`"`$HOME/`${RAW#~/}`" ;; *) RD=`"`$RAW`" ;; esac; mkdir -p '$runtimeWsl'; cp -R --no-preserve=mode `"`$RD/dist/windows/.`" '$runtimeWsl/'"
-    if ($LASTEXITCODE -ne 0) { throw "Failed to copy dist/windows out of WSL." }
+    $copyScript = @"
+set -euo pipefail
+RAW='$RepoDir'
+case "`$RAW" in
+  "~") RD="`$HOME" ;;
+  "~/"*) RD="`$HOME/`${RAW#~/}" ;;
+  *) RD="`$RAW" ;;
+esac
+mkdir -p '$runtimeWsl'
+cp -R --no-preserve=mode "`$RD/dist/windows/." '$runtimeWsl/'
+"@
+    $rc = Invoke-WslBashB64 -Distro $DistroName -Script $copyScript
+    if ($rc -ne 0) { throw "Failed to copy dist/windows out of WSL (exit code $rc)." }
 
     if ($actions["DELETE_ENV"] -eq "1") {
         Write-Host "==> Unregistering NixOS-WSL distribution '$DistroName' as requested..." -ForegroundColor Yellow

@@ -33,7 +33,17 @@ If you prefer not to run the script, follow one of the manual setups below.
    wsl --install --no-distribution
    ```
 
-   If Windows tells you a reboot is required, reboot now and reopen PowerShell.
+   If Windows 11 prints `The Windows Subsystem for Linux is not installed` (this happens on fresh Windows 11 installs without the Microsoft Store WSL package yet), enable the Windows features and install Microsoft's official WSL `.msi` directly instead:
+
+   ```powershell
+   Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart
+   Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Windows-Subsystem-Linux -All -NoRestart
+   $msiUrl = ((Invoke-RestMethod "https://api.github.com/repos/microsoft/WSL/releases/latest").assets | Where-Object { $_.name -like "*x64.msi" } | Select-Object -First 1).browser_download_url
+   curl.exe -fL $msiUrl -o "$env:TEMP\wsl.msi"
+   Start-Process msiexec.exe -ArgumentList "/i `"$env:TEMP\wsl.msi`" /qn /norestart" -Wait
+   ```
+
+   Reboot Windows after enabling WSL2, then reopen PowerShell and verify `wsl --version` prints a WSL version.
 
 2. Download the official NixOS-WSL image and import it as a WSL2 distribution:
 
