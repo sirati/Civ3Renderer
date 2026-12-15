@@ -22,10 +22,18 @@ MODE="auto"            # auto | docker | native
 TARGET="auto"          # auto | linux | macos | windows
 PACKAGE_FORMAT="auto"  # auto | bundle | deb
 OUT_DIR=""
+JOBS=""
 INSTALL_DEB=0
 YES=0
 NO_TUI=0
 DRY_RUN=0
+
+detect_cpus() {
+  if command -v nproc >/dev/null 2>&1; then nproc
+  elif command -v sysctl >/dev/null 2>&1; then sysctl -n hw.ncpu
+  else echo 4
+  fi
+}
 
 usage() {
   cat <<'EOF'
@@ -41,6 +49,7 @@ Options:
   --out DIR                  Host directory to copy compiled artifacts into (default: ./dist)
   --repo-dir DIR             Checkout directory for native Nix builds (default: ~/Civ3Renderer)
   --branch NAME              Git branch to build (default: master)
+  --jobs N                   Restrict Nix, Cargo, and the TUI build to N CPU cores/jobs
   --yes                      Skip interactive prompts
   --no-tui                   Pass --no-tui to civ3r-setup
   --dry-run                  Preview every step without modifying system or building
@@ -63,6 +72,8 @@ while [ $# -gt 0 ]; do
     --repo-dir=*) REPO_DIR="${1#--repo-dir=}" ;;
     --branch) BRANCH="${2:?--branch requires a name}"; shift ;;
     --branch=*) BRANCH="${1#--branch=}" ;;
+    --jobs) JOBS="${2:?--jobs requires a positive integer}"; shift ;;
+    --jobs=*) JOBS="${1#--jobs=}" ;;
     --yes|-y) YES=1 ;;
     --no-tui) NO_TUI=1 ;;
     --dry-run) DRY_RUN=1 ;;
@@ -247,7 +258,41 @@ if [ "$YES" = 0 ] && [ -t 0 ]; then
   fi
 
   echo ""
-  if ! ask_yn "Proceed with ${TARGET} build using ${MODE} mode?" y; then
+  # Kick off background Nix prefetch & eval while asking CPU cores & confirmation
+  PREFETCH_PID=""
+  PREFETCH_FILE=""
+  if [ "$DRY_RUN" = 0 ] && [ "$MODE" = "native" ] && [ "$HAS_NIX" = 1 ]; then
+    PREFETCH_FILE=$(mktemp)
+    echo "(Prefetching Nix dependencies and evaluating flake in the background...)"
+    (
+      sys=$(nix --extra-experimental-features 'nix-command flakes' eval --impure --raw --expr 'builtins.currentSystem' 2>/dev/null || true)
+      if [ -n "$sys" ]; then
+        prog=$(nix --extra-experimental-features 'nix-command flakes' eval --raw "${FLAKE_REF}/${BRANCH}#apps.${sys}.build-${TARGET}.program" 2>/dev/null || true)
+        [ -n "$prog" ] && printf '%s\n' "$prog" > "$PREFETCH_FILE"
+        nix --extra-experimental-features 'nix-command flakes' build --no-link "${FLAKE_REF}/${BRANCH}#setup-tui" >/dev/null 2>&1 || true
+      fi
+    ) &
+    PREFETCH_PID=$!
+  fi
+
+  if [ -z "$JOBS" ]; then
+    TOTAL_CPUS=$(detect_cpus)
+    DEF_JOBS=$(( TOTAL_CPUS > 2 ? TOTAL_CPUS - 2 : TOTAL_CPUS ))
+    while true; do
+      printf 'How many CPU cores/jobs should compilation use? [1-%s] (default: %s): ' "$TOTAL_CPUS" "$DEF_JOBS"
+      read -r jp || jp=""
+      [ -z "$jp" ] && jp="$DEF_JOBS"
+      if [[ "$jp" =~ ^[0-9]+$ ]] && [ "$jp" -ge 1 ] && [ "$jp" -le "$TOTAL_CPUS" ]; then
+        JOBS="$jp"; break
+      fi
+      echo "Enter an integer between 1 and ${TOTAL_CPUS}."
+    done
+  fi
+
+  echo ""
+  if ! ask_yn "Proceed with ${TARGET} build using ${MODE} mode (${JOBS} core(s))?" y; then
+    [ -n "${PREFETCH_PID:-}" ] && kill "$PREFETCH_PID" 2>/dev/null || true
+    [ -n "${PREFETCH_FILE:-}" ] && find "$PREFETCH_FILE" -maxdepth 0 -delete 2>/dev/null || true
     echo "Cancelled. Manual instructions: ${MANUAL_GUIDE_URL}"
     exit 0
   fi
@@ -261,10 +306,21 @@ else
     fi
   fi
   [ "$PACKAGE_FORMAT" = "auto" ] && PACKAGE_FORMAT="bundle"
+  [ -z "$JOBS" ] && JOBS=$(detect_cpus)
 fi
 
 [ "$PACKAGE_FORMAT" = "auto" ] && PACKAGE_FORMAT="bundle"
+[ -z "$JOBS" ] && JOBS=$(detect_cpus)
 OUT_DIR=${OUT_DIR:-"$PWD/dist"}
+
+SAVED_BUILD_PROG=""
+if [ -n "${PREFETCH_PID:-}" ]; then
+  wait "$PREFETCH_PID" 2>/dev/null || true
+  if [ -n "${PREFETCH_FILE:-}" ] && [ -s "$PREFETCH_FILE" ]; then
+    SAVED_BUILD_PROG=$(cat "$PREFETCH_FILE")
+  fi
+  [ -n "${PREFETCH_FILE:-}" ] && find "$PREFETCH_FILE" -maxdepth 0 -delete 2>/dev/null || true
+fi
 
 tui_args=(
   --host-os "$HOST_OS"
@@ -273,7 +329,9 @@ tui_args=(
   --package-format "$PACKAGE_FORMAT"
   --repo-url "$REPO_URL"
   --branch "$BRANCH"
+  --jobs "$JOBS"
 )
+[ -n "$SAVED_BUILD_PROG" ] && tui_args+=(--saved-build-prog "$SAVED_BUILD_PROG")
 [ "$YES" = 1 ] && tui_args+=(--yes)
 [ "$NO_TUI" = 1 ] && tui_args+=(--no-tui)
 [ "$DRY_RUN" = 1 ] && tui_args+=(--dry-run)
@@ -298,9 +356,10 @@ if [ "$MODE" = "docker" ]; then
     tty_flags=(-i)
     [ -t 0 ] && [ -t 1 ] && tty_flags=(-it)
     "$CTR_BIN" exec "${tty_flags[@]}" \
-      -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup \
+      -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup -e CARGO_BUILD_JOBS="$JOBS" \
       "$CONTAINER_NAME" \
       nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
+      --max-jobs "$JOBS" --cores "$JOBS" \
       run "${FLAKE_REF}/${BRANCH}#setup-tui" -- \
       "${tui_args[@]}" \
       --repo-dir /work/Civ3Renderer \
@@ -329,7 +388,8 @@ else
     fi
     tmp_act=$(mktemp)
     trap 'find "$tmp_act" -maxdepth 0 -delete 2>/dev/null || true' EXIT
-    nix --extra-experimental-features 'nix-command flakes' \
+    CARGO_BUILD_JOBS="$JOBS" nix --extra-experimental-features 'nix-command flakes' \
+      --max-jobs "$JOBS" --cores "$JOBS" \
       run "${FLAKE_REF}/${BRANCH}#setup-tui" -- \
       "${tui_args[@]}" \
       --repo-dir "$REPO_DIR" \

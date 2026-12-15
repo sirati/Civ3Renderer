@@ -26,6 +26,7 @@ param(
     [string]$RepoUrl = "https://github.com/sirati/Civ3Renderer.git",
     [string]$Branch = "master",
     [string]$RepoDir = "~/Civ3Renderer",
+    [int]$Jobs = 0,
     [switch]$BuildOnly,
     [switch]$NoRegister,
     [switch]$DesktopShortcut,
@@ -201,11 +202,15 @@ $SelectedBackend = $Backend
 $NoRegisterEffective = [bool]$NoRegister
 $WantDesktop = [bool]$DesktopShortcut
 $WantStartMenu = [bool]$StartMenuShortcut
+$TotalCpus = [Math]::Max(1, [Environment]::ProcessorCount)
+$EffectiveJobs = if ($Jobs -gt 0) { [Math]::Min($TotalCpus, $Jobs) } else { 0 }
+$PrefetchJob = $null
 
 if ($Yes -or [Console]::IsInputRedirected) {
     if ($SelectedBackend -eq "Auto") {
         $SelectedBackend = if ($dockerOk -and (-not $wslOk)) { "Docker" } else { "NixOsWsl" }
     }
+    if ($EffectiveJobs -le 0) { $EffectiveJobs = $TotalCpus }
 } else {
     $adminAns = Read-Host "1. Do you have Administrator privileges on this Windows machine? [Y/n]"
     $hasAdmin = ([string]::IsNullOrWhiteSpace($adminAns) -or $adminAns.Trim().ToLowerInvariant() -in @("y", "yes"))
@@ -243,6 +248,43 @@ if ($Yes -or [Console]::IsInputRedirected) {
         }
     }
 
+    # Start background Nix prefetch & eval if the chosen environment is already up,
+    # so dependencies download and evaluate while the user answers the remaining prompts.
+    if ((-not $DryRun) -and $SelectedBackend -eq "Docker" -and $dockerOk) {
+        $cState = (& docker container inspect -f "{{.State.Running}}" $ContainerName 2>$null | Out-String).Trim()
+        if ($LASTEXITCODE -eq 0 -and $cState -eq "true") {
+            Write-Host "(Prefetching Nix dependencies and evaluating flake in the background...)" -ForegroundColor DarkGray
+            $PrefetchJob = Start-Job -ScriptBlock {
+                param($cn, $ref, $br)
+                & docker exec -e HOME=/work/home $cn sh -c "prog=\$(nix --extra-experimental-features 'nix-command flakes' --option sandbox false eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true); [ -n \"\$prog\" ] && printf '%s\n' \"\$prog\" > /work/.prefetched-build-prog; nix --extra-experimental-features 'nix-command flakes' --option sandbox false build --no-link '$ref/$br#setup-tui' >/dev/null 2>&1 || true"
+            } -ArgumentList $ContainerName, $FlakeRef, $Branch
+        }
+    } elseif ((-not $DryRun) -and $SelectedBackend -eq "NixOsWsl" -and $wslOk) {
+        $existingNow = Get-WslDistros | Where-Object { $_ -ieq $DistroName } | Select-Object -First 1
+        if ($existingNow) {
+            Write-Host "(Prefetching Nix dependencies and evaluating flake in the background...)" -ForegroundColor DarkGray
+            $PrefetchJob = Start-Job -ScriptBlock {
+                param($dn, $ref, $br)
+                $env:WSL_UTF8 = "1"
+                & wsl.exe -d $dn -- /bin/bash -lc "prog=\$(nix --extra-experimental-features 'nix-command flakes' eval --raw '$ref/$br#apps.x86_64-linux.build-windows.program' 2>/dev/null || true); [ -n \"\$prog\" ] && printf '%s\n' \"\$prog\" > \"\$HOME/.civ3r-prefetched-build-prog\"; nix --extra-experimental-features 'nix-command flakes' build --no-link '$ref/$br#setup-tui' >/dev/null 2>&1 || true"
+            } -ArgumentList $existingNow, $FlakeRef, $Branch
+        }
+    }
+
+    if ($EffectiveJobs -le 0) {
+        $defJobs = if ($TotalCpus -gt 2) { $TotalCpus - 2 } else { $TotalCpus }
+        Write-Host ""
+        while ($true) {
+            $jAns = Read-Host "How many CPU cores/jobs should compilation use? [1-$TotalCpus] (default: $defJobs)"
+            if ([string]::IsNullOrWhiteSpace($jAns)) { $EffectiveJobs = $defJobs; break }
+            if ($jAns.Trim() -match '^\d+$') {
+                $v = [int]$jAns.Trim()
+                if ($v -ge 1 -and $v -le $TotalCpus) { $EffectiveJobs = $v; break }
+            }
+            Write-Host "Enter an integer between 1 and $TotalCpus." -ForegroundColor Red
+        }
+    }
+
     if ((-not $BuildOnly) -and (-not $NoShortcuts)) {
         Write-Host ""
         if (-not $DesktopShortcut) {
@@ -256,11 +298,17 @@ if ($Yes -or [Console]::IsInputRedirected) {
     }
 
     Write-Host ""
-    $go = Read-Host "Proceed using $SelectedBackend? [Y/n]"
+    $go = Read-Host "Proceed using $SelectedBackend ($EffectiveJobs core(s))? [Y/n]"
     if (-not [string]::IsNullOrWhiteSpace($go) -and $go.Trim().ToLowerInvariant() -notin @("y", "yes")) {
+        if ($null -ne $PrefetchJob) { Stop-Job $PrefetchJob -ErrorAction SilentlyContinue; Remove-Job $PrefetchJob -Force -ErrorAction SilentlyContinue }
         Write-Host "Cancelled. Manual instructions: $ManualGuideUrl" -ForegroundColor Yellow
         exit 0
     }
+}
+
+if ($null -ne $PrefetchJob) {
+    Wait-Job $PrefetchJob | Out-Null
+    Remove-Job $PrefetchJob -Force -ErrorAction SilentlyContinue
 }
 
 $GameInfo = $null
@@ -302,7 +350,7 @@ if ([string]::IsNullOrWhiteSpace($EffectiveRuntimeDir)) {
 # 2. Boot container or NixOS-WSL and hand off to shared Rust TUI (civ3r-setup)
 # ---------------------------------------------------------------------------
 
-$tuiFlags = @("--host-os", "windows", "--target", "windows", "--repo-url", $RepoUrl, "--branch", $Branch)
+$tuiFlags = @("--host-os", "windows", "--target", "windows", "--repo-url", $RepoUrl, "--branch", $Branch, "--jobs", [string]$EffectiveJobs)
 if ($Yes) { $tuiFlags += "--yes" }
 if ($NoTui) { $tuiFlags += "--no-tui" }
 if ($DryRun) { $tuiFlags += "--dry-run" }
@@ -332,15 +380,23 @@ if ($SelectedBackend -eq "Docker") {
     }
     & docker exec $ContainerName sh -c 'mkdir -p /etc/nix /work/home /work/cargo /work/rustup && grep -q experimental-features /etc/nix/nix.conf 2>/dev/null || printf "experimental-features = nix-command flakes\nsandbox = false\n" >> /etc/nix/nix.conf'
 
+    $savedFlag = @()
+    $savedProg = (& docker exec $ContainerName sh -c 'cat /work/.prefetched-build-prog 2>/dev/null || true' | Out-String).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($savedProg)) {
+        $savedFlag = @("--saved-build-prog", $savedProg)
+    }
+
     $ttyArgs = if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { @("-i") } else { @("-it") }
     $execArgs = @("exec") + $ttyArgs + @(
         "-e", "HOME=/work/home", "-e", "CARGO_HOME=/work/cargo", "-e", "RUSTUP_HOME=/work/rustup",
+        "-e", "CARGO_BUILD_JOBS=$EffectiveJobs",
         $ContainerName,
         "nix", "--extra-experimental-features", "nix-command flakes", "--option", "sandbox", "false",
+        "--max-jobs", [string]$EffectiveJobs, "--cores", [string]$EffectiveJobs,
         "run", "$FlakeRef/$Branch#setup-tui", "--",
         "--backend", "docker", "--repo-dir", "/work/Civ3Renderer",
         "--action-file", "/work/.civ3r-actions", "--log-file", "/work/civ3r-setup.log"
-    ) + $tuiFlags
+    ) + $savedFlag + $tuiFlags
     & docker @execArgs
     if ($LASTEXITCODE -ne 0) { throw "civ3r-setup failed inside Docker container (exit code $LASTEXITCODE)." }
 
@@ -398,9 +454,11 @@ if ($SelectedBackend -eq "Docker") {
     $actionWsl = Convert-WinToWslPath -WinPath $ActionFileHost
     $flagsJoined = ($tuiFlags | ForEach-Object { "'" + ($_ -replace "'", "'\\''") + "'" }) -join " "
     $wslCmd = "export PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:`$HOME/.nix-profile/bin:`$PATH; " +
+        "export CARGO_BUILD_JOBS=$EffectiveJobs; " +
         "mkdir -p `$HOME/.config/nix; grep -q experimental-features `$HOME/.config/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\n' >> `$HOME/.config/nix/nix.conf; " +
         "RAW='$RepoDir'; case `"`$RAW`" in '~') RD=`"`$HOME`" ;; '~/'*) RD=`"`$HOME/`${RAW#~/}`" ;; *) RD=`"`$RAW`" ;; esac; " +
-        "nix --extra-experimental-features 'nix-command flakes' run '$FlakeRef/$Branch#setup-tui' -- --backend nixos-wsl --repo-dir `"`$RD`" --action-file '$actionWsl' --log-file `"`$HOME/civ3r-setup.log`" $flagsJoined"
+        "SAVED=''; if [ -s `"`$HOME/.civ3r-prefetched-build-prog`" ]; then SAVED=`"--saved-build-prog `$(cat `"`$HOME/.civ3r-prefetched-build-prog`")`"; fi; " +
+        "nix --extra-experimental-features 'nix-command flakes' --max-jobs $EffectiveJobs --cores $EffectiveJobs run '$FlakeRef/$Branch#setup-tui' -- --backend nixos-wsl --repo-dir `"`$RD`" --action-file '$actionWsl' --log-file `"`$HOME/civ3r-setup.log`" `$SAVED $flagsJoined"
 
     & wsl.exe -d $DistroName -- /bin/bash -lc $wslCmd
     if ($LASTEXITCODE -ne 0) { throw "civ3r-setup failed inside NixOS-WSL (exit code $LASTEXITCODE)." }

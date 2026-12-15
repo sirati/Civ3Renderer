@@ -21,6 +21,8 @@ struct Config {
     repo_dir: PathBuf,
     action_file: Option<PathBuf>,
     log_file: PathBuf,
+    jobs: Option<usize>,
+    saved_build_prog: Option<PathBuf>,
     no_sandbox: bool,
     yes: bool,
     no_tui: bool,
@@ -535,16 +537,21 @@ where
     Ok(())
 }
 
-fn nix_cmd(no_sandbox: bool) -> Command {
+fn nix_cmd(no_sandbox: bool, jobs: Option<usize>) -> Command {
     let mut cmd = Command::new("nix");
     cmd.args(["--extra-experimental-features", "nix-command flakes"]);
     if no_sandbox {
         cmd.args(["--option", "sandbox", "false"]);
     }
+    if let Some(j) = jobs {
+        let js = j.to_string();
+        cmd.args(["--max-jobs", &js, "--cores", &js]);
+        cmd.env("CARGO_BUILD_JOBS", &js);
+    }
     cmd
 }
 
-fn git_or_nix_cmd(no_sandbox: bool, args: &[&str]) -> Command {
+fn git_or_nix_cmd(no_sandbox: bool, jobs: Option<usize>, args: &[&str]) -> Command {
     let has_git = Command::new("git")
         .arg("--version")
         .stdout(Stdio::null())
@@ -557,7 +564,7 @@ fn git_or_nix_cmd(no_sandbox: bool, args: &[&str]) -> Command {
         cmd.args(args);
         cmd
     } else {
-        let mut cmd = nix_cmd(no_sandbox);
+        let mut cmd = nix_cmd(no_sandbox, jobs);
         cmd.args(["shell", "nixpkgs#git", "-c", "git"]);
         cmd.args(args);
         cmd
@@ -620,6 +627,8 @@ fn parse_args() -> Result<Config, String> {
         repo_dir: default_repo,
         action_file: None,
         log_file: default_log,
+        jobs: None,
+        saved_build_prog: None,
         no_sandbox: false,
         yes: false,
         no_tui: false,
@@ -653,6 +662,8 @@ fn parse_args() -> Result<Config, String> {
                        --repo-dir DIR                    Checkout directory inside build env\n\
                        --action-file PATH                Write host actions (key=value) to PATH\n\
                        --log-file PATH                   Save build log to PATH\n\
+                       --jobs N                          Limit Nix and Cargo to N CPU cores/jobs\n\
+                       --saved-build-prog PATH           Run a pre-evaluated Nix build program directly\n\
                        --no-sandbox                      Pass --option sandbox false to nix\n\
                        --yes                             Skip interactive post-build prompts\n\
                        --no-tui                          Plain scrolling output\n\
@@ -669,6 +680,19 @@ fn parse_args() -> Result<Config, String> {
             "--repo-dir" => cfg.repo_dir = PathBuf::from(take_val("--repo-dir")?),
             "--action-file" => cfg.action_file = Some(PathBuf::from(take_val("--action-file")?)),
             "--log-file" => cfg.log_file = PathBuf::from(take_val("--log-file")?),
+            "--jobs" => {
+                let raw = take_val("--jobs")?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("--jobs expects a positive integer, got '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--jobs must be at least 1".to_string());
+                }
+                cfg.jobs = Some(parsed);
+            }
+            "--saved-build-prog" => {
+                cfg.saved_build_prog = Some(PathBuf::from(take_val("--saved-build-prog")?))
+            }
             "--no-sandbox" => cfg.no_sandbox = true,
             "--yes" | "-y" => cfg.yes = true,
             "--no-tui" => cfg.no_tui = true,
@@ -732,9 +756,12 @@ fn main() {
                         .and_then(|mut f| f.write_all(extra.as_bytes()));
                 }
             }
-            let mut cmd = nix_cmd(cfg.no_sandbox);
+            let mut cmd = nix_cmd(cfg.no_sandbox, cfg.jobs);
             cmd.arg("--version");
             run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (0, e))?;
+            if let Some(j) = cfg.jobs {
+                tui.log(&format!("Parallelism restricted to {j} CPU core(s)/job(s)."));
+            }
             tui.complete_step(0, "flakes ready", false);
         }
 
@@ -756,16 +783,22 @@ fn main() {
             let repo_str = cfg.repo_dir.to_string_lossy().to_string();
             let fetch = git_or_nix_cmd(
                 cfg.no_sandbox,
+                cfg.jobs,
                 &["-C", &repo_str, "fetch", "origin", &cfg.branch],
             );
             run_streamed(&mut tui, fetch, |line, t| t.log(line)).map_err(|e| (1, e))?;
-            let status_out = git_or_nix_cmd(cfg.no_sandbox, &["-C", &repo_str, "status", "--porcelain"])
-                .output()
-                .map_err(|e| (1, format!("git status failed: {e}")))?;
+            let status_out = git_or_nix_cmd(
+                cfg.no_sandbox,
+                cfg.jobs,
+                &["-C", &repo_str, "status", "--porcelain"],
+            )
+            .output()
+            .map_err(|e| (1, format!("git status failed: {e}")))?;
             if status_out.stdout.is_empty() {
                 let target_ref = format!("origin/{}", cfg.branch);
                 let co = git_or_nix_cmd(
                     cfg.no_sandbox,
+                    cfg.jobs,
                     &["-C", &repo_str, "checkout", "-B", &cfg.branch, &target_ref],
                 );
                 run_streamed(&mut tui, co, |line, t| t.log(line)).map_err(|e| (1, e))?;
@@ -780,6 +813,7 @@ fn main() {
             let repo_str = cfg.repo_dir.to_string_lossy().to_string();
             let clone = git_or_nix_cmd(
                 cfg.no_sandbox,
+                cfg.jobs,
                 &["clone", "--branch", &cfg.branch, &cfg.repo_url, &repo_str],
             );
             run_streamed(&mut tui, clone, |line, t| t.log(line)).map_err(|e| (1, e))?;
@@ -811,8 +845,25 @@ fn main() {
             }
             tui.complete_step(2, "dry-run", false);
         } else {
-            let mut cmd = nix_cmd(cfg.no_sandbox);
-            cmd.args(["run", &build_app]).current_dir(&cfg.repo_dir);
+            let mut cmd = if let Some(ref prog) = cfg.saved_build_prog {
+                if prog.exists() {
+                    tui.log(&format!("Using pre-evaluated build program: {}", prog.display()));
+                    let mut c = Command::new(prog);
+                    if let Some(j) = cfg.jobs {
+                        c.env("CARGO_BUILD_JOBS", j.to_string());
+                    }
+                    c
+                } else {
+                    let mut c = nix_cmd(cfg.no_sandbox, cfg.jobs);
+                    c.args(["run", &build_app]);
+                    c
+                }
+            } else {
+                let mut c = nix_cmd(cfg.no_sandbox, cfg.jobs);
+                c.args(["run", &build_app]);
+                c
+            };
+            cmd.current_dir(&cfg.repo_dir);
             let mut crate_count: i32 = 0;
             run_streamed(&mut tui, cmd, |line, t| {
                 t.log(line);
@@ -864,7 +915,7 @@ fn main() {
                 thread::sleep(Duration::from_millis(140));
                 tui.complete_step(3, "dry-run", false);
             } else {
-                let mut cmd = nix_cmd(cfg.no_sandbox);
+                let mut cmd = nix_cmd(cfg.no_sandbox, cfg.jobs);
                 cmd.args(["run", ".#build-linux-deb"])
                     .current_dir(&cfg.repo_dir);
                 run_streamed(&mut tui, cmd, |line, t| t.log(line)).map_err(|e| (3, e))?;
