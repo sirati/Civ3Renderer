@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Packages a compiled Linux bundle (dist/linux/) into an installable .deb package
+# (dist/civ3renderer_<version>_amd64.deb) using only standard tar, gzip, and ar.
+#
+#   nix run .#build-linux-deb
+#   tools/build-linux-deb [--dist DIR] [--out FILE]
+set -euo pipefail
+
+dist=""
+out=""
+version="0.1.0"
+arch="amd64"
+
+usage() {
+  cat <<'EOF'
+Usage: build-linux-deb [options]
+
+Packages a compiled Linux Civ3Renderer bundle (dist/linux/) into a Debian .deb
+package installing /opt/civ3renderer, /usr/bin/civ3renderer, and a desktop entry.
+
+Options:
+  --dist DIR     Source Linux bundle directory (default: ./dist/linux)
+  --out FILE     Output .deb path (default: ./dist/civ3renderer_<ver>_amd64.deb)
+  --version VER  Package version (default: 0.1.0)
+  -h, --help     Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --dist) dist=${2:?--dist requires a path}; shift ;;
+    --dist=*) dist=${1#--dist=} ;;
+    --out) out=${2:?--out requires a path}; shift ;;
+    --out=*) out=${1#--out=} ;;
+    --version) version=${2:?--version requires a version}; shift ;;
+    --version=*) version=${1#--version=} ;;
+    *) echo "build-linux-deb: unknown option '$1'" >&2; exit 1 ;;
+  esac
+  shift
+done
+
+repo=$(pwd)
+dist=${dist:-"$repo/dist/linux"}
+out=${out:-"$repo/dist/civ3renderer_${version}_${arch}.deb"}
+
+[ -d "$dist" ] || { echo "build-linux-deb: missing Linux bundle at '$dist' (run 'nix run .#build-linux' first)" >&2; exit 1; }
+for req in IFC23.dll sound.dll dllpath/i386-windows/civ3r_native.dll dllpath/x86_64-unix/civ3r_native.so; do
+  [ -f "$dist/$req" ] || { echo "build-linux-deb: '$dist' is missing '$req'" >&2; exit 1; }
+done
+
+tmp=$(mktemp -d)
+cleanup() { find "$tmp" -depth -delete 2>/dev/null || true; }
+trap cleanup EXIT
+
+stage="$tmp/data"
+ctrl="$tmp/control"
+mkdir -p "$stage/opt/civ3renderer" "$stage/usr/bin" "$stage/usr/share/applications" "$ctrl"
+
+cp -R "$dist/." "$stage/opt/civ3renderer/"
+if [ -f "$repo/tools/play" ]; then
+  cp "$repo/tools/play" "$stage/opt/civ3renderer/civ3r-play"
+  chmod 0755 "$stage/opt/civ3renderer/civ3r-play"
+fi
+
+cat > "$stage/usr/bin/civ3renderer" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ $# -eq 0 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  cat <<'HELP'
+Usage: civ3renderer "/path/to/Civilization III Complete" [options]
+
+Starts Civilization III: Conquests (with C3X) using the installed single-process
+Civ3Renderer bundle in /opt/civ3renderer.
+HELP
+  exit 0
+fi
+export CIV3R_DIST="/opt/civ3renderer"
+exec /opt/civ3renderer/civ3r-play "$@"
+EOF
+chmod 0755 "$stage/usr/bin/civ3renderer"
+
+cat > "$stage/usr/share/applications/civ3renderer.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Civilization III (Civ3Renderer)
+Comment=GPU-driven replacement renderer for Civilization III: Conquests
+Exec=sh -c 'if [ -n "${CIV3_INSTALL:-}" ]; then exec civ3renderer "$CIV3_INSTALL"; else exec x-terminal-emulator -e sh -c "echo Set CIV3_INSTALL or run: civ3renderer /path/to/Civ3; read -r _"; fi'
+Terminal=false
+Categories=Game;StrategyGame;
+EOF
+chmod 0644 "$stage/usr/share/applications/civ3renderer.desktop"
+
+installed_kb=$(du -sk "$stage" | awk '{print $1}')
+cat > "$ctrl/control" <<EOF
+Package: civ3renderer
+Version: ${version}
+Section: games
+Priority: optional
+Architecture: ${arch}
+Installed-Size: ${installed_kb}
+Depends: wine | wine64 | wine-stable, libvulkan1, libxkbcommon0, libwayland-client0
+Maintainer: Civ3Renderer Contributors
+Homepage: https://github.com/sirati/Civ3Renderer
+Description: GPU-driven replacement renderer and native audio for Civilization III
+ Single-process Vulkan/Wayland replacement renderer and native audio driver
+ for Civilization III: Conquests (with C3X).
+EOF
+
+printf '2.0\n' > "$tmp/debian-binary"
+tar --sort=name --owner=0 --group=0 --numeric-owner -C "$ctrl" -czf "$tmp/control.tar.gz" .
+tar --sort=name --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$tmp/data.tar.gz" .
+
+mkdir -p "$(dirname "$out")"
+find "$out" -maxdepth 0 -delete 2>/dev/null || true
+(cd "$tmp" && ar rcs "$out" debian-binary control.tar.gz data.tar.gz)
+
+echo "Built Debian package: $out ($(du -h "$out" | awk '{print $1}'))"
+echo "Install with: sudo apt install \"$out\""

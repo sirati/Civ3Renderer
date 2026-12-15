@@ -15,20 +15,20 @@ workspace = true
 [dependencies]
 
 [dependencies.render-errors]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [dependencies.thiserror]
 workspace = true
 
 [dependencies.handoff]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [dependencies.render-desc]
 optional = true
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.tile-render]
 workspace = true

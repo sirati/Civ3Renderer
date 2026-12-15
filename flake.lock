@@ -61,10 +61,10 @@
       },
       "locked": {
         "lastModified": 1795440667,
-        "narHash": "sha256-2VzRRBCVO+F8XFwSyonU0vG2+iWUwMQgzvNUw4JOXsk=",
+        "narHash": "sha256-UsEmRcI7q6obMY5RRmHXhkrkm9lyCcOLk2aKw/b6GEs=",
         "owner": "sirati",
         "repo": "WineWoW64onWindows",
-        "rev": "1246096822b51170ee0fd3738a46b37eeda95eb0",
+        "rev": "c4ae24fa0d899623fd5a6a4bbdece1c1759f1bf2",
         "type": "github"
       },
       "original": {

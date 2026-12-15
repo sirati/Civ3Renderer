@@ -22,9 +22,9 @@ civ3r-native = { path = "../civ3r-native" }
 log = { workspace = true }
 
 [dependencies.wine-unixlib]
-git = "ssh://git@github.com/sirati/wine-unixlib-rs.git"
-rev = "25af6264b351fd48b6e26720027bf2cf590cc155"
+git = "https://github.com/sirati/wine-unixlib-rs.git"
+rev = "b77af5be4142ab94654019849222dbc9ab82cd90"
 
 [dependencies.inproc]
-git = "ssh://git@github.com/sirati/inproc-rs.git"
-rev = "6f6fe5f43532ec193251865c5bce44fc974a4aa6"
+git = "https://github.com/sirati/inproc-rs.git"
+rev = "de6d8a4198c20c1ab8e773c7e7344b87ef37a148"

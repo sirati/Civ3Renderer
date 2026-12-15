@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-vm_flake=${CIV3R_MACVM_FLAKE:-git+ssh://git@github.com/sirati/nix-osx-kvm.git?rev=bc6f76cff637fc7dffa9eb00d3bb1af02d01435a}
+vm_flake=${CIV3R_MACVM_FLAKE:-github:sirati/nix-osx-kvm/0592cfab69568a84844f03e285e3a6506aeaa5be}
 exec nix build "$vm_flake#checks.x86_64-linux.manager" --no-link

@@ -25,16 +25,16 @@ legacy-jgl = []
 toml = "0.9"
 
 [dependencies.render-errors]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [dependencies.inproc]
-git = "ssh://git@github.com/sirati/inproc-rs.git"
-rev = "6f6fe5f43532ec193251865c5bce44fc974a4aa6"
+git = "https://github.com/sirati/inproc-rs.git"
+rev = "de6d8a4198c20c1ab8e773c7e7344b87ef37a148"
 
 [dependencies.handoff]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [dependencies.tokio]
 version = "1"
@@ -54,27 +54,27 @@ path = "../civ3-assets"
 path = "../gdi-text"
 
 [dependencies.render-desc]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.scene]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.viewer-transport]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.menu]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"
 
 [dependencies.tile-game]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.civ3-world]
 path = "../civ3-world"
@@ -86,8 +86,8 @@ path = "../jgl"
 path = "../jgl-ffi"
 
 [dependencies.wine-unixlib]
-git = "ssh://git@github.com/sirati/wine-unixlib-rs.git"
-rev = "25af6264b351fd48b6e26720027bf2cf590cc155"
+git = "https://github.com/sirati/wine-unixlib-rs.git"
+rev = "b77af5be4142ab94654019849222dbc9ab82cd90"
 
 [dependencies.civ3r-native]
 package = "civ3r-native"
@@ -103,8 +103,8 @@ workspace = true
 workspace = true
 
 [dependencies.tile-viewer]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.thiserror]
 workspace = true
@@ -116,8 +116,8 @@ workspace = true
 workspace = true
 
 [dependencies.viewer-settings]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [target]
 

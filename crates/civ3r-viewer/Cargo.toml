@@ -16,35 +16,35 @@ workspace = true
 crossbeam-channel = "0.5"
 
 [dependencies.render-errors]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [dependencies.application-icon]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.handoff]
-git = "ssh://git@github.com/sirati/tilerenderer.git"
-rev = "6941948fc77ad310c9021df6f01374be9d3a23fc"
+git = "https://github.com/sirati/tilerenderer.git"
+rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 
 [dependencies.viewer-transport]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.scene]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.civ3-assets]
 path = "../civ3-assets"
 
 [dependencies.render-desc]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.tile-viewer]
-git = "ssh://git@github.com/sirati/tilerenderer-gameengine.git"
-rev = "d44fe086b831515954760e630a8e5fe0c31516f1"
+git = "https://github.com/sirati/tilerenderer-gameengine.git"
+rev = "684ea757960a408edfa06dba2f656776dd8493b0"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"
