@@ -190,7 +190,11 @@ mod live {
 
     /// The tile box's canvas (`open_tile_info`'s form at 0xC950A0).
     fn tile_box_canvas(game: &Civ3) -> Option<u32> {
-        matches!(game.build, civ3_sys::Build::PcGames).then_some(0xC9_50A0 + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4)
+        match game.build {
+            civ3_sys::Build::PcGames => Some(0xC9_50A0 + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4),
+            civ3_sys::Build::Steam => Some(0xCB_7938 + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4),
+            civ3_sys::Build::Gog => None,
+        }
     }
 
     /// At a pass of the game's modal loop, before it waits for messages

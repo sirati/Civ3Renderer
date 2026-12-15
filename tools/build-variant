@@ -20,6 +20,7 @@ Environment overrides:
   CIV3R_WOW64_RUNTIME    Path to a WineWoW64onWindows output directory (windows)
   CIV3R_BRIDGE           Prebuilt i686 IFC23.dll (optional on macos)
   CIV3R_SOUND_DLL        Prebuilt i686 sound.dll (optional on macos)
+  CIV3R_STEAM_API_DLL    Prebuilt i686 steam_api.dll (optional on macos)
   CIV3R_NATIVE_DLL       Prebuilt i686 civ3r_native.dll (optional on macos)
 EOF
 }
@@ -83,6 +84,7 @@ build_i686_dlls() {
   cargo build --locked --release \
     -p civ3-bridge --lib \
     -p civ3-sound-dll \
+    -p civ3-steam-dll \
     -p civ3r-native \
     --target i686-pc-windows-gnu
 }
@@ -95,12 +97,13 @@ case "$variant" in
     echo "==> Building native Linux unixlib (civ3r_native.so)..."
     cargo build --locked --release -p civ3r-native
 
-    echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, civ3r_native.dll)..."
+    echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, steam_api.dll, civ3r_native.dll)..."
     build_i686_dlls
 
     mkdir -p "$out/bin" "$out/native/i386-windows" "$out/native/x86_64-unix"
     cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/bin/IFC23.dll"
     cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/bin/sound.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/steam_api.dll" "$out/bin/steam_api.dll"
     cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/native/i386-windows/civ3r_native.dll"
     "$repo/tools/mark-wine-builtin" "$out/native/i386-windows/civ3r_native.dll"
     cp -f "$target/release/libciv3r_native.so" "$out/native/x86_64-unix/civ3r_native.so"
@@ -135,12 +138,14 @@ EOF
       echo "==> Using supplied 32-bit Windows DLLs..."
       cp -f "$CIV3R_BRIDGE" "$out/bin/IFC23.dll"
       cp -f "$CIV3R_SOUND_DLL" "$out/bin/sound.dll"
+      [ -n "${CIV3R_STEAM_API_DLL:-}" ] && cp -f "$CIV3R_STEAM_API_DLL" "$out/bin/steam_api.dll"
       cp -f "$CIV3R_NATIVE_DLL" "$out/native/i386-windows/civ3r_native.dll"
     else
-      echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, civ3r_native.dll)..."
+      echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, steam_api.dll, civ3r_native.dll)..."
       build_i686_dlls
       cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/bin/IFC23.dll"
       cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/bin/sound.dll"
+      cp -f "$target/i686-pc-windows-gnu/release/steam_api.dll" "$out/bin/steam_api.dll"
       cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/native/i386-windows/civ3r_native.dll"
     fi
     "$repo/tools/mark-wine-builtin" "$out/native/i386-windows/civ3r_native.dll"
@@ -157,7 +162,7 @@ EOF
     ;;
 
   windows)
-    echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, civ3r_native.dll)..."
+    echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, steam_api.dll, civ3r_native.dll)..."
     build_i686_dlls
 
     echo "==> Cross-building 64-bit Windows native renderer (x86_64-native/civ3r_native.dll)..."
@@ -167,6 +172,7 @@ EOF
     mkdir -p "$out/dllpath/i386-windows" "$out/dllpath/x86_64-native"
     cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/IFC23.dll"
     cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/sound.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/steam_api.dll" "$out/steam_api.dll"
     cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/dllpath/i386-windows/civ3r_native.dll"
     "$repo/tools/mark-wine-builtin" "$out/dllpath/i386-windows/civ3r_native.dll"
     cp -f "$target/x86_64-pc-windows-gnu/release/civ3r_native.dll" "$out/dllpath/x86_64-native/civ3r_native.dll"

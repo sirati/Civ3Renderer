@@ -65,6 +65,10 @@ if not defined WINEDEBUG set "WINEDEBUG=-all"
 set "CIV3R_VIEWER=%VIEWER%"
 set "CIV3R_GAME_RENDER=%GAME_RENDER%"
 set "CIV3R_GAME_WINDOW=%GAME_WINDOW%"
+if exist "%CIV3R_CONQUESTS%\steam_api.dll" (
+    if not defined SteamAppId set "SteamAppId=3910"
+    if not defined SteamGameId set "SteamGameId=3910"
+)
 
 pushd "%CIV3R_CONQUESTS%"
 "%ROOT%\runtime\wine-host.exe" --wine-components "%CIV3R_CONQUESTS%\Civ3Conquests.exe"

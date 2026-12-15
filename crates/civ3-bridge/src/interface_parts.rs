@@ -13,6 +13,7 @@ pub use civ3_ui::interface_parts::*;
 pub fn tile_info_vtable(build: civ3_sys::Build) -> Option<u32> {
     match build {
         civ3_sys::Build::PcGames => Some(0x66_F5C8),
+        civ3_sys::Build::Steam => Some(0x68_C684),
         _ => None,
     }
 }
@@ -288,6 +289,7 @@ mod tests {
             assert_eq!(click_popup(Build::PcGames, vt, || Some(2)), None);
         }
         assert_eq!(click_popup(Build::Steam, 0x66_F5C8, || None), None);
+        assert_eq!(click_popup(Build::Steam, 0x68_C684, || None), Some(ClickPopup::TileInfo));
         // Top-left one pixel right of and below the click; right-aligned
         // menus their top-right corner there.
         let menu = ClickPopup::ContextMenu { right_aligned: false };

@@ -27,7 +27,8 @@ pub fn scenario_preview_site(build: Build) -> Option<CallSite> {
     match build {
         // call 0x59B1A0
         Build::PcGames => Some((0x59_F72A, [0xE8, 0x71, 0xBA, 0xFF, 0xFF])),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some((0x5A_D82A, [0xE8, 0x91, 0xB7, 0xFF, 0xFF])),
+        Build::Gog => None,
     }
 }
 
@@ -37,6 +38,7 @@ pub fn scenario_preview_site(build: Build) -> Option<CallSite> {
 pub fn load_scenario_form(build: Build) -> Option<u32> {
     match build {
         Build::PcGames => Some(0x66_EAB0),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(0x68_BB7C),
+        Build::Gog => None,
     }
 }

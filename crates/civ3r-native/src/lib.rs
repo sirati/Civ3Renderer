@@ -130,8 +130,13 @@ pub const CALL_AUDIO: u32 = 9;
 /// [`Limits::_pad`] advertises that [`CALL_AUDIO`] exists.
 pub const LIMIT_AUDIO: u32 = 16;
 
-/// Call 9. Sends one encoded `civ3_audio::wire::RequestHeader` + path and
-/// receives a `civ3_audio::wire::Response`.
+/// Call 10. Native Steamworks RPC (`civ3_steam::wire`).
+pub const CALL_STEAM: u32 = 10;
+/// [`Limits::_pad`] advertises that [`CALL_STEAM`] exists.
+pub const LIMIT_STEAM: u32 = 32;
+
+/// Call 9 / Call 10. Sends one encoded request buffer and receives one encoded
+/// response buffer (`STATUS_BUFFER_TOO_SMALL` sets `resp_len` to required size).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct AudioCall {
@@ -140,6 +145,8 @@ pub struct AudioCall {
     pub resp_len: u32,
     pub _pad: u32,
 }
+
+pub type SteamCall = AudioCall;
 
 
 #[cfg(not(target_arch = "x86"))]
@@ -374,7 +381,7 @@ mod unix_side {
         log_init();
         *args = Limits {
             max_texture: max_page(),
-            _pad: LIMIT_UPLOADED | LIMIT_INPUT_WAIT | LIMIT_PUSH | LIMIT_SOURCE_SAMPLE | LIMIT_AUDIO,
+            _pad: LIMIT_UPLOADED | LIMIT_INPUT_WAIT | LIMIT_PUSH | LIMIT_SOURCE_SAMPLE | LIMIT_AUDIO | LIMIT_STEAM,
         };
         STATUS_SUCCESS
     }
@@ -807,10 +814,46 @@ mod unix_side {
         }
         STATUS_SUCCESS
     }
+
+    static STEAM_PENDING: LazyLock<std::sync::Mutex<Option<Vec<u8>>>> =
+        LazyLock::new(|| std::sync::Mutex::new(None));
+
+    pub fn steam(args: &mut SteamCall) -> Status {
+        log_init();
+        let resp_bytes = {
+            let mut guard = STEAM_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = guard.take() {
+                pending
+            } else {
+                drop(guard);
+                let Ok(bytes) = wine_unixlib::unix::read(args.req) else {
+                    return STATUS_INVALID_PARAMETER;
+                };
+                let Some(resp) = civ3_steam::native::dispatch_wire(&bytes) else {
+                    return STATUS_INVALID_PARAMETER;
+                };
+                resp
+            }
+        };
+        args.resp_len = resp_bytes.len() as u32;
+        if resp_bytes.len() > args.resp.len as usize {
+            if let Ok(mut guard) = STEAM_PENDING.lock() {
+                *guard = Some(resp_bytes);
+            }
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if wine_unixlib::unix::write(args.resp, &resp_bytes).is_err() {
+            if let Ok(mut guard) = STEAM_PENDING.lock() {
+                *guard = Some(resp_bytes);
+            }
+            return STATUS_INVALID_PARAMETER;
+        }
+        STATUS_SUCCESS
+    }
 }
 
 #[cfg(not(target_arch = "x86"))]
-use unix_side::{assets, audio, input, limits, publish, push, source_sample, status, take_log, uploaded};
+use unix_side::{assets, audio, input, limits, publish, push, source_sample, status, steam, take_log, uploaded};
 
 #[cfg(not(target_arch = "x86"))]
-wine_unixlib::unix_call_table![assets, publish, input, take_log, status, limits, uploaded, push, source_sample, audio];
+wine_unixlib::unix_call_table![assets, publish, input, take_log, status, limits, uploaded, push, source_sample, audio, steam];

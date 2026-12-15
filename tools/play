@@ -138,6 +138,7 @@ if [ "$os" = Darwin ]; then
   export CIV3R_BRIDGE="$dist/bin/IFC23.dll"
   export CIV3R_NATIVE_DIR="$dist/native"
   [ -f "$dist/bin/sound.dll" ] && export CIV3R_SOUND_DLL="$dist/bin/sound.dll"
+  [ -f "$dist/bin/steam_api.dll" ] && export CIV3R_STEAM_API_DLL="$dist/bin/steam_api.dll"
   [ -d "$dist/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$dist/directplay"
   export WGPU_BACKEND=${WGPU_BACKEND:-metal}
 
@@ -209,12 +210,15 @@ orig_ifc=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'ifc23_orig.dll' | head -1 |
 orig_sound=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'sound_orig.dll' | head -1 || true)
 [ -n "$orig_sound" ] || orig_sound=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'sound.dll' | head -1 || true)
 
+orig_steam=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'steam_api_orig.dll' | head -1 || true)
+[ -n "$orig_steam" ] || orig_steam=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'steam_api.dll' | head -1 || true)
+
 shopt -s nullglob
 for entry in "$CONQUESTS_DIR"/*; do
   base=$(basename "$entry")
   lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
   case "$lower" in
-    ifc23.dll|ifc23_orig.dll|sound.dll|sound_orig.dll|civ3r_native.dll|saves|conquests.ini|campaignrecord.hof|highscores.cv3|lsans.fot|*.tmp|civ3-bridge*.log|civ3-render-errors.log)
+    ifc23.dll|ifc23_orig.dll|sound.dll|sound_orig.dll|steam_api.dll|steam_api_orig.dll|civ3r_native.dll|saves|conquests.ini|campaignrecord.hof|highscores.cv3|lsans.fot|*.tmp|civ3-bridge*.log|civ3-render-errors.log)
       continue ;;
   esac
   link_if_missing "$entry" "$private_conquests/$base"
@@ -238,6 +242,16 @@ cp -f "$dist/native/i386-windows/civ3r_native.dll" "$private_conquests/civ3r_nat
 if [ -f "$dist/bin/sound.dll" ] && [ -n "$orig_sound" ]; then
   ln -sfn "$orig_sound" "$private_conquests/sound_orig.dll"
   cp -f "$dist/bin/sound.dll" "$private_conquests/sound.dll"
+fi
+if [ -n "$orig_steam" ]; then
+  if [ -f "$dist/bin/steam_api.dll" ]; then
+    ln -sfn "$orig_steam" "$private_conquests/steam_api_orig.dll"
+    cp -f "$dist/bin/steam_api.dll" "$private_conquests/steam_api.dll"
+  else
+    link_if_missing "$orig_steam" "$private_conquests/steam_api.dll"
+  fi
+  export SteamAppId=${SteamAppId:-3910}
+  export SteamGameId=${SteamGameId:-3910}
 fi
 
 # Initialize the Wine prefix, Wayland driver, Civ III registry keys, and DirectPlay once.

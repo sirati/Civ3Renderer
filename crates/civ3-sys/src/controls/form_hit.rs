@@ -58,7 +58,16 @@ pub fn hit_sites(build: Build) -> Option<HitSites> {
             on_frame: 0xCA_D348,
             screen: 0xCA_C2F0,
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(HitSites {
+            captures: [(0xCC_FC88, true), (0xCC_FC8C, false), (0xCC_FC78, true), (0xCC_FC7C, false)],
+            modal: 0xCC_FC9C,
+            companion: 0xCC_FC98,
+            roots: 0xCC_F420,
+            root_count: 0xCC_FCDC,
+            on_frame: 0xCC_FC60,
+            screen: 0xCC_EC00,
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -67,7 +76,8 @@ pub fn hit_sites(build: Build) -> Option<HitSites> {
 pub fn site(build: Build) -> Option<(u32, &'static [u8])> {
     match build {
         Build::PcGames => Some((0x60_9030, &[0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x10])),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some((0x62_2320, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x48])),
+        Build::Gog => None,
     }
 }
 

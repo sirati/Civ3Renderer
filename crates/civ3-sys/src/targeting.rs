@@ -68,7 +68,13 @@ pub fn sites(build: Build) -> Option<Sites> {
             // sub esp,1Ch / push ebp / push esi / push edi
             screen_tick: (0x4D_E4F0, &[0x83, 0xEC, 0x1C, 0x55, 0x56, 0x57]),
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(Sites {
+            trade_net: 0xB9_50A8,
+            set_unit_path: (0x58_D270, &[0x83, 0xEC, 0x68, 0x53, 0x8B, 0xD9]),
+            max_move_points: (0x5C_D030, &[0x51, 0x53, 0x55, 0x8B, 0xE9]),
+            screen_tick: (0x4E_6E10, &[0x83, 0xEC, 0x20, 0x55, 0x56]),
+        }),
+        Build::Gog => None,
     }
 }
 

@@ -464,7 +464,8 @@ fn science_boxes(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, [i32; 4], u32)>> 
 pub fn science_hit_site(build: crate::Build) -> Option<(u32, &'static [u8])> {
     match build {
         crate::Build::PcGames => Some((0x5A_8EF0, &[0x83, 0xEC, 0x10, 0x8B, 0x15, 0x7C, 0x3D, 0x9C, 0x00])),
-        crate::Build::Gog | crate::Build::Steam => None,
+        crate::Build::Steam => Some((0x5B_7770, &[0x83, 0xEC, 0x10, 0xA1, 0xBC, 0x65, 0x9E, 0x00])),
+        crate::Build::Gog => None,
     }
 }
 

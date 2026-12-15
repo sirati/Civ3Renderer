@@ -1,0 +1,16 @@
+[package]
+name = "civ3-steam"
+description = "Cross-platform native Steamworks bridge for Civilization III: Conquests (wire protocol, ABI layout conversion, and host steamclient loader for Linux, macOS, and Windows WoW64)"
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.version]
+workspace = true
+
+[dependencies]
+bytemuck = { workspace = true }
+log = { workspace = true }

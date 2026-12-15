@@ -17,7 +17,8 @@ inproc::fastcall_hook! {
 pub fn tech_table(build: Build) -> Option<(Ptr32<Ptr32<u32>>, Ptr32<i32>)> {
     match build {
         Build::PcGames => Some((Ptr32::new(0xA5_2B0C), Ptr32::new(0x9C_3D7C))),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some((Ptr32::new(0xA7_5344), Ptr32::new(0x9E_65BC))),
+        Build::Gog => None,
     }
 }
 

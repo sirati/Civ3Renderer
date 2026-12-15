@@ -30,6 +30,9 @@ fi
 if [ -n "${CIV3R_SOUND_DLL:-}" ]; then
   install -m 755 "$CIV3R_SOUND_DLL" "$install_home/bin/sound.dll"
 fi
+if [ -n "${CIV3R_STEAM_API_DLL:-}" ]; then
+  install -m 755 "$CIV3R_STEAM_API_DLL" "$install_home/bin/steam_api.dll"
+fi
 # Glyph sheets are generated data from Windows GDI, not original game files.
 # Install only that named data set when supplied; never copy the game tree.
 if [ -n "${CIV3R_FONT_CACHE_SOURCE:-}" ]; then

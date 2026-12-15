@@ -158,6 +158,10 @@ else
   cp -f "$dist/IFC23.dll" "$conquests_dir/IFC23.dll"
   cp -f "$dist/sound.dll" "$conquests_dir/sound.dll"
   cp -f "$dist/dllpath/i386-windows/civ3r_native.dll" "$conquests_dir/civ3r_native.dll"
+  if [ -f "$dist/steam_api.dll" ] && [ -n "$(find "$conquests_dir" -maxdepth 1 \( -iname 'steam_api.dll' -o -iname 'steam_api_orig.dll' \) | head -1 || true)" ]; then
+    backup_dll "$conquests_dir" "steam_api.dll" "steam_api_orig.dll"
+    cp -f "$dist/steam_api.dll" "$conquests_dir/steam_api.dll"
+  fi
 
   printf '@echo off\r\nset "CIV3R_CONQUESTS=%s"\r\n' "$conquests_win" > "$runtime_wsl/civ3r-paths.cmd"
   printf '@echo off\r\ncall "%%~dp0civ3r-wow64.cmd" %%*\r\n' > "$runtime_wsl/Play Civilization III (Civ3Renderer).cmd"

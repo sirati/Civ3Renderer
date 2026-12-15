@@ -78,6 +78,8 @@ struct Options {
     bridge: PathBuf,
     /// Optional replacement 32-bit `sound.dll` staged when present.
     sound_dll: Option<PathBuf>,
+    /// Optional replacement 32-bit `steam_api.dll` staged when the game is a Steam install.
+    steam_api_dll: Option<PathBuf>,
     /// Microsoft's DirectPlay files for network games (`install_directplay`).
     directplay: PathBuf,
     wine: OsString,
@@ -122,6 +124,12 @@ impl Options {
                 .map(PathBuf::from)
                 .or_else(|| {
                     let default = home.join("bin/sound.dll");
+                    default.is_file().then_some(default)
+                }),
+            steam_api_dll: environment("CIV3R_STEAM_API_DLL")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let default = home.join("bin/steam_api.dll");
                     default.is_file().then_some(default)
                 }),
             directplay: environment("CIV3R_DIRECTPLAY_DIR")
@@ -487,6 +495,20 @@ fn sound_game_file(name: &OsStr) -> bool {
     name.eq_ignore_ascii_case("sound.dll") || name.eq_ignore_ascii_case("sound_orig.dll")
 }
 
+fn original_steam_api_dll(game: &Path) -> Option<PathBuf> {
+    for name in ["steam_api_orig.dll", "steam_api.dll", "STEAM_API.DLL", "Steam_api.dll"] {
+        let path = game.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn steam_api_game_file(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case("steam_api.dll") || name.eq_ignore_ascii_case("steam_api_orig.dll")
+}
+
 fn scratch_file(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
@@ -579,6 +601,7 @@ fn private_install(
     game: &Path,
     bridge: &Path,
     sound_dll: Option<&Path>,
+    steam_api_dll: Option<&Path>,
 ) -> Result<PathBuf> {
     let private_install = home.join("game/Civilization III Complete");
     let private = private_install.join("Conquests");
@@ -601,6 +624,8 @@ fn private_install(
     let original = original_dll(game)?;
     let orig_sound = sound_dll.and_then(|_| original_sound_dll(game));
     let replace_sound = sound_dll.is_some() && orig_sound.is_some();
+    let orig_steam = steam_api_dll.and_then(|_| original_steam_api_dll(game));
+    let replace_steam = steam_api_dll.is_some() && orig_steam.is_some();
     let private_original = private.join("ifc23_orig.dll");
     match fs::symlink_metadata(&private_original) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -629,6 +654,21 @@ fn private_install(
             Err(error) => return Err(error.into()),
         }
     }
+    if let Some(orig_steam) = &orig_steam {
+        let private_steam_orig = private.join("steam_api_orig.dll");
+        match fs::symlink_metadata(&private_steam_orig) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if fs::read_link(&private_steam_orig)? != *orig_steam {
+                    return Err(
+                        "private install belongs to another game; use another CIV3R_HOME".into(),
+                    );
+                }
+            }
+            Ok(_) => return Err("unexpected original steam_api DLL in the private install".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
     prepare_private_state(&private, game)?;
     fs::create_dir_all(private.join("Saves/Auto"))?;
     let source = game.parent().ok_or("game directory has no parent")?;
@@ -641,7 +681,10 @@ fn private_install(
     for entry in fs::read_dir(game)? {
         let entry = entry?;
         let name = entry.file_name();
-        if !private_game_file(&name) && !(replace_sound && sound_game_file(&name)) {
+        if !private_game_file(&name)
+            && !(replace_sound && sound_game_file(&name))
+            && !(replace_steam && steam_api_game_file(&name))
+        {
             link_if_missing(&entry.path(), &private.join(name))?;
         }
     }
@@ -665,6 +708,10 @@ fn private_install(
     if let (Some(sound_src), Some(orig_sound)) = (sound_dll, &orig_sound) {
         link_if_missing(orig_sound, &private.join("sound_orig.dll"))?;
         install_copy(&private, sound_src, "sound.dll")?;
+    }
+    if let (Some(steam_src), Some(orig_steam)) = (steam_api_dll, &orig_steam) {
+        link_if_missing(orig_steam, &private.join("steam_api_orig.dll"))?;
+        install_copy(&private, steam_src, "steam_api.dll")?;
     }
     let ini = private.join("conquests.ini");
     if !ini.exists() {
@@ -1234,6 +1281,12 @@ pub fn launch(
         }
         options.sound_dll = Some(sound_dll.canonicalize()?);
     }
+    if let Some(steam_api_dll) = &options.steam_api_dll {
+        if !steam_api_dll.is_file() {
+            return Err(format!("no Steam shim at {}", steam_api_dll.display()).into());
+        }
+        options.steam_api_dll = Some(steam_api_dll.canonicalize()?);
+    }
     let wine = resolve_command(&options.wine)?;
     options.home = writable_destination(&options.home)?;
     // Wine and the native asset worker share the generated Windows glyph data.
@@ -1258,6 +1311,7 @@ pub fn launch(
         &options.game,
         &options.bridge,
         options.sound_dll.as_deref(),
+        options.steam_api_dll.as_deref(),
     )?;
     if !options.separate_viewer {
         // Wine loads a builtin DLL only if a copy is on the Windows search
@@ -1382,6 +1436,14 @@ pub fn launch(
         );
         None
     };
+    if original_steam_api_dll(&options.game).is_some() {
+        if env::var_os("SteamAppId").is_none() {
+            command.env("SteamAppId", "3910");
+        }
+        if env::var_os("SteamGameId").is_none() {
+            command.env("SteamGameId", "3910");
+        }
+    }
     overrides.push(environment("WINEDLLOVERRIDES").unwrap_or_default());
     command
         .arg(windows_path(&private.join("Civ3Conquests.exe"))?)
@@ -1958,7 +2020,7 @@ mod tests {
         // Without a replacement sound.dll, original sound.dll stays linked directly.
         let home_plain = root.0.join("home-plain");
         fs::create_dir_all(&home_plain).unwrap();
-        let priv_plain = private_install(&home_plain, &game, &bridge, None).unwrap();
+        let priv_plain = private_install(&home_plain, &game, &bridge, None, None).unwrap();
         assert!(!priv_plain.join("sound_orig.dll").exists());
         assert!(fs::symlink_metadata(priv_plain.join("sound.dll")).unwrap().file_type().is_symlink());
 
@@ -1966,10 +2028,30 @@ mod tests {
         let home_sound = root.0.join("home-sound");
         fs::create_dir_all(&home_sound).unwrap();
         let priv_sound =
-            private_install(&home_sound, &game, &bridge, Some(&replacement_sound)).unwrap();
+            private_install(&home_sound, &game, &bridge, Some(&replacement_sound), None).unwrap();
         assert!(fs::symlink_metadata(priv_sound.join("sound_orig.dll")).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_link(priv_sound.join("sound_orig.dll")).unwrap(), game.join("sound.dll"));
         assert!(!fs::symlink_metadata(priv_sound.join("sound.dll")).unwrap().file_type().is_symlink());
         assert_eq!(fs::read(priv_sound.join("sound.dll")).unwrap(), b"new-sound");
+
+        // Steam shim is staged only when the game install has steam_api.dll.
+        let replacement_steam = root.0.join("new-steam_api.dll");
+        fs::write(&replacement_steam, b"new-steam").unwrap();
+        let home_non_steam = root.0.join("home-non-steam");
+        fs::create_dir_all(&home_non_steam).unwrap();
+        let priv_non_steam =
+            private_install(&home_non_steam, &game, &bridge, None, Some(&replacement_steam)).unwrap();
+        assert!(!priv_non_steam.join("steam_api.dll").exists());
+        assert!(!priv_non_steam.join("steam_api_orig.dll").exists());
+
+        fs::write(game.join("steam_api.dll"), b"orig-steam").unwrap();
+        let home_steam = root.0.join("home-steam");
+        fs::create_dir_all(&home_steam).unwrap();
+        let priv_steam =
+            private_install(&home_steam, &game, &bridge, None, Some(&replacement_steam)).unwrap();
+        assert!(fs::symlink_metadata(priv_steam.join("steam_api_orig.dll")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(priv_steam.join("steam_api_orig.dll")).unwrap(), game.join("steam_api.dll"));
+        assert!(!fs::symlink_metadata(priv_steam.join("steam_api.dll")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(priv_steam.join("steam_api.dll")).unwrap(), b"new-steam");
     }
 }

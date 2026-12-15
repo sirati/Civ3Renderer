@@ -184,7 +184,22 @@ pub fn ui_sites(build: Build) -> Option<UiSites> {
             // mov eax,[0CAD2ECh]
             present: (0x60_6680, &[0xA1, 0xEC, 0xD2, 0xCA, 0x00]),
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(UiSites {
+            pcx_read_file: (0x61_0360, &[0x55, 0x8B, 0xEC, 0x6A, 0xFF]),
+            pcx_clear: (0x60_FF60, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x54]),
+            form_canvas_create: (0x61_8690, &[0xE8, 0x5B, 0x7B, 0xFF, 0xFF]),
+            form_canvas_size: (0x61_8B27, &[0xE8, 0xC4, 0x76, 0xFF, 0xFF]),
+            form_canvas_recreate: (0x61_9152, &[0xE8, 0x99, 0x70, 0xFF, 0xFF]),
+            sprite_slice: (0x60_83D0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x48]),
+            sprite_copy: (0x60_9210, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x48]),
+            sprite_reset: (0x60_81F0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x50]),
+            pcx_get_pixel: (0x61_5930, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x4C]),
+            form_composite: (0x61_8EB0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x60]),
+            paint: (0x65_41A0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44]),
+            compose_all: (0x62_2600, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x58]),
+            present: (0x61_E6D0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x4C]),
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -195,7 +210,8 @@ pub fn ui_sites(build: Build) -> Option<UiSites> {
 pub fn graphics_initialized(build: Build) -> bool {
     match build {
         Build::PcGames => Ptr32::<u32>::new(0xCA_B28C).read().is_ok_and(|p| p != 0),
-        Build::Gog | Build::Steam => false,
+        Build::Steam => Ptr32::<u32>::new(0xCC_DB7C).read().is_ok_and(|p| p != 0),
+        Build::Gog => false,
     }
 }
 
@@ -207,7 +223,8 @@ pub fn graphics_initialized(build: Build) -> bool {
 pub fn art_presence_site(build: Build) -> Option<(u32, &'static [u8; 5])> {
     match build {
         Build::PcGames => Some((0x54_9FAD, &[0xE8, 0x6E, 0x62, 0x0B, 0x00])),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some((0x55_4B8C, &[0xE8, 0x9F, 0x0D, 0x0C, 0x00])),
+        Build::Gog => None,
     }
 }
 
@@ -215,7 +232,7 @@ pub fn art_presence_site(build: Build) -> Option<(u32, &'static [u8; 5])> {
 /// an unrelated 8-bit canvas out of the semantic selection path.
 pub fn palace_mask_form(image: u32) -> Option<u32> {
     let form = image.checked_sub(0x3154)?;
-    (Ptr32::<u32>::new(form).read().ok()? == crate::controls::screens::PALACE).then_some(form)
+    matches!(Ptr32::<u32>::new(form).read().ok()?, crate::controls::screens::PALACE | 0x68_B1E4).then_some(form)
 }
 
 
@@ -223,7 +240,8 @@ pub fn palace_mask_form(image: u32) -> Option<u32> {
 pub fn back_buffer(build: Build) -> Option<u32> {
     match build {
         Build::PcGames => Some(0xCA_CFF0),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(0xCC_F900),
+        Build::Gog => None,
     }
 }
 
@@ -233,7 +251,8 @@ pub fn back_buffer(build: Build) -> Option<u32> {
 pub fn modal_draw_root(build: Build) -> Option<u32> {
     match build {
         Build::PcGames => Some(0xCA_D310),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(0xCC_FC28),
+        Build::Gog => None,
     }
 }
 
@@ -242,7 +261,8 @@ pub fn modal_draw_root(build: Build) -> Option<u32> {
 fn color_tables(build: Build) -> Option<u32> {
     match build {
         Build::PcGames => Some(0x73_DA04),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(0x75_7DEC),
+        Build::Gog => None,
     }
 }
 
@@ -331,7 +351,8 @@ pub struct BlendTables {
 pub fn blend_tables(build: Build) -> Option<BlendTables> {
     match build {
         Build::PcGames => Some(BlendTables { shadows: 0x73_D9F0, levels: 0x9C_7304 }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(BlendTables { shadows: 0x75_7DD8, levels: 0x9E_9B44 }),
+        Build::Gog => None,
     }
 }
 
@@ -497,7 +518,8 @@ pub mod obj {
 pub fn generated_surfaces(build: Build) -> &'static [(u32, &'static str)] {
     match build {
         Build::PcGames => generated_surfaces_pcg(),
-        Build::Gog | Build::Steam => &[],
+        Build::Steam => &[(0xA3_0A70 + 0x858, "minimap"), (0x9D_6720 + 0x858, "minimap-advisor")],
+        Build::Gog => &[],
     }
 }
 
@@ -596,14 +618,27 @@ pub fn replay_sites(build: Build) -> Option<ReplaySites> {
             erase_city: (0x57_99B0, &[0x83, 0xEC, 0x38, 0x53, 0x55]),
             terrain: (0x57_A760, &[0x83, 0xEC, 0x34, 0x53, 0x55]),
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(ReplaySites {
+            init: (0x58_51F0, &[0x64, 0xA1, 0, 0, 0, 0]),
+            tint: (0x58_6440, &[0x83, 0xEC, 0x1C, 0x8B, 0x15, 0xD4, 0x9C, 0x9E, 0]),
+            restore: (0x58_66D0, &[0x83, 0xEC, 0x24, 0xA1, 0xD4, 0x9C, 0x9E, 0]),
+            add_city: (0x58_6970, &[0x51, 0x55, 0x56, 0x57, 0x8B, 0xF9]),
+            erase_city: (0x58_6B70, &[0x83, 0xEC, 0x3C, 0x55, 0x56]),
+            terrain: (0x58_78D0, &[0x83, 0xEC, 0x34, 0x53, 0x55]),
+        }),
+        Build::Gog => None,
     }
 }
 
 /// Whether this navigator belongs to a summary replay form. The form's
 /// layout is checked by the executable's callers, rather than pixel data.
 pub fn replay_navigator(build: Build, navigator: u32) -> bool {
-    build == Build::PcGames && Ptr32::<u32>::new(navigator.wrapping_sub(L::GAME_RESULTS_FORM_NAVIGATOR_DATA)).read().ok() == Some(0x66_E838)
+    let vtable = match build {
+        Build::PcGames => 0x66_E838,
+        Build::Steam => 0x68_B90C,
+        Build::Gog => return false,
+    };
+    Ptr32::<u32>::new(navigator.wrapping_sub(L::GAME_RESULTS_FORM_NAVIGATOR_DATA)).read().ok() == Some(vtable)
 }
 
 /// Whether an image belongs to one of the summary replay navigator's four
@@ -611,7 +646,8 @@ pub fn replay_navigator(build: Build, navigator: u32) -> bool {
 /// the main HUD does, but its images are created after the static surface
 /// list is published.
 pub fn replay_data_image(build: Build, image: u32) -> bool {
-    build == Build::PcGames && [0x18, 0x2D0, 0x588, 0x858].into_iter().any(|offset| replay_navigator(build, image.wrapping_sub(offset)))
+    matches!(build, Build::PcGames | Build::Steam)
+        && [0x18, 0x2D0, 0x588, 0x858].into_iter().any(|offset| replay_navigator(build, image.wrapping_sub(offset)))
 }
 
 pub fn navigator_size(navigator: u32) -> Option<(u32, u32)> {
@@ -653,7 +689,11 @@ pub fn form_surfaces(build: Build) -> &'static [FormSurface] {
             FormSurface { vtable: 0x66_E838, offset: L::GAME_RESULTS_FORM_NAVIGATOR_DATA + L::NAVIGATOR_DATA_PCX_2, name: "replay-map" },
             FormSurface { vtable: SCENARIO_FORM, offset: SCENARIO_FORM_MAP_IMAGE, name: SCENARIO_MAP },
         ],
-        Build::Gog | Build::Steam => &[],
+        Build::Steam => &[
+            FormSurface { vtable: 0x68_B90C, offset: L::GAME_RESULTS_FORM_NAVIGATOR_DATA + L::NAVIGATOR_DATA_PCX_2, name: "replay-map" },
+            FormSurface { vtable: 0x68_BB7C, offset: SCENARIO_FORM_MAP_IMAGE, name: SCENARIO_MAP },
+        ],
+        Build::Gog => &[],
     }
 }
 
@@ -791,7 +831,8 @@ pub struct PreferencesForm {
 pub fn preferences_form(build: Build) -> Option<PreferencesForm> {
     match build {
         Build::PcGames => Some(PreferencesForm { vtable: 0x66_E628, form: 0xC7_2888, background: "art\\interface\\x_pref background.pcx" }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(PreferencesForm { vtable: 0x68_B700, form: 0xC9_50E8, background: "art\\interface\\x_pref background.pcx" }),
+        Build::Gog => None,
     }
 }
 
@@ -801,7 +842,8 @@ pub fn preferences_form(build: Build) -> Option<PreferencesForm> {
 pub fn unit_overlay_canvas(build: Build) -> Option<u32> {
     match build {
         Build::PcGames => Some(0x9F_D80C),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(0xA2_004C),
+        Build::Gog => None,
     }
 }
 
@@ -836,8 +878,13 @@ pub fn screen_forms(build: Build) -> &'static [(u32, &'static str)] {
             (0x68_9A20, "F4"),
             (0x68_8CB8, "F5"),
             (0x68_C4DC, "F6"),
+            (0x68_D048, "F7"),
+            (0x68_A468, "F8"),
+            (0x68_9004, "F11"),
             (0x68_2914, "City"),
+            (0x68_B1E4, "Palace"),
             (0x68_96D0, "Spy"),
+            (0x68_AE70, "Menu"),
             (0x68_81A8, "Help"),
         ],
     }
@@ -849,7 +896,7 @@ pub fn screen_forms(build: Build) -> &'static [(u32, &'static str)] {
 pub fn city_screen_button_vtable(build: Build) -> Option<u32> {
     match build {
         Build::PcGames | Build::Gog => Some(0x66_5F20),
-        Build::Steam => None,
+        Build::Steam => Some(0x68_2F78),
     }
 }
 
@@ -895,7 +942,8 @@ fn main_gui(build: Build) -> u32 {
 pub fn end_of_game_forms(build: Build) -> &'static [u32] {
     match build {
         Build::PcGames => &[0x66_B888, 0x66_E838, 0x66_B700, 0x66_D1F0],
-        Build::Gog | Build::Steam => &[],
+        Build::Steam => &[0x68_8980, 0x68_B90C, 0x68_87FC, 0x68_A2D8],
+        Build::Gog => &[],
     }
 }
 
@@ -907,7 +955,8 @@ pub fn end_of_game_forms(build: Build) -> &'static [u32] {
 pub fn end_of_game_screens(build: Build) -> &'static [(u32, &'static str)] {
     match build {
         Build::PcGames => &[(0x66_E838, "Replay"), (0x66_B700, "Ranking"), (0x66_D1F0, "Hall of Fame")],
-        Build::Gog | Build::Steam => &[],
+        Build::Steam => &[(0x68_B90C, "Replay"), (0x68_87FC, "Ranking"), (0x68_A2D8, "Hall of Fame")],
+        Build::Gog => &[],
     }
 }
 
@@ -958,7 +1007,8 @@ inproc::fastcall_hook! {
 pub fn line_sites(build: Build) -> Option<[u32; 5]> {
     match build {
         Build::PcGames => Some([0x62_74B0, 0x62_77A0, 0x62_7880, 0x62_78C0, 0x62_7760]),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some([0x64_E220, 0x64_E560, 0x64_E600, 0x64_E660, 0x64_E510]),
+        Build::Gog => None,
     }
 }
 
@@ -967,7 +1017,8 @@ pub fn line_sites(build: Build) -> Option<[u32; 5]> {
 pub fn focus_city_slot(build: Build) -> Option<u32> {
     match build {
         Build::PcGames => Some(0x9C_B3F4),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(0x9E_DC34),
+        Build::Gog => None,
     }
 }
 
@@ -983,20 +1034,22 @@ inproc::fastcall_hook! {
 pub fn flc_load_site(build: Build) -> Option<Site> {
     match build {
         Build::PcGames => Some((0x60_0FA0, &[0x6A, 0xFF, 0x68, 0xF3, 0x2E, 0x66, 0x00])),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some((0x61_7220, &[0x55, 0x8B, 0xEC, 0x6A, 0xFF])),
+        Build::Gog => None,
     }
 }
 
 /// `FLC_Frame_Image`'s vtable: a `Sprite` preceded by it is a frame of an
 /// FLC animation (docs §16.9).
-const FLC_FRAME_VTABLE: u32 = 0x66_5450;
+const FLC_FRAME_VTABLE_PCG: u32 = 0x66_5450;
+const FLC_FRAME_VTABLE_STEAM: u32 = 0x68_24C0;
 
 /// If `sprite` is an FLC animation frame: its animation (`Flic_Anim_Info*`)
 /// and its chunk (block · (frames per block + 1) + frame, how unit art
 /// numbers frames).
 pub fn flc_frame(sprite: u32) -> Option<(u32, u32)> {
     let u32_at = |a: u32| Ptr32::<u32>::new(a).read().ok();
-    if u32_at(sprite.wrapping_sub(8))? != FLC_FRAME_VTABLE {
+    if !matches!(u32_at(sprite.wrapping_sub(8))?, FLC_FRAME_VTABLE_PCG | FLC_FRAME_VTABLE_STEAM) {
         return None;
     }
     let flic = u32_at(sprite.wrapping_sub(4)).filter(|&f| f != 0)?;

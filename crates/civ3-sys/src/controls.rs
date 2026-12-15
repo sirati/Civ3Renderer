@@ -109,7 +109,15 @@ pub fn sites(build: Build) -> Option<Sites> {
             main_gui: 0x9F_DB10,
             advisor: 0x9A_FD58,
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(Sites {
+            roots: 0xCC_F420,
+            root_count: 0xCC_FCDC,
+            modal: 0xCC_FC9C,
+            companion: 0xCC_FC98,
+            main_gui: 0xA2_0350,
+            advisor: 0x9D_2540,
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -138,18 +146,21 @@ const KEYED: u32 = 0x100_0000;
 
 /// Controls activated by a click: `Button`, its city screen subclass,
 /// their base, and the editable `TextBox` (focus/caret via native input).
-const BUTTON_VTABLES: [u32; 4] = [0x66_56C0, 0x66_5F20, 0x67_1550, 0x66_7188];
+const BUTTON_VTABLES: [u32; 8] = [
+    0x66_56C0, 0x66_5F20, 0x67_1550, 0x66_7188,
+    0x68_2728, 0x68_2F78, 0x68_E700, 0x68_4234,
+];
 /// `Context_Menu` and its subclass.
-pub const CONTEXT_MENU_VTABLES: [u32; 2] = [0x67_1AC0, 0x66_B240];
+pub const CONTEXT_MENU_VTABLES: [u32; 4] = [0x67_1AC0, 0x66_B240, 0x68_EDCC, 0x68_8340];
 /// The list a combo box opens (measured: the Science Advisor's "need
 /// direction" tech box): a modal form of its own, composed over the dialog
 /// holding the box (its frame; the entries are a list form, 0x666908,
 /// inside it). The box itself is a form of vtable 0x672328.
-pub const COMBO_LIST_VTABLES: [u32; 1] = [0x67_2160];
+pub const COMBO_LIST_VTABLES: [u32; 2] = [0x67_2160, 0x68_F620];
 /// A check box group's form part (`CheckBox` + 0x20).
-const CHECKBOX_VTABLE: u32 = 0x67_1C70;
+const CHECKBOX_VTABLES: [u32; 2] = [0x67_1C70, 0x68_EFB0];
 /// Where every list box's draw thunk (vtable +0x58) ends.
-const LIST_DRAW: u32 = 0x61_81E0;
+const LIST_DRAWS: [u32; 2] = [0x61_81E0, 0x63_8280];
 
 /// Deepest form tree walked, most children of a form, entries of a list.
 const MAX_DEPTH: u32 = 16;
@@ -411,7 +422,7 @@ fn walk(mem: &dyn Mem, sites: &Sites, known: &[u32], addr: u32, depth: u32, out:
         out.push(Control { rect: form.shown, kind: ControlKind::Button, id: addr as u64 });
     } else if CONTEXT_MENU_VTABLES.contains(&form.vtable) {
         context_menu(mem, &form, out);
-    } else if form.vtable == CHECKBOX_VTABLE {
+    } else if CHECKBOX_VTABLES.contains(&form.vtable) {
         check_boxes(mem, &form, out);
     } else if let Some(list) = list_parts(mem, &form) {
         list_box(mem, &form, list, out);
@@ -440,13 +451,13 @@ fn control_sized([_, _, w, h]: [i32; 4]) -> bool {
 const CLICK_CALLBACK: u32 = 0x244;
 /// `Base_Form`'s left button down and up (vtable +0x150, +0x154): a class
 /// with its own reacts to clicks itself (a `Button`, a combo box).
-const BASE_MOUSE: [(u32, u32); 2] = [(0x150, 0x60_8960), (0x154, 0x60_8A40)];
+const BASE_MOUSE: [(u32, [u32; 2]); 2] = [(0x150, [0x60_8960, 0x62_17E0]), (0x154, [0x60_8A40, 0x62_19A0])];
 
 /// Whether a click on `form` does something: it has a click callback, or
 /// its class handles the left button itself.
 fn acts_on_clicks(mem: &dyn Mem, form: &Form) -> bool {
     mem.u32(form.addr + CLICK_CALLBACK).is_some_and(|c| c != 0)
-        || BASE_MOUSE.iter().any(|&(slot, base)| mem.u32(form.vtable + slot).is_some_and(|f| f != 0 && f != base))
+        || BASE_MOUSE.iter().any(|&(slot, bases)| mem.u32(form.vtable + slot).is_some_and(|f| f != 0 && !bases.contains(&f)))
 }
 
 // Main_GUI::handle_click_in_status_panel (PCGames 0x555F30) tests these
@@ -503,7 +514,8 @@ pub fn status_unit_row(mem: &dyn Mem, sites: &Sites, controls: &[Control]) -> Op
     let [l, t, r, b] = rect_at(mem, sites.main_gui + UNIT_STATUS_RECT)?;
     // All units_32 images are sliced to the same cell dimensions. Refuse
     // another format instead of guessing native icon geometry.
-    let icons = mem.u32(0xB4_2184).filter(|&p| p != 0)?;
+    let icons_at = if sites.main_gui == 0xA2_0350 { 0xB6_49E4 } else { 0xB4_2184 };
+    let icons = mem.u32(icons_at).filter(|&p| p != 0)?;
     let (w, h) = (mem.i32(icons + crate::layout::SPRITE_WIDTH)?, mem.i32(icons + crate::layout::SPRITE_HEIGHT)?);
     if w != 32 || h != 32 { return None; }
     let y = t + (b - t) / 4 - h / 2 - 20;
@@ -701,9 +713,11 @@ pub struct ListParts {
 /// maybe `sub ecx,k`, `jmp 0x6181E0`; then G = F − [F−4] − k − 0x64,
 /// checked against G's virtual base table (F = G + 4 + vb[1]).
 fn list_parts(mem: &dyn Mem, form: &Form) -> Option<ListParts> {
-    if let Some((ecx, LIST_DRAW)) = typed_draw(mem, form) {
-        // (A typed control that is a list box.)
-        return list_at(mem, form, ecx.wrapping_sub(0x64));
+    if let Some((ecx, target)) = typed_draw(mem, form) {
+        if LIST_DRAWS.contains(&target) {
+            // (A typed control that is a list box.)
+            return list_at(mem, form, ecx.wrapping_sub(0x64));
+        }
     }
     let thunk = mem.u32(form.vtable + 0x58)?;
     let code: Vec<u8> = (0..11).map(|i| mem.u8(thunk + i)).collect::<Option<_>>()?;
@@ -715,7 +729,7 @@ fn list_parts(mem: &dyn Mem, form: &Form) -> Option<ListParts> {
         return None;
     }
     let rel = u32::from_le_bytes(code[jmp + 1..jmp + 5].try_into().ok()?);
-    if thunk.wrapping_add(jmp as u32 + 5).wrapping_add(rel) != LIST_DRAW {
+    if !LIST_DRAWS.contains(&thunk.wrapping_add(jmp as u32 + 5).wrapping_add(rel)) {
         return None;
     }
     let f = form.addr;

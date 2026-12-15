@@ -48,7 +48,11 @@ pub fn sites(build: Build) -> Option<Sites> {
             // call 0x4EED00
             frame: (0x5B_AAED, [0xE8, 0x0E, 0x42, 0xF3, 0xFF]),
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(Sites {
+            slide: (0x5C_96E0, &[0x83, 0xEC, 0x34, 0x53, 0x55]),
+            frame: (0x5C_990D, [0xE8, 0xCE, 0xE2, 0xF2, 0xFF]),
+        }),
+        Build::Gog => None,
     }
 }
 

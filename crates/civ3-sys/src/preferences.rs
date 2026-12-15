@@ -7,32 +7,60 @@ use std::cell::Cell;
 use inproc::{Ptr32, hook::HookError};
 use crate::Build;
 
-const FORM: u32 = 0xC7_2888;
-const VTABLE: u32 = 0x66_E628;
-const EFFECTS: u32 = 0x588AD0;
-const MUSIC: u32 = 0x588C20;
-const AUDIO: u32 = 0x588DB0;
-const CLOSE: u32 = 0x588040;
-const CHECKED: u32 = 0x61E290;
-const VISIBLE: u32 = 0x609AC0;
-const VISIBLE_PROLOGUE: &[u8] = &[0xF6, 0x81, 0xA0, 0, 0, 0, 1];
-const CHECK_PROLOGUE: &[u8] = &[0x8B, 0x01, 0x8B, 0x50, 0x08];
-const ENABLE_PROLOGUE: &[u8] = &[0x53, 0x8A, 0x5C, 0x24, 0x0C];
-const AUDIO_PROLOGUE: &[u8] = &[0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x08];
-const CLOSE_PROLOGUE: &[u8] = &[0x51, 0x53, 0x56, 0x8B, 0xF1];
-/// Parameters_Form button callback (vtable +0xD4). Id 0, the round Accept,
-/// sets the result byte +0xEC61 to 1 and then closes through vtable +8
-/// (0x588040), which commits. Native Return does not: its close runs with
-/// the byte still 0, and 0x587EA0 sets it only after the form is hidden.
-const BUTTON: u32 = 0x587E70;
-const BUTTON_PROLOGUE: &[u8] = &[0x8B, 0x44, 0x24, 0x04, 0x83, 0xF8, 0xFF];
+#[derive(Clone, Copy)]
+struct PrefsSites {
+    form: u32,
+    vtable: u32,
+    effects: (u32, &'static [u8]),
+    music: (u32, &'static [u8]),
+    audio: (u32, &'static [u8]),
+    close: (u32, &'static [u8]),
+    checked: (u32, &'static [u8]),
+    visible: (u32, &'static [u8]),
+    button: (u32, &'static [u8]),
+    cancel_effects_volume: (u32, [u8; 5]),
+    cancel_music_volume: (u32, [u8; 5]),
+    cancel_effects_enable: (u32, [u8; 5]),
+    cancel_effects_disable: (u32, [u8; 5]),
+}
+
 const ACCEPT_BUTTON_ID: u32 = 0;
-// Every direct sound-engine writer in native Cancel, before it restores
-// checkbox visuals through the staged callbacks. Each has a separate ABI.
-const CANCEL_EFFECTS_VOLUME: (u32, [u8; 5], u32) = (0x58820A, [0xE8, 0x21, 0x10, 0x07, 0x00], 0x5F9230);
-const CANCEL_MUSIC_VOLUME: (u32, [u8; 5], u32) = (0x588246, [0xE8, 0xE5, 0x0F, 0x07, 0x00], 0x5F9230);
-const CANCEL_EFFECTS_ENABLE: (u32, [u8; 5], u32) = (0x588270, [0xE8, 0x3B, 0x10, 0x07, 0x00], 0x5F92B0);
-const CANCEL_EFFECTS_DISABLE: (u32, [u8; 5], u32) = (0x588296, [0xE8, 0x15, 0x11, 0x07, 0x00], 0x5F93B0);
+
+fn prefs_sites(build: Build) -> Option<PrefsSites> {
+    match build {
+        Build::PcGames => Some(PrefsSites {
+            form: 0xC7_2888,
+            vtable: 0x66_E628,
+            effects: (0x588AD0, &[0x53, 0x8A, 0x5C, 0x24, 0x0C]),
+            music: (0x588C20, &[0x53, 0x8A, 0x5C, 0x24, 0x0C]),
+            audio: (0x588DB0, &[0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x08]),
+            close: (0x588040, &[0x51, 0x53, 0x56, 0x8B, 0xF1]),
+            checked: (0x61E290, &[0x8B, 0x01, 0x8B, 0x50, 0x08]),
+            visible: (0x609AC0, &[0xF6, 0x81, 0xA0, 0, 0, 0, 1]),
+            button: (0x587E70, &[0x8B, 0x44, 0x24, 0x04, 0x83, 0xF8, 0xFF]),
+            cancel_effects_volume: (0x58820A, [0xE8, 0x21, 0x10, 0x07, 0x00]),
+            cancel_music_volume: (0x588246, [0xE8, 0xE5, 0x0F, 0x07, 0x00]),
+            cancel_effects_enable: (0x588270, [0xE8, 0x3B, 0x10, 0x07, 0x00]),
+            cancel_effects_disable: (0x588296, [0xE8, 0x15, 0x11, 0x07, 0x00]),
+        }),
+        Build::Steam => Some(PrefsSites {
+            form: 0xC9_50E8,
+            vtable: 0x68_B700,
+            effects: (0x596200, &[0x53, 0x8A, 0x5C, 0x24, 0x0C]),
+            music: (0x596350, &[0x53, 0x8A, 0x5C, 0x24, 0x0C]),
+            audio: (0x596500, &[0x8B, 0x44, 0x24, 0x04, 0x83, 0xEC, 0x08]),
+            close: (0x595770, &[0x51, 0x53, 0x56, 0x8B, 0xF1]),
+            checked: (0x6413C0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44]),
+            visible: (0x6231A0, &[0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44]),
+            button: (0x5955A0, &[0x8B, 0x44, 0x24, 0x04, 0x83, 0xF8, 0xFF]),
+            cancel_effects_volume: (0x595940, [0xE8, 0xDB, 0x46, 0x07, 0x00]),
+            cancel_music_volume: (0x59597C, [0xE8, 0x9F, 0x46, 0x07, 0x00]),
+            cancel_effects_enable: (0x5959A6, [0xE8, 0x25, 0x47, 0x07, 0x00]),
+            cancel_effects_disable: (0x5959CC, [0xE8, 0x8F, 0x48, 0x07, 0x00]),
+        }),
+        Build::Gog => None,
+    }
+}
 
 inproc::fastcall_hook! { mod effects(form, edx; enabled, update_master) -> (); }
 inproc::fastcall_hook! { mod music(form, edx; enabled, update_master) -> (); }
@@ -67,7 +95,9 @@ fn cancel_native_audio(write: impl FnOnce()) {
     if PHASE.get() != Phase::Cancel { write(); }
 }
 
-fn real_form(form: u32) -> bool { form == FORM && Ptr32::<u32>::new(form).read().ok() == Some(VTABLE) }
+fn real_form(sites: PrefsSites, form: u32) -> bool {
+    form == sites.form && Ptr32::<u32>::new(form).read().ok() == Some(sites.vtable)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Apply { Effects(bool), Music(bool), Volumes(u32) }
@@ -149,32 +179,32 @@ pub struct Installed {
 /// and rollback together if any contract is unavailable. No global sound
 /// method or sound shutdown path is patched.
 pub fn install(build: Build) -> Result<Installed, HookError> {
-    if build != Build::PcGames { return Err(HookError::Unsupported); }
-    let checked = set_checked::Function::at(CHECKED, CHECK_PROLOGUE)?;
-    let visible = visible::Function::at(VISIBLE, VISIBLE_PROLOGUE)?;
-    let effects_fn = apply_effects::Function::at(EFFECTS, ENABLE_PROLOGUE)?;
-    let music_fn = apply_music::Function::at(MUSIC, ENABLE_PROLOGUE)?;
-    let audio_fn = apply_audio::Function::at(AUDIO, AUDIO_PROLOGUE)?;
-    let effects = effects::install_inline(EFFECTS, ENABLE_PROLOGUE, move |call| {
-        if !real_form(call.form) || PHASE.get() == Phase::Commit { return call.original(); }
+    let sites = prefs_sites(build).ok_or(HookError::Unsupported)?;
+    let checked = set_checked::Function::at(sites.checked.0, sites.checked.1)?;
+    let visible = visible::Function::at(sites.visible.0, sites.visible.1)?;
+    let effects_fn = apply_effects::Function::at(sites.effects.0, sites.effects.1)?;
+    let music_fn = apply_music::Function::at(sites.music.0, sites.music.1)?;
+    let audio_fn = apply_audio::Function::at(sites.audio.0, sites.audio.1)?;
+    let effects = effects::install_inline(sites.effects.0, sites.effects.1, move |call| {
+        if !real_form(sites, call.form) || PHASE.get() == Phase::Commit { return call.original(); }
         if let Err(error) = stage_enabled(call.form, call.enabled != 0, call.update_master != 0, true, checked) { log::error!("staging Preferences sound enable: {error}"); }
     })?;
-    let music = music::install_inline(MUSIC, ENABLE_PROLOGUE, move |call| {
-        if !real_form(call.form) || PHASE.get() == Phase::Commit { return call.original(); }
+    let music = music::install_inline(sites.music.0, sites.music.1, move |call| {
+        if !real_form(sites, call.form) || PHASE.get() == Phase::Commit { return call.original(); }
         if let Err(error) = stage_enabled(call.form, call.enabled != 0, call.update_master != 0, false, checked) { log::error!("staging Preferences music enable: {error}"); }
     })?;
-    let audio = audio::install_inline(AUDIO, AUDIO_PROLOGUE, |call| {
-        if !real_form(call.form) || PHASE.get() == Phase::Commit { return call.original(); }
+    let audio = audio::install_inline(sites.audio.0, sites.audio.1, move |call| {
+        if !real_form(sites, call.form) || PHASE.get() == Phase::Commit { return call.original(); }
         if let Err(error) = stage_audio(call.form, call.which, call.value) { log::error!("staging Preferences audio value: {error}"); }
     })?;
-    let cancel_effects = cancel_effects::install_call_site(CANCEL_EFFECTS_VOLUME.0, &CANCEL_EFFECTS_VOLUME.1, |call| cancel_native_audio(|| call.original()))?;
-    let cancel_music = cancel_music::install_call_site(CANCEL_MUSIC_VOLUME.0, &CANCEL_MUSIC_VOLUME.1, |call| cancel_native_audio(|| call.original()))?;
-    let cancel_enable = cancel_enable::install_call_site(CANCEL_EFFECTS_ENABLE.0, &CANCEL_EFFECTS_ENABLE.1, |call| cancel_native_audio(|| call.original()))?;
-    let cancel_disable = cancel_disable::install_call_site(CANCEL_EFFECTS_DISABLE.0, &CANCEL_EFFECTS_DISABLE.1, |call| cancel_native_audio(|| call.original()))?;
-    let close = close::install_inline(CLOSE, CLOSE_PROLOGUE, move |call| {
+    let cancel_effects = cancel_effects::install_call_site(sites.cancel_effects_volume.0, &sites.cancel_effects_volume.1, |call| cancel_native_audio(|| call.original()))?;
+    let cancel_music = cancel_music::install_call_site(sites.cancel_music_volume.0, &sites.cancel_music_volume.1, |call| cancel_native_audio(|| call.original()))?;
+    let cancel_enable = cancel_enable::install_call_site(sites.cancel_effects_enable.0, &sites.cancel_effects_enable.1, |call| cancel_native_audio(|| call.original()))?;
+    let cancel_disable = cancel_disable::install_call_site(sites.cancel_effects_disable.0, &sites.cancel_effects_disable.1, |call| cancel_native_audio(|| call.original()))?;
+    let close = close::install_inline(sites.close.0, sites.close.1, move |call| {
         // The same native visibility gate as the original close routine.
         // Static destruction or a duplicate close must never apply audio.
-        if !real_form(call.form) || visible.call(call.form) == 0 { return call.original(); }
+        if !real_form(sites, call.form) || visible.call(call.form) == 0 { return call.original(); }
         let accepted = Ptr32::<u8>::new(call.form + 0xEC61).read().ok() == Some(1);
         let Some(actions) = commit_plan(call.form, accepted) else {
             log::error!("Preferences audio draft was unreadable; retaining native closure");
@@ -199,11 +229,11 @@ pub fn install(build: Build) -> Result<Installed, HookError> {
 /// conquests.ini. Call only on the game's window thread from its message
 /// dispatch. Returns false when the form is not the open Preferences form.
 pub fn accept(build: Build) -> Result<bool, HookError> {
-    if build != Build::PcGames { return Err(HookError::Unsupported); }
-    let callback = button::Function::at(BUTTON, BUTTON_PROLOGUE)?;
-    let visible = visible::Function::at(VISIBLE, VISIBLE_PROLOGUE)?;
-    if !real_form(FORM) || visible.call(FORM) == 0 { return Ok(false); }
-    callback.call(FORM, ACCEPT_BUTTON_ID);
+    let sites = prefs_sites(build).ok_or(HookError::Unsupported)?;
+    let callback = button::Function::at(sites.button.0, sites.button.1)?;
+    let visible = visible::Function::at(sites.visible.0, sites.visible.1)?;
+    if !real_form(sites, sites.form) || visible.call(sites.form) == 0 { return Ok(false); }
+    callback.call(sites.form, ACCEPT_BUTTON_ID);
     Ok(true)
 }
 
@@ -238,34 +268,49 @@ mod tests {
     }
     #[test]
     fn native_accept_is_the_round_button_callback_that_sets_the_result_before_closing() {
+        let s = prefs_sites(Build::PcGames).unwrap();
         let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let game = std::path::Path::new(&install).join("Conquests/Civ3Conquests.exe");
         let Ok(bytes) = std::fs::read(&game) else { return eprintln!("native accept contract check skipped: {} unavailable", game.display()); };
         let code = |at: u32, length: usize| &bytes[(at - 0x401000 + 0x400) as usize..][..length];
         // .rdata VA 0x665000 is at raw offset 0x263A00 in this PE.
-        let slot = |offset: u32| u32::from_le_bytes(bytes[(VTABLE + offset - 0x665000 + 0x263A00) as usize..][..4].try_into().unwrap());
-        assert_eq!(slot(0xD4), BUTTON, "Button notifications reach the form's callback");
-        assert_eq!(slot(8), CLOSE, "the callback's vtable +8 call is the hooked closure");
-        assert_eq!(code(BUTTON, BUTTON_PROLOGUE.len()), BUTTON_PROLOGUE);
+        let slot = |offset: u32| u32::from_le_bytes(bytes[(s.vtable + offset - 0x665000 + 0x263A00) as usize..][..4].try_into().unwrap());
+        assert_eq!(slot(0xD4), s.button.0, "Button notifications reach the form's callback");
+        assert_eq!(slot(8), s.close.0, "the callback's vtable +8 call is the hooked closure");
+        assert_eq!(code(s.button.0, s.button.1.len()), s.button.1);
         // id 0: mov eax,[ecx]; mov byte [ecx+0xEC61],1; call [eax+8].
         assert_eq!(ACCEPT_BUTTON_ID, 0);
-        assert_eq!(code(BUTTON + 0x0B, 15), [0x75, 0x1B, 0x8B, 0x01, 0xC6, 0x81, 0x61, 0xEC, 0, 0, 0x01, 0xFF, 0x50, 0x08, 0xC2]);
+        assert_eq!(code(s.button.0 + 0x0B, 15), [0x75, 0x1B, 0x8B, 0x01, 0xC6, 0x81, 0x61, 0xEC, 0, 0, 0x01, 0xFF, 0x50, 0x08, 0xC2]);
     }
     #[test]
     fn preferences_callback_and_cancel_callsite_contracts_match_the_installed_game() {
+        let s = prefs_sites(Build::PcGames).unwrap();
+        let steam = prefs_sites(Build::Steam).unwrap();
+        let target = |(at, expected): (u32, [u8; 5])| {
+            let relative = i32::from_le_bytes(expected[1..5].try_into().unwrap());
+            at.wrapping_add(5).wrapping_add_signed(relative)
+        };
+        assert_eq!(target(steam.cancel_effects_volume), 0x60_A020);
+        assert_eq!(target(steam.cancel_music_volume), 0x60_A020);
+        assert_eq!(target(steam.cancel_effects_enable), 0x60_A0D0);
+        assert_eq!(target(steam.cancel_effects_disable), 0x60_A260);
         let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let game = std::path::Path::new(&install).join("Conquests/Civ3Conquests.exe");
         let Ok(bytes) = std::fs::read(&game) else { return eprintln!("native binary contract check skipped: {} unavailable", game.display()); };
         // This PCGames PE maps .text RVA0x1000 at raw offset0x400.
         let code = |at: u32, length: usize| &bytes[(at - 0x401000 + 0x400) as usize..][..length];
-        for (at, expected) in [(EFFECTS, ENABLE_PROLOGUE), (MUSIC, ENABLE_PROLOGUE), (AUDIO, AUDIO_PROLOGUE), (CLOSE, CLOSE_PROLOGUE), (CHECKED, CHECK_PROLOGUE), (VISIBLE, VISIBLE_PROLOGUE)] {
+        for (at, expected) in [s.effects, s.music, s.audio, s.close, s.checked, s.visible] {
             assert_eq!(code(at, expected.len()), expected, "{at:#x}");
         }
-        let guarded = [CANCEL_EFFECTS_VOLUME, CANCEL_MUSIC_VOLUME, CANCEL_EFFECTS_ENABLE, CANCEL_EFFECTS_DISABLE];
-        for (at, expected, target) in guarded {
+        let guarded = [
+            (s.cancel_effects_volume.0, s.cancel_effects_volume.1, 0x5F9230),
+            (s.cancel_music_volume.0, s.cancel_music_volume.1, 0x5F9230),
+            (s.cancel_effects_enable.0, s.cancel_effects_enable.1, 0x5F92B0),
+            (s.cancel_effects_disable.0, s.cancel_effects_disable.1, 0x5F93B0),
+        ];
+        for (at, expected, tgt) in guarded {
             assert_eq!(code(at, 5), expected, "{at:#x}");
-            let relative = i32::from_le_bytes(expected[1..5].try_into().unwrap());
-            assert_eq!(at.wrapping_add(5).wrapping_add_signed(relative), target);
+            assert_eq!(target((at, expected)), tgt);
         }
         // Check the complete native Cancel branch for any other direct
         // calls into this executable's sound engine, not just known sites.

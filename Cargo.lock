@@ -553,6 +553,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "civ3-steam"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "log",
+]
+
+[[package]]
+name = "civ3-steam-dll"
+version = "0.1.0"
+dependencies = [
+ "civ3-steam",
+ "civ3r-native",
+ "inproc",
+ "log",
+ "wine-unixlib",
+]
+
+[[package]]
 name = "civ3-sys"
 version = "0.1.0"
 dependencies = [
@@ -620,6 +639,7 @@ dependencies = [
  "bytemuck",
  "civ3-assets",
  "civ3-audio",
+ "civ3-steam",
  "civ3-ui",
  "env_logger",
  "handoff",

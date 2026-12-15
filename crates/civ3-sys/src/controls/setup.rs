@@ -7,14 +7,16 @@ use std::collections::BTreeMap;
 
 const TAG_HITMAP: u32 = 0x5000_0000;
 const WORLD_FORM: u32 = 0x67_0390;
+const WORLD_FORM_STEAM: u32 = 0x68_D438;
 const PLAYER_FORM: u32 = 0x66_E2F0;
+const PLAYER_FORM_STEAM: u32 = 0x68_B3D4;
 
 /// The setup screen form whose option mask `image` (a `PCX_Image`) is:
 /// the world setup's at +0x3958, the player setup's at +0x2B60. The game
 /// fills one rectangle per option into it with the option's index and
 /// looks its clicks and hovers up there (`PCX_Image::get_pixel`).
 pub fn mask_form(mem: &dyn Mem, image: u32) -> Option<u32> {
-    [(WORLD_FORM, 0x3958), (PLAYER_FORM, 0x2B60)].into_iter().find_map(|(vtable, offset)| {
+    [(WORLD_FORM, 0x3958), (WORLD_FORM_STEAM, 0x3958), (PLAYER_FORM, 0x2B60), (PLAYER_FORM_STEAM, 0x2B60)].into_iter().find_map(|(vtable, offset)| {
         let form = image.checked_sub(offset)?;
         (mem.u32(form)? == vtable).then_some(form)
     })
@@ -22,9 +24,14 @@ pub fn mask_form(mem: &dyn Mem, image: u32) -> Option<u32> {
 
 pub(super) fn controls(mem: &dyn Mem, form: &Form, out: &mut Vec<Control>) {
     let (pcx, last) = match form.vtable {
-        WORLD_FORM => (form.addr.checked_add(0x3958), 33),
-        PLAYER_FORM => {
-            let (Some(civs), Some(difficulties)) = (mem.u32(0x9C_3D74), mem.u32(0x9C_3D54)) else { return };
+        WORLD_FORM | WORLD_FORM_STEAM => (form.addr.checked_add(0x3958), 33),
+        PLAYER_FORM | PLAYER_FORM_STEAM => {
+            let (civs_at, diffs_at) = if form.vtable == PLAYER_FORM_STEAM {
+                (0x9E_65B4, 0x9E_6594)
+            } else {
+                (0x9C_3D74, 0x9C_3D54)
+            };
+            let (Some(civs), Some(difficulties)) = (mem.u32(civs_at), mem.u32(diffs_at)) else { return };
             if !(1..=64).contains(&civs) || !(1..=32).contains(&difficulties) { return; }
             (form.addr.checked_add(0x2B60), civs + difficulties + 26)
         }
@@ -106,15 +113,31 @@ pub struct TitleLayout {
 }
 
 pub fn title_layout(mem: &dyn Mem, build: crate::Build) -> Option<TitleLayout> {
-    if build != crate::Build::PcGames { return None; }
-    // A nested New Game/Preferences/etc. dialog blocks the title behind it.
-    if mem.u8(0xB4_25CA)? == 0 || mem.u32(0xCA_D384)? != 0 { return None; }
-    let (width, height) = (mem.i32(0x9C_72F8)?, mem.i32(0x9C_72FC)?);
-    let row_height = mem.i32(0xB3_E274)?;
-    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) || !(1..=256).contains(&row_height) { return None; }
-    Some(TitleLayout {
-        origin: ((width - 1024) / 2 + mem.i32(0x72_C2A4)?, (height - 1024) / 2 + mem.i32(0x72_C2A8)?),
-        row_height,
-        first: u32::from(mem.u32(0xA5_2CE8)? == 0),
-    })
+    match build {
+        crate::Build::PcGames => {
+            // A nested New Game/Preferences/etc. dialog blocks the title behind it.
+            if mem.u8(0xB4_25CA)? == 0 || mem.u32(0xCA_D384)? != 0 { return None; }
+            let (width, height) = (mem.i32(0x9C_72F8)?, mem.i32(0x9C_72FC)?);
+            let row_height = mem.i32(0xB3_E274)?;
+            if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) || !(1..=256).contains(&row_height) { return None; }
+            Some(TitleLayout {
+                origin: ((width - 1024) / 2 + mem.i32(0x72_C2A4)?, (height - 1024) / 2 + mem.i32(0x72_C2A8)?),
+                row_height,
+                first: u32::from(mem.u32(0xA5_2CE8)? == 0),
+            })
+        }
+        crate::Build::Steam => {
+            if mem.u8(0xB6_4E1E)? == 0 || mem.u32(0xCC_FC9C)? != 0 { return None; }
+            let (width, height) = (mem.i32(0x9E_9B38)?, mem.i32(0x9E_9B3C)?);
+            let row_height = mem.i32(0xB6_0AB4)?;
+            if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) || !(1..=256).contains(&row_height) { return None; }
+            // Steam's title menu (0x559BE0) uses hardcoded offsets +0xBB / +0x118 from (width-1024)/2, (height-768)/2.
+            Some(TitleLayout {
+                origin: ((width - 1024) / 2 + 0xBB, (height - 768) / 2 + 0x118),
+                row_height,
+                first: u32::from(mem.u32(0xA7_5520)? == 0),
+            })
+        }
+        crate::Build::Gog => None,
+    }
 }

@@ -17,7 +17,7 @@ out=${CIV3R_NATIVE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/native}
 target=${CARGO_TARGET_DIR:-$repo/target}
 cd "$repo"
 cargo build -q --release -p civ3r-native
-cargo build -q --release -p civ3r-native -p civ3-bridge -p civ3-sound-dll --target i686-pc-windows-gnu
+cargo build -q --release -p civ3r-native -p civ3-bridge -p civ3-sound-dll -p civ3-steam-dll --target i686-pc-windows-gnu
 mkdir -p "$out/i386-windows" "$out/x86_64-unix"
 cp -f "$target"/release/libciv3r_native.so "$out/x86_64-unix/civ3r_native.so"
 cp -f "$target"/i686-pc-windows-gnu/release/civ3r_native.dll "$out/i386-windows/civ3r_native.dll"
@@ -25,4 +25,10 @@ tools/mark-wine-builtin "$out/i386-windows/civ3r_native.dll"
 cp -f "$out/i386-windows/civ3r_native.dll" "$game/civ3r_native.dll"
 tools/install-bridge "$game" release
 tools/install-sound "$game" release
+if [ -f "$game/steam_api.dll" ] || [ -f "$game/steam_api_orig.dll" ]; then
+  if [ ! -f "$game/steam_api_orig.dll" ] && [ -f "$game/steam_api.dll" ]; then
+    mv "$game/steam_api.dll" "$game/steam_api_orig.dll"
+  fi
+  cp -f "$target/i686-pc-windows-gnu/release/steam_api.dll" "$game/steam_api.dll"
+fi
 echo "native renderer in $out"

@@ -29,7 +29,8 @@ pub struct Sites {
 pub fn sites(build: Build) -> Option<Sites> {
     match build {
         Build::PcGames => Some(Sites { sprite: 0xCA_D2D0, sprites: 0xA5_2200, stride: 0x2C, count: 23 }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(Sites { sprite: 0xCC_FBE8, sprites: 0xA7_4A38, stride: 0x2C, count: 23 }),
+        Build::Gog => None,
     }
 }
 

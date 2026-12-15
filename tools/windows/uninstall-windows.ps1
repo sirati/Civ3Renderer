@@ -17,7 +17,8 @@ if (Test-Path -LiteralPath (Join-Path $ResolvedGame "Conquests\Civ3Conquests.exe
 
 foreach ($pair in @(
     @("ifc23_orig.dll", "IFC23.dll"),
-    @("sound_orig.dll", "sound.dll")
+    @("sound_orig.dll", "sound.dll"),
+    @("steam_api_orig.dll", "steam_api.dll")
 )) {
     $backup = Get-ChildItem -LiteralPath $ConquestsDir -File | Where-Object { $_.Name -ieq $pair[0] } | Select-Object -First 1
     if ($backup) {

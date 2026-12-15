@@ -142,7 +142,7 @@ pub(super) fn list(m: &mut Fake, f: u32, status1: u32, layout: ItemLayout, count
     let thunk = 0x71_0000;
     m.form(f, vtable, status1, true, [100, 100, 300, 260], 0, &[]);
     m.put(vtable + 0x58, thunk);
-    let rel = LIST_DRAW.wrapping_sub(thunk + 8);
+    let rel = LIST_DRAWS[0].wrapping_sub(thunk + 8);
     m.bytes(thunk, &[0x2B, 0x49, 0xFC, 0xE9]);
     m.put(thunk + 4, rel);
     // (Trailing bytes the thunk read covers.)
@@ -313,7 +313,7 @@ fn context_menus_check_boxes_tabs_and_links() {
     m.put(menu + MENU_ITEMS + MENU_ITEM_BYTES + MENU_ITEM_STATUS, 1);
     // Check boxes: 4 in 2 rows of 2, 100×20, gap 4, at (0, 400).
     let check = 0x20_0000;
-    m.form(check, CHECKBOX_VTABLE, 0, true, [0, 400, 300, 450], 0, &[]);
+    m.form(check, CHECKBOX_VTABLES[0], 0, true, [0, 400, 300, 450], 0, &[]);
     let l = check + 0x578;
     for (field, v) in [(L_X0, 0), (L_Y0, 0), (L_GAP, 4), (L_LAYOUT, 0), (L_ROWS, 2), (L_WIDTH, 100), (L_HEIGHT, 20), (L_COUNT, 4)] {
         m.put(l + field, v);
@@ -645,6 +645,13 @@ fn native_title_layout_uses_actual_resolution_rows_and_modal_state() {
     m.bytes(0xB4_25CA, &[1]);
     assert_eq!(title_layout(&m, Build::Gog), None);
     assert_eq!(title_layout(&m, Build::Steam), None);
+    m.bytes(0xB6_4E1E, &[1]);
+    m.put(0xCC_FC9C, 0);
+    m.put(0x9E_9B38, 1920);
+    m.put(0x9E_9B3C, 1080);
+    m.put(0xB6_0AB4, 38);
+    m.put(0xA7_5520, 0);
+    assert_eq!(title_layout(&m, Build::Steam), Some(TitleLayout { origin: (635, 436), row_height: 38, first: 1 }));
     m.put(0xCA_D384, 0);
     m.put(0x9C_72F8, 1920);
     m.put(0x9C_72FC, 1080);

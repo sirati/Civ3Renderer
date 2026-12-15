@@ -107,7 +107,14 @@ pub fn pump_sites(build: Build) -> Option<PumpSites> {
             network_idle: (0x46_9685, [0xE8, 0x76, 0xC4, 0x02, 0x00]),
             animation: [(0x4D_BF29, [0xE8, 0x62, 0x8C, 0x14, 0x00]), (0x4D_7AE8, [0xE8, 0xA3, 0xD0, 0x14, 0x00])],
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(PumpSites {
+            modal: (0x61_CD95, [0xE8, 0xC6, 0xE5, 0x02, 0x00]),
+            human_goto: (0x4E_870E, [0xE8, 0x4D, 0x2C, 0x16, 0x00]),
+            human_idle: (0x4E_8746, [0xE8, 0x15, 0x2C, 0x16, 0x00]),
+            network_idle: (0x46_BDB5, [0xE8, 0x96, 0xE6, 0x02, 0x00]),
+            animation: [(0x4E_4835, [0xE8, 0x26, 0x6B, 0x16, 0x00]), (0x4E_0388, [0xE8, 0xD3, 0xAF, 0x16, 0x00])],
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -141,7 +148,15 @@ pub fn function_sites(build: Build) -> Option<FunctionSites> {
             // sub esp,2B4h
             city_form_draw: (0x41_9770, &[0x81, 0xEC, 0xB4, 0x02, 0x00, 0x00]),
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(FunctionSites {
+            find_visible_unit: (0x4E_C6E0, &[0x83, 0xEC, 0x1C, 0x53, 0x55]),
+            unit_select: (0x5D_50E0, &[0x64, 0xA1, 0x00, 0x00, 0x00, 0x00]),
+            perform_action_on_tile: (0x4E_F820, &[0x53, 0x55, 0x8B, 0x54, 0x24, 0x0C]),
+            issue_command: (0x4E_3430, &[0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x14]),
+            unit_can_perform_command: (0x5D_0670, &[0x53, 0x55, 0x56, 0x57, 0x8B, 0xF1]),
+            city_form_draw: (0x41_A5D0, &[0x81, 0xEC, 0xB4, 0x02, 0x00, 0x00]),
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -181,7 +196,17 @@ pub fn globals(build: Build) -> Option<Globals> {
             city_form: 0x74_09C0,
             diplo_form: 0xA3_51C0,
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(Globals {
+            modal_form: 0xCC_FC9C,
+            dialog_depth: 0xCC_FCA0,
+            game_type: 0x9D_24E4,
+            pbem: 0xA7_4FAC,
+            advisor_form: 0x9D_2540,
+            civilopedia_form: 0xA0_ADF0,
+            city_form: 0x75_ADA0,
+            diplo_form: 0xA5_7A00,
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -217,17 +242,21 @@ pub struct DialogState {
 /// A coherent bounded snapshot of the game's modal stack, oldest first.
 /// Sample on the game thread together with the UI's presented command frame.
 pub fn modal_stack(mem: &dyn crate::controls::Mem, build: Build) -> Option<[u32; 4]> {
-    if build != Build::PcGames { return None; }
-    let depth = mem.u32(0xCA_D388)?;
+    let (depth_at, stack_at, top_at) = match build {
+        Build::PcGames => (0xCA_D388, 0xCA_CD20, 0xCA_D384),
+        Build::Steam => (0xCC_FCA0, 0xCC_F630, 0xCC_FC9C),
+        Build::Gog => return None,
+    };
+    let depth = mem.u32(depth_at)?;
     if depth > 4 { return None; }
     let mut forms = [0; 4];
     for index in 0..depth as usize {
-        let form = mem.u32(0xCA_CD20 + index as u32 * 4)?;
+        let form = mem.u32(stack_at + index as u32 * 4)?;
         if form == 0 || forms[..index].contains(&form) { return None; }
         forms[index] = form;
     }
     let top = if depth == 0 { 0 } else { forms[depth as usize - 1] };
-    (mem.u32(0xCA_D384)? == top).then_some(forms)
+    (mem.u32(top_at)? == top).then_some(forms)
 }
 
 /// `Base_Form::is_visible` (0x609AC0): `Status2` (+0xA0) bit 0 set, and
@@ -340,6 +369,12 @@ mod tests {
             let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
             assert_eq!(at.wrapping_add(5).wrapping_add(rel as u32), 0x62_4B90, "{at:#x}");
         }
+        let s = pump_sites(Build::Steam).unwrap();
+        for (at, bytes) in [s.modal, s.human_goto, s.human_idle, s.animation[0], s.animation[1]] {
+            assert_eq!(bytes[0], 0xE8);
+            let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            assert_eq!(at.wrapping_add(5).wrapping_add(rel as u32), 0x64_B360, "{at:#x}");
+        }
         assert!(pump_sites(Build::Gog).is_none());
     }
 
@@ -349,6 +384,10 @@ mod tests {
         assert_eq!(bytes[0], 0xE8);
         let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
         assert_eq!(at.wrapping_add(5).wrapping_add(rel as u32), 0x49_5B00);
+        let (at, bytes) = pump_sites(Build::Steam).unwrap().network_idle;
+        assert_eq!(bytes[0], 0xE8);
+        let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        assert_eq!(at.wrapping_add(5).wrapping_add(rel as u32), 0x49_A450);
     }
 
     #[test]
@@ -393,7 +432,7 @@ mod modal_stack_tests {
         mem.0.insert(0xCA_D384, 0x4000);
         mem.0.insert(0xCA_CD20 + 4, 0x1000);
         assert_eq!(modal_stack(&mem, Build::PcGames), None);
-        assert_eq!(modal_stack(&mem, Build::Steam), None);
+        assert_eq!(modal_stack(&mem, Build::Gog), None);
     }
 }
 
@@ -425,7 +464,7 @@ mod map_labels_tests {
         // A cycle of parents ends.
         mem.0.insert(0x7000 + 0x130, ADVISOR);
         assert_eq!(map_labels_hidden(&mem, Build::PcGames), Some(false));
-        assert_eq!(map_labels_hidden(&mem, Build::Steam), None);
+        assert_eq!(map_labels_hidden(&mem, Build::Gog), None);
         assert_eq!(map_labels_hidden(&Memory(BTreeMap::new()), Build::PcGames), None);
     }
 }

@@ -68,6 +68,13 @@ Copy-Item -LiteralPath (Join-Path $BundleDir "IFC23.dll") -Destination (Join-Pat
 Copy-Item -LiteralPath (Join-Path $BundleDir "sound.dll") -Destination (Join-Path $ConquestsDir "sound.dll") -Force
 Copy-Item -LiteralPath (Join-Path $BundleDir "dllpath\i386-windows\civ3r_native.dll") -Destination (Join-Path $ConquestsDir "civ3r_native.dll") -Force
 
+$SteamShim = Join-Path $BundleDir "steam_api.dll"
+$HasSteam = (Get-ChildItem -LiteralPath $ConquestsDir -File | Where-Object { $_.Name -ieq "steam_api.dll" -or $_.Name -ieq "steam_api_orig.dll" } | Select-Object -First 1)
+if ((Test-Path -LiteralPath $SteamShim) -and $HasSteam) {
+    Backup-OriginalDll -Dir $ConquestsDir -Name "steam_api.dll" -BackupName "steam_api_orig.dll"
+    Copy-Item -LiteralPath $SteamShim -Destination (Join-Path $ConquestsDir "steam_api.dll") -Force
+}
+
 New-Item -ItemType Directory -Path $RuntimeDir -Force | Out-Null
 
 $SrcPath = (Resolve-Path -LiteralPath $BundleDir).Path

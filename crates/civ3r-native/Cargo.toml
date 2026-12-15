@@ -39,6 +39,9 @@ workspace = true
 [dependencies.civ3-audio]
 path = "../civ3-audio"
 
+[dependencies.civ3-steam]
+path = "../civ3-steam"
+
 [target]
 
 [target."cfg(not(target_arch = \"x86\"))"]

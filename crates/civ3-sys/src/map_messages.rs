@@ -18,6 +18,7 @@ inproc::fastcall_hook! {
 pub fn draw_site(build: Build) -> Option<crate::ui_hooks::Site> {
     match build {
         Build::PcGames => Some((0x4D_7E00, &[0x53, 0x8B, 0x5C, 0x24, 0x08])),
+        Build::Steam => Some((0x4E_06C0, &[0x53, 0x8B, 0x5C, 0x24, 0x08])),
         _ => None,
     }
 }

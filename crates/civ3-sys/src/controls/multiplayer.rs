@@ -52,7 +52,9 @@ use super::advisors::{CELL_BUTTON, CELL_HEADER, cell_id};
 use super::{Control, ControlKind, Form, Mem, empty, rect_at};
 
 pub const SETUP: u32 = 0x66_7540;
+pub const SETUP_STEAM: u32 = 0x68_4508;
 pub const LOBBY: u32 = 0x66_7000;
+pub const LOBBY_STEAM: u32 = 0x68_3F74;
 
 /// A game rule's row on the setup screen.
 pub const CELL_RULE: u32 = 16;
@@ -211,21 +213,23 @@ fn same_name(mem: &dyn Mem, a: u32, b: u32) -> Option<bool> {
 
 /// The lobby's own controls: (cell kind, index, rect in its pixels, kind).
 pub fn lobby(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, u32, [i32; 4], ControlKind)>> {
-    if mem.u32(form)? != LOBBY {
+    let vt = mem.u32(form)?;
+    if vt != LOBBY && vt != LOBBY_STEAM {
         return None;
     }
+    let empty_name = if vt == LOBBY_STEAM { 0x75_7DE0 } else { EMPTY_NAME };
     let mut out: Vec<(u32, u32, [i32; 4], ControlKind)> = L_CELLS
         .iter()
         .filter_map(|&(i, cell, index)| Some((cell, index, inclusive(mem, form + L_RECTS + 16 * i)?, ControlKind::Button)))
         .collect();
-    out.extend(games(mem, form).unwrap_or_default().into_iter().map(|(i, r)| (CELL_GAME, i, r, ControlKind::ListItem)));
+    out.extend(games(mem, form, empty_name).unwrap_or_default().into_iter().map(|(i, r)| (CELL_GAME, i, r, ControlKind::ListItem)));
     Some(out)
 }
 
 /// The lobby list's rows that select a game: (its entry, rect).
-fn games(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, [i32; 4])>> {
+fn games(mem: &dyn Mem, form: u32, empty_name: u32) -> Option<Vec<(u32, [i32; 4])>> {
     // (Named: as the click's walk, 0x481ABD.)
-    let named = |i: u32| same_name(mem, form + L_GAMES + L_GAME_SIZE * i, EMPTY_NAME).map(|same| !same);
+    let named = |i: u32| same_name(mem, form + L_GAMES + L_GAME_SIZE * i, empty_name).map(|same| !same);
     let mut out = Vec::new();
     let scroll = mem.i32(form + L_SCROLL)?.max(0);
     let rows = (L_LIST_Y.1 - 1 - L_LIST_Y.0) / L_ROW + 1;
@@ -250,10 +254,32 @@ fn games(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, [i32; 4])>> {
     Some(out)
 }
 
+/// Steam's MP_Setup form (vtable 0x684508) shifts the 0x620xx button rects by +0x28.
+fn setup_steam(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, u32, [i32; 4])>> {
+    let state = mem.i32(0x9B_2A80)?;
+    let fixed_players = mem.u8(form + S_FIXED_PLAYERS)? != 0;
+    let mut out = Vec::new();
+    if !fixed_players {
+        out.extend(inclusive(mem, form + S_RENAME + 0x28).map(|r| (CELL_BUTTON, 1, r)));
+    }
+    if !matches!(state, 3 | 4) {
+        out.extend(inclusive(mem, form + S_READY + 0x28).map(|r| (CELL_BUTTON, 0, r)));
+    }
+    let host = matches!(mem.i32(0x9D_24E4)?, 2 | 4);
+    if host {
+        out.extend(inclusive(mem, form + S_NAME + 0x28).map(|r| (CELL_BUTTON, 3, r)));
+        if mem.u8(form + S_COUNTDOWN + 0x28)? == 0 {
+            out.extend(inclusive(mem, form + S_LAUNCH + 0x28).map(|r| (CELL_BUTTON, 2, r)));
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn controls(mem: &dyn Mem, form: &Form, out: &mut Vec<Control>) {
     let cells: Vec<(u32, u32, [i32; 4], ControlKind)> = match form.vtable {
         SETUP => setup(mem, form.addr).unwrap_or_default().into_iter().map(|(c, i, r)| (c, i, r, ControlKind::Button)).collect(),
-        LOBBY => lobby(mem, form.addr).unwrap_or_default(),
+        SETUP_STEAM => setup_steam(mem, form.addr).unwrap_or_default().into_iter().map(|(c, i, r)| (c, i, r, ControlKind::Button)).collect(),
+        LOBBY | LOBBY_STEAM => lobby(mem, form.addr).unwrap_or_default(),
         _ => return,
     };
     for (cell, index, r, kind) in cells {

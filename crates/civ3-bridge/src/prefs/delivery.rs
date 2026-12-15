@@ -83,7 +83,8 @@ mod live {
         if message.id != 0 && message.id == accept_id() {
             // The game thread, between messages: where its own Button
             // notification would run the same callback.
-            match civ3_sys::preferences::accept(civ3_sys::Build::PcGames) {
+            let build = civ3_sys::Civ3::attach().map(|g| g.build).unwrap_or(civ3_sys::Build::PcGames);
+            match civ3_sys::preferences::accept(build) {
                 Ok(true) => log::info!("preferences: native Accept (round button callback)"),
                 Ok(false) => log::debug!("preferences: native Accept skipped, the form is no longer open"),
                 Err(error) => log::error!("preferences: native Accept unavailable: {error}"),

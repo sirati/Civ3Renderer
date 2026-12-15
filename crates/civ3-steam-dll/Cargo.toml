@@ -1,0 +1,29 @@
+[package]
+name = "civ3-steam-dll"
+description = "32-bit Windows steam_api.dll replacement: thin ABI shim forwarding Civilization III Steamworks calls through civ3r-native to the host Steam client"
+
+[package.edition]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.version]
+workspace = true
+
+[lib]
+name = "steam_api"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+civ3-steam = { path = "../civ3-steam" }
+civ3r-native = { path = "../civ3r-native" }
+log = { workspace = true }
+
+[dependencies.wine-unixlib]
+git = "https://github.com/sirati/wine-unixlib-rs.git"
+rev = "b77af5be4142ab94654019849222dbc9ab82cd90"
+
+[dependencies.inproc]
+git = "https://github.com/sirati/inproc-rs.git"
+rev = "de6d8a4198c20c1ab8e773c7e7344b87ef37a148"

@@ -83,7 +83,14 @@ pub fn sites(build: Build) -> Option<Sites> {
             // mov eax,[72D9A0h] / push esi
             delete_scenario_temp: (0x59_9F60, &[0xA1, 0xA0, 0xD9, 0x72, 0x00, 0x56]),
         }),
-        Build::Gog | Build::Steam => None,
+        Build::Steam => Some(Sites {
+            game_loop_left: (0x4F_FB5B, [0xE8, 0x90, 0xF2, 0x0B, 0x00]),
+            main_loop_left: (0x4F_FBE1, [0xE8, 0x0A, 0x09, 0x04, 0x00]),
+            restart: Ptr32::new(0xA4_ABE0),
+            save_scroll_speed: (0x4E_B2D0, &[0x8B, 0x81, 0xB8, 0x4D, 0x00, 0x00]),
+            delete_scenario_temp: (0x5A_7D30, &[0xA1, 0x20, 0xAA, 0x74, 0x00]),
+        }),
+        Build::Gog => None,
     }
 }
 
@@ -98,6 +105,9 @@ mod tests {
         let target = |(at, bytes): CallSite| at.wrapping_add(5).wrapping_add(u32::from_le_bytes(bytes[1..].try_into().unwrap()));
         assert_eq!(target(s.game_loop_left), 0x5B_0200);
         assert_eq!(target(s.main_loop_left), 0x53_5F80);
-        assert!(sites(Build::Gog).is_none() && sites(Build::Steam).is_none());
+        let steam = sites(Build::Steam).unwrap();
+        assert_eq!(target(steam.game_loop_left), 0x5B_EDF0);
+        assert_eq!(target(steam.main_loop_left), 0x54_04F0);
+        assert!(sites(Build::Gog).is_none());
     }
 }
