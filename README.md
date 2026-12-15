@@ -31,7 +31,6 @@ A GPU-driven replacement renderer and native audio engine for Civilization III: 
 ## Prerequisites
 
 - An existing **Civilization III: Complete** (Conquests) installation with **C3X** already installed.
-- **Nix** (for manual builds and development). If you do not have Nix yet, see [Setting up Nix](docs/nix-setup.md).
 
 ## Installation and development
 
