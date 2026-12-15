@@ -4,12 +4,9 @@ The latest reviewed isolated candidate is `31da02c`, combining Group 6 with
 the accepted standalone Group 7 implementation. Parent review accepted the
 scoped data/state/DC comparisons after independently replaying all three
 fixtures. Full Group 6 remains unaccepted because the final game exits on an
-unresolved HUD pixel query. See the [parent review](evidence/jgl-readback-review/review.json)
-and [current handover](jgl-continuation.md).
+unresolved HUD pixel query.
 
-Earlier direct-reader audit evidence remains at
-`/path/to/data/c3r-build/jgl-t3-d94deaaf/audit`, with input hashes, all 24
-call-site contexts and checked binary targets. Earlier Palace/source/data
+Earlier Palace/source/data
 evidence remains in the [replacement record](jgl-replacement.md). The
 separate [window/pump matrix](jgl-window-contracts.md) retains its accepted
 standalone scope and pending integrated game gates.
@@ -18,8 +15,7 @@ standalone scope and pending integrated game gates.
 
 This isolated continuation merges `339bac3` and accepted standalone Group 7
 `5ca2cf6` while retaining the parent's acceptance record. Group 6 remains
-unaccepted and `CIV3R_JGL=own` remains an explicit opt-in. Evidence for this
-round is `/path/to/data/c3r-build/jgl-group6-data-20261025`.
+unaccepted and `CIV3R_JGL=own` remains an explicit opt-in.
 
 [V] New binary comparisons found and corrected two concrete defects. Image
 `+0x38` traverses overlapping bytes forwards, observing preceding writes;
@@ -83,8 +79,7 @@ records are retained separately.
 
 This isolated continuation merges `339bac3` and accepted standalone Group 7
 `5ca2cf6` while retaining the parent's acceptance record. Group 6 remains
-unaccepted and `CIV3R_JGL=own` remains an explicit opt-in. Evidence for this
-round is `/path/to/data/c3r-build/jgl-group6-data-20261025`.
+unaccepted and `CIV3R_JGL=own` remains an explicit opt-in.
 
 [V] New binary comparisons found and corrected two concrete defects. Image
 `+0x38` traverses overlapping bytes forwards, observing preceding writes;

@@ -13,10 +13,10 @@
 # tools/civ3-play does, leaving the viewer the only window.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-export WINE=${WINE:-$(readlink -f "$HOME/.cache/civ3r-wine/wine-wow64")}
-export WINEPREFIX=${WINEPREFIX:-/path/to/civ3/wine-civ3-wow64}
+export WINE=${WINE:-$(command -v wine || true)}
+export WINEPREFIX=${WINEPREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/wine-prefix}
 export CIV3_GAME=${CIV3_GAME:-"$WINEPREFIX/drive_c/Games/Civilization III Complete/Conquests"}
-export WINEDLLPATH=${CIV3R_NATIVE_DIR:-/path/to/civ3/civ3r-native}
+export WINEDLLPATH=${CIV3R_NATIVE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/native}
 export WINEDLLOVERRIDES="civ3r_native=b;${WINEDLLOVERRIDES:-}"
 export CIV3R_VIEWER=native
 export CIV3R_GAME_RENDER=${CIV3R_GAME_RENDER:-off}

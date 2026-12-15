@@ -35,7 +35,7 @@ group = "Viewer@capture"
 "#;
 
 fn art() -> (Art, render_desc::Compiled) {
-    let prefix = std::env::var("WINEPREFIX").unwrap_or_else(|_| "/path/to/civ3/wine-civ3".into());
+    let prefix = std::env::var("WINEPREFIX").unwrap_or_default();
     let root = std::path::Path::new(&prefix).join("drive_c/Games");
     let files = civ3_assets::GameFiles::with_roots(vec![root.join("Civilization III Complete"), root]);
     let text = format!("{DESCRIPTION}\n{}", civ3_ui::loading_cursor::description());
@@ -204,7 +204,7 @@ fn cursor_shots() {
 /// game's files.
 #[test]
 fn the_civilopedia_pointer_from_the_games_art() {
-    let prefix = std::env::var("WINEPREFIX").unwrap_or_else(|_| "/path/to/civ3/wine-civ3".into());
+    let prefix = std::env::var("WINEPREFIX").unwrap_or_default();
     if !std::path::Path::new(&prefix).join("drive_c/Games/Civilization III Complete/Art/Cursor.pcx").exists() {
         return eprintln!("no game files, skipped");
     }

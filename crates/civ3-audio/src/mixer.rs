@@ -2693,10 +2693,14 @@ mod tests {
 
     #[test]
     fn renders_real_civ3_wav_mp3_amb_and_playlist_if_present() {
-        let conquests = Path::new("/path/to/civ3/civ3-src/Civilization III Complete/Conquests");
+        let Ok(install) = std::env::var("CIV3_INSTALL") else {
+            return;
+        };
+        let conquests = Path::new(&install).join("Conquests");
         if !conquests.is_dir() {
             return;
         }
+        let conquests = conquests.as_path();
         let mut engine = AudioEngine::new();
         engine.set_base_dir(conquests);
         engine.set_rng_seed(0xC1F3);

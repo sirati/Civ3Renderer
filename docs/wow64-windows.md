@@ -1,7 +1,7 @@
 # Windows target: Wine's WoW64 ported to Windows
 
 The game runs as 32-bit code in Wine's WoW64 layer, ported to x64
-Windows ([sirati/WineWoW64onWindows], `WineWoW64onWindows`).
+Windows ([sirati/WineWoW64onWindows]).
 The renderer runs as native x64 Windows code in the same process.
 
 The port runs 32-bit guest code only. Windows already is 64-bit, so all
@@ -75,7 +75,7 @@ keeps Wine's x64 companions from shadowing system DLLs.
 Civ III hosts, finds and joins network games through DirectPlay 8
 (`CoCreateInstance(CLSID_DirectPlay8Peer)`). Wine's builtin dpnet stubs
 `IDirectPlay8Peer::Host` (E_FAIL), so a hosted game gets no player row, no
-Ready box and no buttons (the laptop's VM, 2026-11-23). As on Linux
+Ready box and no buttons. As on Linux
 (`tools/install-directplay`), every WoW64 install therefore carries
 Microsoft's DirectPlay, the flake's `directplay` package: dplaysvr.exe,
 dplayx.dll, dpmodemx.dll, dpnet.dll, dpnhpast.dll, dpnhupnp.dll,

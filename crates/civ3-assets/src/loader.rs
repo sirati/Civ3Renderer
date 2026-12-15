@@ -588,7 +588,7 @@ mod tests {
     /// the glyph sheets (skipped without them).
     #[test]
     fn sizes_without_pixels_are_the_loaded_ones() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).is_dir() {
             return eprintln!("no Civ III install, skipped");
         }

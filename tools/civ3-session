@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Drives a Civilization III session in Wine on a private headless Wayland
-# session (~/wine-env/bin/wlh), for tests.
+# session (set WLH to your headless Wayland helper), for tests.
 #
 #   tools/civ3-session start            start sway + the game (fullscreen), wait for the menu
 #   tools/civ3-session newgame          New Game with the saved settings, found nothing, wait for turn 1
@@ -20,9 +20,9 @@
 # The game's own window stays shown next to the viewer here
 # (CIV3R_GAME_WINDOW=show, unless set otherwise): tests look at both.
 set -euo pipefail
-WLH=${WLH:-$HOME/winvm/bin/wlh}
-CIV3_WINE=${CIV3_WINE:-$HOME/winvm/civ3/civ3-wine}
-GAME=${CIV3_GAME:-"/path/to/civ3/wine-civ3/drive_c/Games/Civilization III Complete/Conquests"}
+WLH=${WLH:?set WLH to a headless Wayland session helper}
+CIV3_WINE=${CIV3_WINE:-$(command -v wine || true)}
+GAME=${CIV3_GAME:?set CIV3_GAME to the Conquests directory}
 eval "$("$WLH" env)"
 export CIV3R_GAME_WINDOW=${CIV3R_GAME_WINDOW:-show}
 # The bridge hooks the game (traces, probes) even where no viewer is asked

@@ -5,7 +5,7 @@ use civ3_assets::{GameFiles, flc, pcx};
 
 fn files() -> Option<GameFiles> {
     let install = std::env::var("CIV3_INSTALL")
-        .unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        .unwrap_or_default();
     std::path::Path::new(&install).is_dir().then(|| GameFiles::complete(install))
 }
 

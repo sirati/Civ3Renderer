@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -64,7 +65,8 @@ env = os.environ.copy()
 env.update(WINEPREFIX=str(out/'prefix'), WINEDEBUG='-all', WINEDLLOVERRIDES='mscoree,mshtml=')
 env.pop('DISPLAY', None)
 env.pop('WAYLAND_DISPLAY', None)
-wine = pathlib.Path(os.environ.get('CIV3R_WINE', pathlib.Path.home()/'.cache/civ3r-wine/wine'))/'bin/wine'
+wine_root = os.environ.get('CIV3R_WINE')
+wine = (pathlib.Path(wine_root)/'bin/wine') if wine_root else pathlib.Path(shutil.which('wine') or 'wine')
 result = subprocess.run([str(wine), str(out/'oracle.exe'), str(out/'sheet.indexed'), str(out)], env=env, text=True, capture_output=True)
 (out/'stdout.txt').write_text(result.stdout)
 (out/'stderr.txt').write_text(result.stderr)

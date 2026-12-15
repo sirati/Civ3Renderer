@@ -4,8 +4,6 @@
 
 use civ3_ui::blit::{CALL_SITES, SCALED};
 
-const DIR: &str = "/path/to/civ3/civ3-src-c3x28/Civilization III Complete/Conquests";
-
 /// The exe's bytes at virtual address `va` (image base 0x400000).
 fn reader(path: &str) -> Option<impl Fn(u32, usize) -> Vec<u8>> {
     let data = std::fs::read(path).ok()?;
@@ -27,7 +25,13 @@ fn reader(path: &str) -> Option<impl Fn(u32, usize) -> Vec<u8>> {
 fn exes() -> Vec<String> {
     let paths: Vec<String> = match std::env::var("CIV3_EXE") {
         Ok(p) => vec![p],
-        Err(_) => ["Civ3Conquests-Unmodded.exe", "Civ3Conquests.exe"].iter().map(|f| format!("{DIR}/{f}")).collect(),
+        Err(_) => match std::env::var("CIV3_INSTALL") {
+            Ok(root) => ["Civ3Conquests-Unmodded.exe", "Civ3Conquests.exe"]
+                .iter()
+                .map(|f| format!("{root}/Conquests/{f}"))
+                .collect(),
+            Err(_) => Vec::new(),
+        },
     };
     let found: Vec<String> = paths.into_iter().filter(|p| std::path::Path::new(p).exists()).collect();
     if found.is_empty() {

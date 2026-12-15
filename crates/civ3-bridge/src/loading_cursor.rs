@@ -34,7 +34,7 @@ mod tests {
     fn hourglass_frames_turn_in_twelve_steps_and_sit_left_of_the_loading_bar() {
         // The system's wait cursor from the Wine prefix if there is one
         // (clear frames if not).
-        let prefix = std::env::var("WINEPREFIX").unwrap_or_else(|_| "/path/to/civ3/wine-civ3".into());
+        let prefix = std::env::var("WINEPREFIX").unwrap_or_default();
         let files = civ3_assets::GameFiles::with_roots(vec![std::path::Path::new(&prefix).join("drive_c/Games")]);
         let desc = render_desc::Description::parse(&format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", description())).unwrap();
         let loader = civ3_assets::loader::Civ3Loader::new(files);

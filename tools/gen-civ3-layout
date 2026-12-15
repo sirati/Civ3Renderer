@@ -7,8 +7,8 @@
 #
 # writes crates/civ3-sys/src/layout.rs from crates/civ3-sys/layout.fields
 # (the game's structs) and crates/civ3-sys/src/c3x_layout.rs from
-# crates/civ3-sys/c3x.fields (C3X's own state; needs a C3X with districts,
-# default the C3X source at /path/to/civ3/c3x-src), which also gets the
+# crates/civ3-sys/c3x.fields (C3X's own state; needs a C3X source directory
+# with districts), which also gets the
 # district ids and work area tables of C3X's injected_code.c appended.
 # Field lists:
 #   Struct                -> SIZE of the struct
@@ -18,7 +18,7 @@
 #   value NAME c-expr     -> a constant (e.g. an enum value or a macro)
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-c3x=${1:-/path/to/civ3/c3x-src}
+c3x=${1:-${C3X_SRC:?pass C3X source directory or set C3X_SRC}}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 ident() { echo "$1" | tr '.[]' '___' | sed 's/__*/_/g; s/_$//' | tr '[:lower:]' '[:upper:]'; }

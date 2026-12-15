@@ -11,8 +11,8 @@
 #   WINEDLLPATH=$out  CIV3R_VIEWER=native  [CIV3R_GAME_MAP=off]
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-game=${1:-"/path/to/civ3/wine-civ3-wow64/drive_c/Games/Civilization III Complete/Conquests"}
-out=${CIV3R_NATIVE_DIR:-/path/to/civ3/civ3r-native}
+game=${1:-${CIV3_GAME:?pass Conquests directory or set CIV3_GAME}}
+out=${CIV3R_NATIVE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/native}
 # Cargo's output directory (CARGO_TARGET_DIR, else the repository's target/).
 target=${CARGO_TARGET_DIR:-$repo/target}
 cd "$repo"

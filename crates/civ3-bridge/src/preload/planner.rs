@@ -547,9 +547,7 @@ mod tests {
     #[test]
     fn real_wwii_scenario_prewarm_is_header_only_and_stays_under_admission_cap() {
         let install =
-            std::path::PathBuf::from(std::env::var("CIV3_INSTALL").unwrap_or_else(|_| {
-                "/path/to/civ3/civ3-src/Civilization III Complete".into()
-            }));
+            std::path::PathBuf::from(std::env::var("CIV3_INSTALL").unwrap_or_default());
         if !install.is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }

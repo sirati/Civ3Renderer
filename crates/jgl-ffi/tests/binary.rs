@@ -8,8 +8,6 @@ use std::mem::offset_of;
 use jgl::slots::Class;
 use jgl_ffi::layout::{JglColorTable, JglFont, JglGraphics, JglImage, JglSprite};
 
-const DATASET: &str = "/path/to/civ3/civ3-src-c3x28/Civilization III Complete/Conquests/jgl.dll";
-
 /// jgl.dll's sections, enough to read it at RVAs.
 struct Pe {
     data: Vec<u8>,
@@ -20,7 +18,9 @@ struct Pe {
 
 impl Pe {
     fn load() -> Option<Pe> {
-        let path = std::env::var("CIV3_JGL_DLL").unwrap_or_else(|_| DATASET.into());
+        let path = std::env::var("CIV3_JGL_DLL")
+            .ok()
+            .or_else(|| std::env::var("CIV3_INSTALL").ok().map(|r| format!("{r}/Conquests/jgl.dll")))?;
         let data = std::fs::read(&path).ok()?;
         let u16_at = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
         let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());

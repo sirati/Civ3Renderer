@@ -1,7 +1,7 @@
 # Steam multiplayer through the native Steam client (design)
 
 Status: design only. Nothing here is implemented. No Steam build of
-Civ III is on papa, so facts about it come from public sources and are
+Civ III is available locally, so facts about it come from public sources and are
 marked as such. Before stage 1 starts, the first step is to look at the real
 files.
 
@@ -16,7 +16,7 @@ Linux and the Mac Steam client on macOS, not a Windows Steam inside Wine.
   [PC Gamer](https://www.pcgamer.com/civilization-iii-now-has-steamworks-multiplayer-support/)).
   The patch notes say LAN and Direct IP are gone from that build. Retail and
   GOG builds were not changed. They use DirectPlay 8 for LAN and Direct IP;
-  see [the Neo notes](macos-host.md#multiplayer-needs-native-directplay).
+  see [the macOS notes](macos.md#multiplayer-needs-native-directplay).
 - A third-party reverse-engineering note
   ([sp00nznet/civ3 RECON.md](https://github.com/sp00nznet/civ3/blob/HEAD/docs/RECON.md))
   reports the following for the Steam `Civ3Conquests.exe` (VC6, linked 2015-03-19):
@@ -126,14 +126,14 @@ for free but brings a C++ build and the licence question below.
 
 - Mac Steam has been a Universal (arm64 + x86_64) app since the June 2025
   beta ([9to5mac](https://9to5mac.com/2025/06/12/steam-finally-goes-native-on-apple-silicon-heres-how-to-try-it/)).
-  `steamclient.dylib` has no i386 slice. Check its arm64 slice on Neo with
+  `steamclient.dylib` has no i386 slice. Check its arm64 slice on Apple Silicon with
   `lipo -info`.
-- Our Unix side on Neo is an ARM64 Mach-O unixlib loaded by native ARM64
+- Our Unix side on Apple Silicon is an ARM64 Mach-O unixlib loaded by native ARM64
   Wine, the same as `civ3r_native.so`. It can `dlopen` the arm64 slice of
   `steamclient.dylib` directly, with no Rosetta. The 32-bit PE side runs
   under FEX like the game, and the thunk from 32-bit PE to 64-bit native code
   is our existing new-WoW64 unix call. This is the same arrangement as the
-  renderer, which works on Neo today.
+  renderer, which works on Apple Silicon today.
 - An x86_64 Wine under Rosetta (the older `wine-runtime` install) would need
   the x86_64 slice instead. Do not mix the two: one Wine, one slice.
 - Reported problems with Proton's code on macOS:
@@ -153,7 +153,7 @@ for free but brings a C++ build and the licence question below.
   [neutron](https://github.com/lixsldotnet/neutron).
 
   neutron (arm64 Wine + FEX) cannot run 32-bit games. That is a limit of its
-  ARM64EC loader. Our new-WoW64 setup already runs the 32-bit game on Neo.
+  ARM64EC loader. Our new-WoW64 setup already runs the 32-bit game on Apple Silicon.
 - Linux: Steam's 64-bit client is in beta since 2026-10. Proton's
   `~/.steam/sdk64/steamclient.so` path covers it. Only the 64-bit
   `steamclient.so` is needed.
@@ -179,7 +179,7 @@ for free but brings a C++ build and the licence question below.
 
 | Stage | Work | Effort | Main risk |
 | --- | --- | --- | --- |
-| 0 | Inspect the Steam build: `strings` of `steam_api.dll` and the exe for interface versions; one session with builtin dpnet and `+dpnet` to see whether DirectPlay carries the game after the Steam lobby. | 0.5 day | Needs the Steam files on papa. |
+| 0 | Inspect the Steam build: `strings` of `steam_api.dll` and the exe for interface versions; one session with builtin dpnet and `+dpnet` to see whether DirectPlay carries the game after the Steam lobby. | 0.5 day | Needs a Steam Civ III installation locally. |
 | 1 | Linux spike: a builtin `steamclient.dll` and unixlib that answer `CreateInterface` for `SteamClient0xx`, `SteamUser`, `SteamFriends`, `SteamUtils`, plus `Steam_BGetCallback`; `SteamAPI_Init` succeeds against the native client. | 3-5 days | The `steam_api` to client handshake (pipe and user handles, `ActiveProcess` keys). |
 | 2 | Lobbies: `ISteamMatchmaking` (create, join, list, lobby data, chat) and their callbacks and call results; two Linux accounts reach the game's setup screen. | 4-6 days | Callback struct packing; call results with 64-bit handles from a 32-bit caller. |
 | 3 | Game traffic: if stage 0 shows DirectPlay, nothing new, because the native DirectPlay install covers it. If `ISteamNetworking` (P2P), thunk its send/read/session calls. | 0-4 days | NAT relay behaviour; packet sizes. |

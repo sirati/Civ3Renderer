@@ -9,7 +9,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 uninstall=0
 if [ "${1:-}" = --uninstall ]; then uninstall=1; shift; fi
-dir=${1:-"/path/to/civ3/wine-civ3-wow64/drive_c/Games/Civilization III Complete/Conquests"}
+dir=${1:-${CIV3_GAME:?pass Conquests directory or set CIV3_GAME}}
 profile=${2:-release}
 # Cargo's output directory (CARGO_TARGET_DIR, else the repository's target/).
 target=${CARGO_TARGET_DIR:-$repo/target}

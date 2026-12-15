@@ -128,7 +128,7 @@ const DIALOG: u32 = 300;
 const BACKGROUND: u32 = 10;
 
 fn install() -> Option<std::path::PathBuf> {
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let path = std::path::PathBuf::from(install);
     path.join("Art/Flics/Al_01.FLC").is_file().then_some(path)
 }

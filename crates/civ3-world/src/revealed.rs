@@ -273,7 +273,7 @@ mod tests {
 
     /// The game's own scenarios (an installation at `CIV3_INSTALL`).
     fn scenario(name: &str) -> Option<Biq> {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let path = std::path::Path::new(&install).join("Conquests/Conquests").join(name);
         path.is_file().then(|| Biq::open(&path).unwrap())
     }

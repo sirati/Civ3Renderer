@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use civ3_assets::biq::{Biq, Owner};
 
 fn install() -> Option<PathBuf> {
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let path = PathBuf::from(install);
     path.is_dir().then_some(path)
 }

@@ -17,7 +17,7 @@
 #                 pseudo-random positions of the city, land and anchor tiles
 # Each line is "name 0x<FNV-1a 64 over the results as 32-bit integers>".
 set -euo pipefail
-c3x=${1:-/path/to/civ3/c3x-src}
+c3x=${1:-${C3X_SRC:?pass C3X source directory or set C3X_SRC}}
 src=$c3x/injected_code.c
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 

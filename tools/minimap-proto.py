@@ -22,7 +22,7 @@ import os
 import numpy as np
 from PIL import Image
 
-INSTALL = "/path/to/civ3/civ3-src/Civilization III Complete"
+INSTALL = os.environ.get("CIV3_INSTALL", "")
 
 # Terrain colours (0x57A914..0x57AB1A, jump table 0x57ACA4 indexed by Tile::m50 = SquareType bits 12..15).
 # The exe holds the RGB565 constant C and the RGB555 value C + K; the screen surface is RGB555.

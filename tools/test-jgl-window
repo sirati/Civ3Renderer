@@ -9,7 +9,7 @@ mkdir -p "$evidence"
 evidence=$(cd "$evidence" && pwd)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$evidence/target}
 export CARGO_INCREMENTAL=0
-wine_dir=${CIV3R_JGL_WINDOW_WINE:-$(readlink -f "$HOME/.cache/civ3r-wine/wine-wow64")}
+wine_dir=${CIV3R_JGL_WINDOW_WINE:-$(dirname "$(dirname "$(command -v wine)")")}
 xserver=${CIV3R_JGL_WINDOW_XVFB:-$(nix build --no-link --print-out-paths --inputs-from "$repo" nixpkgs#xorg-server)}
 test_name=${1:-owned_window}
 profile_args=()
@@ -62,7 +62,7 @@ export CIV3R_JGL_WINDOW_PRIVATE=1
 # X11's explorer may remain alive after initialization. It belongs to this
 # prefix and is stopped by cleanup; waiting for its exit here prevents tests.
 timeout 60 "$wine_dir/bin/wineboot" -i > "$evidence/wineboot.log" 2>&1
-export CIV3_JGL_DLL=${CIV3_JGL_DLL:-'Z:\mnt\datasets\winvm\civ3-src-c3x28\Civilization III Complete\Conquests\jgl.dll'}
+export CIV3_JGL_DLL=${CIV3_JGL_DLL:?set CIV3_JGL_DLL to the Windows path of jgl.dll}
 sha256sum "$binary" > "$evidence/test-binary.sha256"
 cp --reflink=auto "$binary" "$evidence/$test_name.exe"
 git -C "$repo" rev-parse HEAD > "$evidence/source-head.txt"

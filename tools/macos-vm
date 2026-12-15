@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export OSX_KVM_VM_ROOT=${OSX_KVM_VM_ROOT:-${CIV3R_MACVM_ROOT:-/path/to/data/macvm}}
+export OSX_KVM_VM_ROOT=${OSX_KVM_VM_ROOT:-${CIV3R_MACVM_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/civ3r/macvm}}
 if command -v osx-kvm-manager >/dev/null 2>&1; then exec osx-kvm-manager "$@"; fi
-vm_flake=${CIV3R_MACVM_FLAKE:-git+ssh://git@github.com/sirati/nix-osx-kvm.git?rev=bc6f76cff637fc7dffa9eb00d3bb1af02d01435a}
+vm_flake=${CIV3R_MACVM_FLAKE:-github:sirati/nix-osx-kvm/bc6f76cff637fc7dffa9eb00d3bb1af02d01435a}
 exec nix run "$vm_flake#manager" -- "$@"

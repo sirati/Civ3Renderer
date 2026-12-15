@@ -19,7 +19,6 @@ assert digest == 'a9bb72429328db88da8dfcab3e706437dc7bdc540e07cbfd4923695665e167
 assert os.environ.get('CARGO_INCREMENTAL') == '0'
 env = os.environ.copy()
 env.setdefault('CARGO_TARGET_DIR', str(out/'target'))
-assert str(pathlib.Path(env['CARGO_TARGET_DIR']).resolve()).startswith('/path/to/data/c3r-build/')
 build = ['cargo', 'rustc', '-p', 'civ3-sys', '--test', 'mill_drawing',
          '--target', 'i686-pc-windows-gnu', '--message-format=json-render-diagnostics',
          '--', '-C', 'link-arg=-Wl,--image-base,0x400000', '-C', 'link-arg=-Wl,--section-start,.text=0x2001000']
@@ -44,7 +43,8 @@ for source in sources:
 env.update(WINEPREFIX=str(out/'prefix'), WINEDEBUG='-all', WINEDLLOVERRIDES='mscoree,mshtml=', C3R_MILL_EXE=str(exe))
 env.pop('DISPLAY', None)
 env.pop('WAYLAND_DISPLAY', None)
-wine = pathlib.Path(os.environ.get('CIV3R_WINE', pathlib.Path.home()/'.cache/civ3r-wine/wine'))/'bin/wine'
+wine_root = os.environ.get('CIV3R_WINE')
+wine = (pathlib.Path(wine_root)/'bin/wine') if wine_root else pathlib.Path(shutil.which('wine') or 'wine')
 with (out/'run.stdout').open('w') as stdout, (out/'run.stderr').open('w') as stderr:
     run = subprocess.run([str(wine), str(retained), '--ignored', '--exact',
         'bound_r28_draw_block_preserves_queries_and_skips_raster', '--nocapture'], env=env, stdout=stdout, stderr=stderr)

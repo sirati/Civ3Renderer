@@ -124,7 +124,7 @@ impl Previewed {
 /// Whether the saved settings at `path` ask for a window, not fullscreen,
 /// at start (`Display::windowed`; unreadable settings do not).
 pub fn saved_windowed(path: &std::path::Path) -> bool {
-    Settings::load(path).is_ok_and(|s| s.display.windowed)
+    civ3_ui::viewer::load_settings(path).is_ok_and(|s| s.display.windowed)
 }
 /// On (a switch value) when the game runs on macOS: macOS-only settings
 /// show only then (`show_if`).
@@ -435,9 +435,9 @@ impl Prefs {
     pub fn load(path: PathBuf) -> Self {
         // (An unreadable file is not a first run: nothing saves over it
         // unasked.)
-        let settings = Settings::load(&path).unwrap_or_else(|e| {
+        let settings = civ3_ui::viewer::load_settings(&path).unwrap_or_else(|e| {
             log::warn!("settings: {e}; using the defaults (saved when changes are accepted)");
-            Settings { first_run: viewer_settings::FirstRun::done(), ..Settings::default() }
+            Settings { first_run: viewer_settings::FirstRun::done(), ..civ3_ui::viewer::default_settings() }
         });
         let first_run = !settings.first_run.preferences_shown;
         if first_run {
@@ -954,8 +954,9 @@ impl Prefs {
         let settings = self.draft.as_mut().unwrap_or(&mut self.settings);
         let before = settings.clone();
         let previous = before.resolution.pixel_scale;
-        settings.layout = viewer_settings::Layout::default();
-        settings.resolution = viewer_settings::Resolution::default();
+        let defaults = civ3_ui::viewer::default_settings();
+        settings.layout = defaults.layout;
+        settings.resolution = defaults.resolution;
         let changed = *settings != before;
         log::warn!("settings: layout and resolution reset to defaults (Ctrl+Shift+Backspace)");
         if changed && self.draft.is_none() { self.save(); }
@@ -1315,7 +1316,7 @@ mod tests {
         assert!(!prefs.settings().accessibility.stack_backdrop, "previewed");
         prefs.action("cancel", &mut Vec::new());
         prefs.action("discard", &mut Vec::new());
-        assert_eq!(prefs.settings().accessibility, Default::default());
+        assert_eq!(prefs.settings().accessibility, civ3_ui::viewer::default_settings().accessibility);
     }
 
     #[test]
@@ -1525,16 +1526,16 @@ mod tests {
         p.update(Some(&f), Some(FORM), (1024, 768), None);
         assert!(click(&mut p, 80, 563).is_empty());
         assert!(click(&mut p, 104, 611).is_empty());
-        assert!(p.editing().input.capture_function_keys && !p.editing().input.media_keys_as_function_keys);
+        assert!(p.editing().input.capture_function_keys && p.editing().input.media_keys_as_function_keys);
         p.host_macos = true;
         p.update(Some(&f), Some(FORM), (1024, 768), None);
-        // Capturing on by default, the media keys off: each switches.
+        // Capturing and media keys on by default: each switches.
         assert!(click(&mut p, 104, 611).is_empty());
-        assert!(p.editing().input.media_keys_as_function_keys);
+        assert!(!p.editing().input.media_keys_as_function_keys);
         assert!(click(&mut p, 80, 563).is_empty());
         assert!(!p.editing().input.capture_function_keys);
         assert!(click(&mut p, 104, 611).is_empty());
-        assert!(!p.editing().input.media_keys_as_function_keys);
+        assert!(p.editing().input.media_keys_as_function_keys);
         assert!(click(&mut p, 80, 563).is_empty());
         assert!(p.editing().input.capture_function_keys);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1672,11 +1673,8 @@ mod tests {
         assert_eq!(p.editing().input.map_movement, viewer_settings::MapMovement::Drag);
         assert!(click(&mut p, 250, 389).is_empty());
         assert_eq!(p.editing().input.map_movement, viewer_settings::MapMovement::EdgeScroll);
-        // Snapping lists to items: only with smooth scrolling, on by default.
-        assert!(click(&mut p, 580, 319).is_empty());
-        assert!(p.editing().input.snap_lists_to_items, "disabled without smooth scrolling");
-        assert!(click(&mut p, 560, 297).is_empty());
-        assert!(p.editing().input.smooth_menu_scrolling);
+        // Snapping lists to items: only with smooth scrolling; both on by default.
+        assert!(p.editing().input.smooth_menu_scrolling && p.editing().input.snap_lists_to_items);
         assert!(click(&mut p, 580, 319).is_empty());
         assert!(!p.editing().input.snap_lists_to_items);
         assert_eq!(p.settings().input.snap_lists_to_items, false, "previews at once");
@@ -1684,19 +1682,21 @@ mod tests {
         assert!(p.editing().input.snap_lists_to_items);
         assert!(click(&mut p, 560, 297).is_empty());
         assert!(!p.editing().input.smooth_menu_scrolling);
-        // Alt mode in menus, on the Accessibility tab: on by default, off, on again.
+        assert!(click(&mut p, 580, 319).is_empty());
+        assert!(p.editing().input.snap_lists_to_items, "disabled without smooth scrolling");
+        // Alt mode in menus, on the Accessibility tab: off by default, on, off again.
         assert!(click(&mut p, 680, 55).is_empty());
-        assert!(p.editing().input.alt_in_menus);
-        assert!(click(&mut p, 100, 509).is_empty());
         assert!(!p.editing().input.alt_in_menus);
         assert!(click(&mut p, 100, 509).is_empty());
         assert!(p.editing().input.alt_in_menus);
-        // Recording the Alt mode, below it: on by default, off, on again.
-        assert!(p.editing().input.record_alt_mode);
-        assert!(click(&mut p, 100, 652).is_empty());
+        assert!(click(&mut p, 100, 509).is_empty());
+        assert!(!p.editing().input.alt_in_menus);
+        // Recording the Alt mode, below it: off by default, on, off again.
         assert!(!p.editing().input.record_alt_mode);
         assert!(click(&mut p, 100, 652).is_empty());
         assert!(p.editing().input.record_alt_mode);
+        assert!(click(&mut p, 100, 652).is_empty());
+        assert!(!p.editing().input.record_alt_mode);
         assert_eq!(p.settings(), p.editing(), "previews at once");
         assert!(!path.exists());
         // The pixel scale on the Resolution tab.
@@ -1707,11 +1707,12 @@ mod tests {
         p.route(vec![Input::SettingsPreviewDecision {session:preview.session,id:preview.id,keep:true}], (1024,768));
         let texts: Vec<String> = p.draws(&Fonts::default()).iter().filter_map(|d| if let Draw::Text(t) = d { Some(t.text.clone()) } else { None }).collect();
         assert!(texts.contains(&"Rendered at 341×256".to_string()), "{texts:?}");
-        // The frame counter, on and off again by its checkbox (or its label).
-        assert!(click(&mut p, 97, 495).is_empty());
+        // The frame counter, off and on again by its checkbox (or its label).
         assert!(p.editing().display.show_fps);
-        assert!(click(&mut p, 160, 495).is_empty());
+        assert!(click(&mut p, 97, 495).is_empty());
         assert!(!p.editing().display.show_fps);
+        assert!(click(&mut p, 160, 495).is_empty());
+        assert!(p.editing().display.show_fps);
         // Downscaled menu backgrounds: smooth, nearest, dither again; a
         // draft until accepted.
         assert!(click(&mut p, 700, 495).is_empty());
@@ -1740,6 +1741,9 @@ mod tests {
         assert!(click(&mut p, 330, 55).is_empty());
         let texts = |p: &Prefs| -> Vec<String> { p.draws(&Fonts::default()).iter().filter_map(|d| if let Draw::Text(t) = d { Some(t.text.clone()) } else { None }).collect() };
         assert!(p.editing().layout.menu_follows_pointer);
+        assert_eq!(p.editing().layout.screen_place.vertical, Place::LeftOrBottom);
+        assert!(click(&mut p, 340, 140).is_empty());
+        assert!(click(&mut p, 600, 159).is_empty());
         assert_eq!(p.editing().layout.screen_place.vertical, Place::Floating);
         assert!(texts(&p).contains(&"Mouse view".to_owned()));
         assert!(click(&mut p, 560, 248).is_empty());
@@ -1748,7 +1752,6 @@ mod tests {
         assert!(click(&mut p, 560, 248).is_empty());
         assert!(p.editing().layout.menu_follows_pointer);
         // A fixed place: no mouse view (the option is kept for Floating).
-        assert!(click(&mut p, 340, 140).is_empty());
         assert!(click(&mut p, 814, 159).is_empty());
         assert_eq!(p.editing().layout.screen_place.vertical, Place::RightOrTop);
         assert!(!texts(&p).contains(&"Mouse view".to_owned()));
@@ -1917,7 +1920,7 @@ mod tests {
         // (The split horizontal: their smaller ones.)
         assert!(["Prefs@unit_small/0", "Prefs@mouse_small/0"].iter().all(|s| sprites.iter().any(|n| n == s)), "{sprites:?}");
         let place = p.editing().layout.screen_place;
-        assert_eq!((place.horizontal, place.vertical), (Place::RightOrTop, Place::Floating));
+        assert_eq!((place.horizontal, place.vertical), (Place::RightOrTop, Place::LeftOrBottom));
         assert!(click(&mut p, 550, 55).is_empty());
         assert_eq!(p.tab, TAB_ZOOM);
         // The height slider shows with every zoom but Off.
@@ -1929,7 +1932,7 @@ mod tests {
         pick(&mut p, place(6));
         assert_eq!(p.editing().layout.zoom, Zoom::TopStrip);
         let texts: Vec<String> = p.draws(&Fonts::default()).iter().filter_map(|d| if let Draw::Text(t) = d { Some(t.text.clone()) } else { None }).collect();
-        assert!(texts.contains(&"20%".to_string()), "{texts:?}");
+        assert!(texts.contains(&"30%".to_string()), "{texts:?}");
         // Dragging the strip's slider to its right end: 50%.
         let drag = |x| Input::MouseMove { x, y: 421 };
         let b = |down, x| Input::MouseButton { button: scene::Button::Left, down, x, y: 421 };
@@ -1960,7 +1963,7 @@ mod tests {
         assert!(["Box", "Wide box", "At the mouse", "Beside the mouse", "Top strip", "World only", "World with menus"].iter().all(|t| shown.iter().any(|s| s == t)), "{shown:?}");
         assert!(!shown.iter().any(|t| t.contains("1:3:1") || t.contains("Floating")), "{shown:?}");
         assert!(!shown.iter().any(|t| t == "Auto"), "{shown:?}");
-        assert!(["Top margin", "2.5%", "Gap when moved", "Keep mouse out"].iter().all(|t| shown.iter().any(|s| s == t)), "{shown:?}");
+        assert!(["Top margin", "1%", "Gap when moved", "Keep mouse out"].iter().all(|t| shown.iter().any(|s| s == t)), "{shown:?}");
         assert!(p.route(vec![b(true, 450), drag(800), b(false, 800)], (1024, 768)).is_empty());
         assert_eq!(p.editing().layout.zoom_strip, 0.5);
         assert_eq!(p.settings(), p.editing());
@@ -2032,7 +2035,7 @@ mod tests {
     /// game's Lucida Sans (with an installation at `CIV3_INSTALL`).
     #[test]
     fn the_pictures_labels_fit_their_panes() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("LSANS.TTF").is_file() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2088,7 +2091,8 @@ mod tests {
         let out = p.route(vec![key(VK_CONTROL, true), key(VK_SHIFT, true), key(VK_BACK, true), key(VK_BACK, false), key(VK_SHIFT, false), key(VK_CONTROL, false)], (1024, 768));
         assert_eq!(out, [key(VK_CONTROL, true), key(VK_SHIFT, true), key(VK_SHIFT, false), key(VK_CONTROL, false)]);
         let saved = Settings::load(&path).unwrap();
-        assert_eq!((&saved.layout, &saved.resolution), (&viewer_settings::Layout::default(), &viewer_settings::Resolution::default()));
+        let defaults = civ3_ui::viewer::default_settings();
+        assert_eq!((&saved.layout, &saved.resolution), (&defaults.layout, &defaults.resolution));
         assert_eq!(saved.input.snap_updates_per_second, 5.0);
         assert_eq!(p.editing(), &saved);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -2098,7 +2102,7 @@ mod tests {
     /// (with an installation at `CIV3_INSTALL`).
     #[test]
     fn the_panel_art_is_in_the_game_files() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2126,7 +2130,8 @@ mod tests {
             assert!(!path.exists());
             assert!(send(&mut prefs, SliderAction::Preview, 1_000_000).is_empty());
             let preview = prefs.editing().clone();
-            assert_ne!(preview, Settings::default());
+            let defaults = civ3_ui::viewer::default_settings();
+            assert_ne!(preview, defaults);
             assert_eq!(prefs.settings(), &preview, "world scale previews during the edit");
             assert!(!path.exists());
             match close {
@@ -2143,7 +2148,7 @@ mod tests {
             if close == "commit" {
                 assert_eq!(prefs.editing(), &preview);
             } else {
-                assert_eq!(prefs.editing(), &Settings::default(), "{close}");
+                assert_eq!(prefs.editing(), &defaults, "{close}");
             }
             assert_eq!(prefs.settings(), prefs.editing());
             assert!(!path.exists());
@@ -2181,13 +2186,14 @@ mod tests {
             assert!(!routed.iter().any(|i| matches!(i, Input::MouseButton { .. })));
             assert!(prefs.route(routed, (1024, 768)).is_empty());
         }
-        assert_eq!(prefs.editing(), &Settings::default());
+        let defaults = civ3_ui::viewer::default_settings();
+        assert_eq!(prefs.editing(), &defaults);
         assert!(!path.exists());
         let pointer = snap.snapper.pointer();
         snap.motion((1000.0, 0.0));
         let routed = snap.tick(&mut layout, &scene, 1.1, rates);
         assert!(prefs.route(routed, (1024, 768)).is_empty());
-        assert_ne!(prefs.editing(), &Settings::default());
+        assert_ne!(prefs.editing(), &defaults);
         assert_eq!(prefs.settings(), prefs.editing(), "world scale previews before Alt release");
         assert!(!path.exists());
         assert_eq!(snap.snapper.pointer(), pointer);
@@ -2196,7 +2202,7 @@ mod tests {
             assert!(!routed.iter().any(|i| matches!(i, Input::MouseButton { .. })));
             assert!(prefs.route(routed, (1024, 768)).is_empty());
         }
-        assert_eq!(prefs.editing(), &Settings::default());
+        assert_eq!(prefs.editing(), &defaults);
         assert_eq!(prefs.settings().clone(), *prefs.editing());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -2296,8 +2302,9 @@ mod tests {
             assert_eq!(click(&mut prefs, CANCEL_AT.0, CANCEL_AT.1), hover_then(CANCEL_AT, vec![]));
             assert!(prefs.confirming_discard);
             assert_eq!(click(&mut prefs, 480, 522), native_close(VK_ESCAPE));
-            assert_eq!(prefs.editing(), &Settings::default());
-            assert_eq!(prefs.settings(), &Settings::default());
+            let defaults = civ3_ui::viewer::default_settings();
+            assert_eq!(prefs.editing(), &defaults);
+            assert_eq!(prefs.settings(), &defaults);
             assert!(!path.exists());
         }
     }
@@ -2581,7 +2588,7 @@ mod tests {
             assert!(!path.exists());
             key(&mut prefs, VK_ESCAPE);
             assert_eq!(key(&mut prefs, 0x59), native_close(VK_ESCAPE));
-            assert_eq!(prefs.editing(), &Settings::default());
+            assert_eq!(prefs.editing(), &civ3_ui::viewer::default_settings());
         }
     }
 
@@ -2593,7 +2600,7 @@ mod tests {
     #[ignore = "requires Civ III art; writes screenshots to C3R_PREFS_SHOTS or /tmp/c3r-prefs-undo-shots"]
     fn preferences_undo_headless_screenshots() {
         use menu::screen::{Element, Region, ScreenArt};
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let files = civ3_assets::GameFiles::complete(&install);
         let directory = PathBuf::from(std::env::var("C3R_PREFS_SHOTS").unwrap_or_else(|_| "/tmp/c3r-prefs-undo-shots".into()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -2792,6 +2799,7 @@ mod tests {
                 let (mut prefs, path) = open_prefs(&format!("live-{control}-{finish}"));
                 prefs.settings.layout.zoom = if control.starts_with("layout.zoom_mouse") { Zoom::Mouse131 } else { Zoom::Floating131 };
                 prefs.settings.display.max_fps = 120;
+                prefs.settings.display.fps_limit = 120;
                 prefs.settings.accessibility.unit_rings = true;
                 prefs.settings.accessibility.active_unit_arrow = true;
                 prefs.draft = Some(prefs.settings.clone());
@@ -2802,8 +2810,9 @@ mod tests {
                 show_slider(&mut prefs, control);
                 let slider = slider_for(&prefs, control);
                 let send = |prefs: &mut Prefs, action, value| prefs.route(vec![Input::Slider { id: slider.id, action, value }], (1024, 768));
+                let target_value = if matches!(control, "layout.separator_width" | "accessibility.ring_width") { 0 } else { 1_000_000 };
                 send(&mut prefs, Begin, 0);
-                send(&mut prefs, Preview, 1_000_000);
+                send(&mut prefs, Preview, target_value);
                 assert_ne!(prefs.editing().control(control), accepted.control(control), "{control}");
                 assert_eq!(prefs.settings().control(control), prefs.editing().control(control), "{control} must preview before release");
                 assert_eq!(prefs.settings, accepted, "accepted settings remain unchanged");
@@ -2811,7 +2820,7 @@ mod tests {
                 send(&mut prefs, Cancel, 0);
                 assert_eq!(prefs.settings(), &accepted, "slider Cancel restores preview for {control}");
                 send(&mut prefs, Begin, 0);
-                send(&mut prefs, Preview, 1_000_000);
+                send(&mut prefs, Preview, target_value);
                 send(&mut prefs, Commit, 0);
                 let changed = prefs.settings().clone();
                 match finish {
@@ -3034,10 +3043,10 @@ mod tests {
         click(&mut p, 220, 55);
         let offered = |p: &Prefs| Previewed::ALL.into_iter().filter(|k| p.values()[&format!("{PREVIEW_OFFERED}{}", k.name())] == Value::On(true)).collect::<Vec<_>>();
         assert_eq!((eye(&p), offered(&p)), (None, vec![]));
-        // Windowed: drafted, not applied, its eye only.
+        // Windowed: on by default; toggled off is drafted, not applied, its eye only.
         click(&mut p, 610, 232);
-        assert!(p.editing().display.windowed);
-        assert!(!p.settings().display.windowed, "waits for its eye or OK");
+        assert!(!p.editing().display.windowed);
+        assert!(p.settings().display.windowed, "waits for its eye or OK");
         assert_eq!((eye(&p), offered(&p)), (Some("Preview"), vec![Previewed::Windowed]));
         click(&mut p, 610, 232);
         assert_eq!((eye(&p), offered(&p)), (None, vec![]));
@@ -3071,22 +3080,23 @@ mod tests {
                 let (mut p, path) = open_prefs(&format!("risky-{}-{end}", kind.name()));
                 click(&mut p, 220, 55);
                 let accepted = p.settings().clone();
+                let before_on = shown(&accepted);
                 click(&mut p, control.0, control.1);
-                assert!(shown(p.editing()) && !shown(p.settings()), "{what}: drafted only");
+                assert!(shown(p.editing()) != before_on && shown(p.settings()) == before_on, "{what}: drafted only");
                 click(&mut p, eye_at.0, eye_at.1);
                 let lease = p.settings_preview().expect("a timed confirmation");
                 let expected = match kind {
-                    Previewed::Windowed => (PreviewValue::Windowed(true), PreviewValue::Windowed(false)),
-                    _ => (PreviewValue::menus(true, accepted.resolution.menu_scale_percent), PreviewValue::menus(false, accepted.resolution.menu_scale_percent)),
+                    Previewed::Windowed => (PreviewValue::Windowed(!before_on), PreviewValue::Windowed(before_on)),
+                    _ => (PreviewValue::menus(!before_on, accepted.resolution.menu_scale_percent), PreviewValue::menus(before_on, accepted.resolution.menu_scale_percent)),
                 };
                 assert_eq!((lease.value, lease.previous), expected, "{what}");
-                assert!(shown(p.settings()), "{what}: shown while asking");
+                assert!(shown(p.settings()) != before_on, "{what}: shown while asking");
                 // The panel waits for the answer.
                 click(&mut p, 330, 55);
                 assert_eq!(p.tab, TAB_RESOLUTION, "{what}");
                 if end == "revert" {
                     answer(&mut p, false);
-                    assert!(!shown(p.editing()) && !shown(p.settings()), "{what}: the draft reverts too");
+                    assert!(shown(p.editing()) == before_on && shown(p.settings()) == before_on, "{what}: the draft reverts too");
                     assert!(p.previews.is_empty());
                     assert_eq!(eye(&p), None, "{what}: no change left");
                     key(&mut p, VK_RETURN);
@@ -3094,13 +3104,13 @@ mod tests {
                     continue;
                 }
                 answer(&mut p, true);
-                assert!(shown(p.settings()), "{what}: kept");
+                assert!(shown(p.settings()) != before_on, "{what}: kept");
                 assert_eq!(eye(&p), Some("End preview"), "{what}");
                 // Every other tab keeps it.
                 for (x, tab) in [(330, TAB_LAYOUT), (440, TAB_CLEAN_MAP), (550, TAB_ZOOM), (680, TAB_ACCESSIBILITY), (110, TAB_GAME)] {
                     click(&mut p, x, 55);
                     assert_eq!(p.tab, tab);
-                    assert!(p.previews.contains_key(&kind) && shown(p.settings()), "{what}: {tab} keeps the preview");
+                    assert!(p.previews.contains_key(&kind) && shown(p.settings()) != before_on, "{what}: {tab} keeps the preview");
                 }
                 click(&mut p, 220, 55);
                 assert_eq!(eye(&p), Some("End preview"), "{what}");
@@ -3108,13 +3118,13 @@ mod tests {
                 match end {
                     "ok" => {
                         key(&mut p, VK_RETURN);
-                        assert!(shown(p.settings()), "{what}");
-                        assert!(shown(&Settings::load(&path).unwrap()), "{what}: saved");
+                        assert!(shown(p.settings()) != before_on, "{what}");
+                        assert!(shown(&Settings::load(&path).unwrap()) != before_on, "{what}: saved");
                         assert!(p.previews.is_empty());
                     }
                     "cancel" => {
                         key(&mut p, VK_ESCAPE);
-                        assert!(shown(p.settings()), "{what}: on while asking to discard");
+                        assert!(shown(p.settings()) != before_on, "{what}: on while asking to discard");
                         key(&mut p, 0x59);
                         assert_eq!(p.settings(), &accepted, "{what}");
                         assert!(!path.exists());
@@ -3137,6 +3147,7 @@ mod tests {
         use scene::PreviewValue;
         let (mut p, _) = open_prefs("risky-second");
         click(&mut p, 220, 55);
+        // Scale menus starts enabled; toggling it off creates the first preview.
         click(&mut p, 100, 347);
         click(&mut p, 801, 345);
         answer(&mut p, true);
@@ -3148,14 +3159,14 @@ mod tests {
         assert_eq!(eye(&p), Some("Preview"), "the new value can be previewed");
         click(&mut p, 801, 345);
         let lease = p.settings_preview().unwrap();
-        assert_eq!((lease.value, lease.previous), (PreviewValue::menus(true, 50.0), PreviewValue::menus(true, percent)));
+        assert_eq!((lease.value, lease.previous), (PreviewValue::menus(false, 50.0), PreviewValue::menus(false, percent)));
         answer(&mut p, false);
         assert_eq!(p.editing().resolution.menu_scale_percent, percent);
-        assert_eq!(p.previews.get(&Previewed::Menus), Some(&Some(PreviewValue::menus(true, percent))));
+        assert_eq!(p.previews.get(&Previewed::Menus), Some(&Some(PreviewValue::menus(false, percent))));
         assert_eq!(eye(&p), Some("End preview"));
         click(&mut p, 801, 345);
         assert!(p.settings_preview().is_none() && p.previews.is_empty());
-        assert!(!p.settings().resolution.scale_menus);
+        assert!(p.settings().resolution.scale_menus);
         assert_eq!(eye(&p), Some("Preview"), "still drafted");
         // Toggled back: the change and its preview gone.
         click(&mut p, 801, 345);
@@ -3170,7 +3181,7 @@ mod tests {
     #[test]
     fn windowed_follows_the_launch_and_is_saved_for_the_next() {
         let (mut p, path) = open_prefs("launched");
-        assert!(!saved_windowed(&path));
+        assert!(saved_windowed(&path));
         p.launched(true);
         assert!(!p.settings().display.windowed);
         p.launched(false);
@@ -3234,22 +3245,22 @@ mod tests {
         let (mut p, path) = open_prefs("glass-dividers");
         let texts = |p: &Prefs| -> Vec<String> { p.draws(&Fonts::default()).iter().filter_map(|d| if let Draw::Text(t) = d { Some(t.text.clone()) } else { None }).collect() };
         let undo_at = |p: &Prefs| p.looks(&Fonts::default()).into_iter().find(|look| look.rect == [497, 629, 23, 23]);
-        // The Layout tab: off by default, no undo.
+        // The Layout tab: on by default, no undo.
         assert!(click(&mut p, 330, 55).is_empty());
         assert!(texts(&p).iter().any(|t| t == "Glass dividers"), "{:?}", texts(&p));
-        assert!(!p.editing().layout.glass_dividers && !p.settings().layout.glass_dividers);
+        assert!(p.editing().layout.glass_dividers && p.settings().layout.glass_dividers);
         assert!(undo_at(&p).is_none());
-        // On: drafted and previewed at once (the viewer draws with
+        // Off: drafted and previewed at once (the viewer draws with
         // `settings`), the undo shown, nothing saved.
         assert!(click(&mut p, 80, 640).is_empty());
-        assert!(p.editing().layout.glass_dividers && p.settings().layout.glass_dividers);
+        assert!(!p.editing().layout.glass_dividers && !p.settings().layout.glass_dividers);
         let undo = undo_at(&p).expect("changed: undo");
         assert_eq!(undo.kind, scene::InteractableKind::Button);
-        assert!(changed_controls(&Settings::default(), p.editing()).contains(&"Glass dividers: Off to On".to_string()));
+        assert!(changed_controls(&civ3_ui::viewer::default_settings(), p.editing()).contains(&"Glass dividers: On to Off".to_string()));
         // An unrelated draft edit survives the undo.
         p.draft.as_mut().unwrap().display.show_fps = !p.settings.display.show_fps;
         assert!(click(&mut p, 508, 640).is_empty());
-        assert!(!p.editing().layout.glass_dividers && !p.settings().layout.glass_dividers);
+        assert!(p.editing().layout.glass_dividers && p.settings().layout.glass_dividers);
         assert!(undo_at(&p).is_none(), "restored");
         assert_ne!(p.editing().display.show_fps, p.settings.display.show_fps);
         assert!(!path.exists(), "undo never saves");
@@ -3343,7 +3354,7 @@ mod tests {
         use scene::{InteractableKind, SliderAction};
         let (mut prefs, path) = open_prefs("transaction-scale-mapping");
         assert!(click(&mut prefs, 220, 55).is_empty());
-        assert!(click(&mut prefs, 100, 349).is_empty());
+        // Scale menus is enabled by default, so its slider is visible.
         let panel_rects = || prefs.looks(&Fonts::default()).iter().map(|look| (look.id, look.rect)).collect::<Vec<_>>();
         let before = panel_rects();
         let slider = prefs.looks(&Fonts::default()).into_iter().find(|look| {
@@ -3375,7 +3386,7 @@ mod tests {
         use tile_viewer::{layout::Layout, snap::{Rates, SnapInput}};
         let (mut prefs, path) = open_prefs("keyboard-slider-scale");
         assert!(click(&mut prefs, 220, 55).is_empty());
-        assert!(click(&mut prefs, 100, 349).is_empty());
+        // Scale menus is enabled by default, so its slider is visible.
         let rects = |prefs: &Prefs| prefs.looks(&Fonts::default()).iter().map(|look| (look.id, look.rect)).collect::<Vec<_>>();
         let before = rects(&prefs);
         let slider = prefs.looks(&Fonts::default()).into_iter()
@@ -3440,12 +3451,16 @@ mod tests {
         click(&mut prefs, 220, 55);
         let menu_slider = |prefs: &Prefs| prefs.looks(&Fonts::default()).into_iter()
             .find(|look| matches!(look.kind, InteractableKind::Slider { .. }) && look.rect[1] == 334);
+        // Scale menus starts enabled; toggling it off hides the slider.
+        assert!(menu_slider(&prefs).is_some());
+        assert!(click(&mut prefs, 100, 349).is_empty());
+        assert!(!prefs.editing().resolution.scale_menus);
+        assert!(prefs.settings().resolution.scale_menus);
         assert!(menu_slider(&prefs).is_none());
         assert!(click(&mut prefs, 270, 349).is_empty());
         assert_eq!(prefs.editing().resolution.menu_scale_percent, 100.0);
         assert!(click(&mut prefs, 100, 349).is_empty());
         assert!(prefs.editing().resolution.scale_menus);
-        assert!(!prefs.settings().resolution.scale_menus);
         assert!(menu_slider(&prefs).is_some());
         for (x, percent) in [(270, 25.0), (464, 63.0), (658, 100.0)] {
             assert!(click(&mut prefs, x, 349).is_empty());
@@ -3453,8 +3468,6 @@ mod tests {
             assert_eq!(prefs.settings().resolution.menu_scale_percent, 100.0);
             assert!(!path.exists());
         }
-        assert!(click(&mut prefs, 100, 349).is_empty());
-        assert!(menu_slider(&prefs).is_none());
         assert!(!prefs.dirty());
     }
 
@@ -3547,7 +3560,7 @@ mod tests {
             assert_eq!(forwarded, if discard { native_close(VK_ESCAPE) } else { vec![] });
             assert!(!prefs.confirming_discard);
             assert_eq!(prefs.editing(), if discard { prefs.settings() } else { &draft });
-            assert_eq!(prefs.settings(), &if discard { Settings::default() } else { draft.clone() });
+            assert_eq!(prefs.settings(), &if discard { civ3_ui::viewer::default_settings() } else { draft.clone() });
             assert!(!path.exists());
         }
     }
@@ -3876,6 +3889,7 @@ mod tests {
         use tile_viewer::looks::{Feedback, LookScene};
         let (mut prefs, _) = open_prefs("atomic-dependent-toggle");
         assert!(click(&mut prefs, 220, 55).is_empty());
+        assert!(click(&mut prefs, 100, 349).is_empty());
         let fonts = Fonts::default();
         let before = prefs.looks(&fonts);
         let old = before.iter().find(|look| look.rect == [90, 339, 160, 23]).unwrap();

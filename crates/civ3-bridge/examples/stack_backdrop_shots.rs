@@ -38,7 +38,7 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/c3r-stackbg-shots".into());
     let dir = Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let files = GameFiles::complete(&install);
     let (width, height) = (16, 24);
     let mut world = Civ3World { width, height, player: 1, color_tables: vec![0, 3], preferences: 0x800,

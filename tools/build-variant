@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Builds a single-process Civ3Renderer distribution bundle for Linux, macOS,
+# or Windows. Invoked via:
+#   nix run .#build-linux   -- [output-dir]
+#   nix run .#build-macos   -- [output-dir]
+#   nix run .#build-windows -- [output-dir]
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: build-variant <linux|macos|windows> [output-dir]
+
+Builds the single-process Civ3Renderer artifacts for the requested target and
+stages them into [output-dir] (default: ./dist/<variant>).
+
+Environment overrides:
+  CARGO_TARGET_DIR       Cargo build directory (default: ./target)
+  CIV3_PRECOMPILED_SPV   Path to a precompiled civ3_shaders.spv module
+  CIV3R_DIRECTPLAY_DIR   Directory containing Microsoft DirectPlay i386 DLLs
+  CIV3R_WOW64_RUNTIME    Path to a WineWoW64onWindows output directory (windows)
+  CIV3R_BRIDGE           Prebuilt i686 IFC23.dll (optional on macos)
+  CIV3R_SOUND_DLL        Prebuilt i686 sound.dll (optional on macos)
+  CIV3R_NATIVE_DLL       Prebuilt i686 civ3r_native.dll (optional on macos)
+EOF
+}
+
+die() { echo "build-variant: $*" >&2; exit 1; }
+
+if [ $# -lt 1 ]; then
+  usage >&2
+  exit 1
+fi
+
+case "$1" in
+  -h|--help|help) usage; exit 0 ;;
+  linux|macos|windows) variant=$1; shift ;;
+  *) die "unknown variant '$1' (expected linux, macos, or windows)" ;;
+esac
+
+repo=$(pwd)
+[ -f "$repo/Cargo.toml" ] && [ -d "$repo/crates/civ3-bridge" ] ||
+  die "run this command from the Civ3Renderer repository root"
+
+out=${1:-"$repo/dist/$variant"}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+target=${CARGO_TARGET_DIR:-"$repo/target"}
+export CARGO_TARGET_DIR=$target
+
+# All sibling repositories are public on GitHub. Cargo.toml references them via
+# ssh://git@github.com/; if the host has no GitHub SSH key loaded, rewrite Git
+# fetches to public HTTPS automatically so builds work without SSH setup.
+if [ -z "${GIT_CONFIG_COUNT:-}" ]; then
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 -T git@github.com 2>&1 | grep -qi "successfully authenticated"; then
+    export GIT_CONFIG_COUNT=2
+    export GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf
+    export GIT_CONFIG_VALUE_0=ssh://git@github.com/
+    export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf
+    export GIT_CONFIG_VALUE_1=git@github.com:
+  fi
+fi
+
+ensure_rust_target() {
+  local triple=$1
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target add "$triple" >/dev/null 2>&1 || true
+  fi
+}
+
+copy_directplay() {
+  local dest=$1
+  [ -n "${CIV3R_DIRECTPLAY_DIR:-}" ] || return 0
+  local src=$CIV3R_DIRECTPLAY_DIR
+  [ -d "$src/i386" ] && src=$src/i386
+  [ -d "$src" ] || return 0
+  mkdir -p "$dest"
+  cp -f "$src"/* "$dest/"
+  chmod 644 "$dest"/*
+}
+
+build_i686_dlls() {
+  ensure_rust_target i686-pc-windows-gnu
+  cargo build --locked --release \
+    -p civ3-bridge --lib \
+    -p civ3-sound-dll \
+    -p civ3r-native \
+    --target i686-pc-windows-gnu
+}
+
+case "$variant" in
+  linux)
+    [ "$(uname -s)" = Linux ] || die "build-linux must be run on Linux"
+    [ "$(uname -m)" = x86_64 ] || die "build-linux currently supports x86_64 Linux"
+
+    echo "==> Building native Linux unixlib (civ3r_native.so)..."
+    cargo build --locked --release -p civ3r-native
+
+    echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, civ3r_native.dll)..."
+    build_i686_dlls
+
+    mkdir -p "$out/bin" "$out/native/i386-windows" "$out/native/x86_64-unix"
+    cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/bin/IFC23.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/bin/sound.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/native/i386-windows/civ3r_native.dll"
+    "$repo/tools/mark-wine-builtin" "$out/native/i386-windows/civ3r_native.dll"
+    cp -f "$target/release/libciv3r_native.so" "$out/native/x86_64-unix/civ3r_native.so"
+    copy_directplay "$out/directplay"
+
+    cat <<EOF
+Built Linux single-process bundle in: $out
+Start the game with:
+  nix run .#play -- "/path/to/Civilization III Complete"
+EOF
+    ;;
+
+  macos)
+    [ "$(uname -s)" = Darwin ] || die "build-macos must be run on macOS"
+    arch=$(uname -m)
+    case "$arch" in
+      arm64|aarch64) unix_dir=aarch64-unix ;;
+      x86_64) unix_dir=x86_64-unix ;;
+      *) die "unsupported macOS architecture: $arch" ;;
+    esac
+
+    echo "==> Building native macOS launcher and in-process renderer ($unix_dir)..."
+    cargo build --locked --release -p civ3r-launcher --bin civ3-play-macos --bin civ3-app-macos
+    cargo build --locked --release -p civ3r-native
+
+    mkdir -p "$out/bin" "$out/native/i386-windows" "$out/native/$unix_dir"
+    install -m 755 "$target/release/civ3-play-macos" "$out/bin/civ3-play-macos"
+    install -m 755 "$target/release/civ3-app-macos" "$out/bin/civ3-app-macos"
+    cp -f "$target/release/libciv3r_native.dylib" "$out/native/$unix_dir/civ3r_native.so"
+
+    if [ -n "${CIV3R_BRIDGE:-}" ] && [ -n "${CIV3R_SOUND_DLL:-}" ] && [ -n "${CIV3R_NATIVE_DLL:-}" ]; then
+      echo "==> Using supplied 32-bit Windows DLLs..."
+      cp -f "$CIV3R_BRIDGE" "$out/bin/IFC23.dll"
+      cp -f "$CIV3R_SOUND_DLL" "$out/bin/sound.dll"
+      cp -f "$CIV3R_NATIVE_DLL" "$out/native/i386-windows/civ3r_native.dll"
+    else
+      echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, civ3r_native.dll)..."
+      build_i686_dlls
+      cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/bin/IFC23.dll"
+      cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/bin/sound.dll"
+      cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/native/i386-windows/civ3r_native.dll"
+    fi
+    "$repo/tools/mark-wine-builtin" "$out/native/i386-windows/civ3r_native.dll"
+    copy_directplay "$out/directplay"
+    if [ -f "$repo/crates/civ3r-viewer/assets/civ3-conquests-icon.png" ]; then
+      cp -f "$repo/crates/civ3r-viewer/assets/civ3-conquests-icon.png" "$out/icon.png"
+    fi
+
+    cat <<EOF
+Built macOS single-process bundle in: $out
+Start the game with:
+  nix run .#play -- "/path/to/Civilization III Complete"
+EOF
+    ;;
+
+  windows)
+    echo "==> Cross-building 32-bit Windows game DLLs (IFC23.dll, sound.dll, civ3r_native.dll)..."
+    build_i686_dlls
+
+    echo "==> Cross-building 64-bit Windows native renderer (x86_64-native/civ3r_native.dll)..."
+    ensure_rust_target x86_64-pc-windows-gnu
+    cargo build --locked --release -p civ3r-native --target x86_64-pc-windows-gnu
+
+    mkdir -p "$out/dllpath/i386-windows" "$out/dllpath/x86_64-native"
+    cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/IFC23.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/sound.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/dllpath/i386-windows/civ3r_native.dll"
+    "$repo/tools/mark-wine-builtin" "$out/dllpath/i386-windows/civ3r_native.dll"
+    cp -f "$target/x86_64-pc-windows-gnu/release/civ3r_native.dll" "$out/dllpath/x86_64-native/civ3r_native.dll"
+
+    copy_directplay "$out/directplay"
+
+    if [ -n "${CIV3R_WOW64_RUNTIME:-}" ] && [ -d "$CIV3R_WOW64_RUNTIME" ]; then
+      rt_src=$CIV3R_WOW64_RUNTIME
+      [ -d "$rt_src/runtime" ] && rt_src=$rt_src/runtime
+      echo "==> Bundling WineWoW64onWindows runtime..."
+      mkdir -p "$out/runtime"
+      cp -R --no-preserve=mode "$rt_src/." "$out/runtime/"
+      copy_directplay "$out/runtime/native-wine/i386-windows"
+    else
+      echo "Note: WineWoW64onWindows runtime was not bundled on this host." >&2
+      echo "      Build on x86_64 Linux/WSL for a self-contained runtime, or set CIV3R_WOW64_RUNTIME." >&2
+    fi
+
+    cp -f "$repo/tools/windows/civ3r-wow64.cmd" "$out/civ3r-wow64.cmd"
+    cp -f "$repo/tools/windows/install-windows.ps1" "$out/install-windows.ps1"
+    cp -f "$repo/tools/windows/uninstall-windows.ps1" "$out/uninstall-windows.ps1"
+
+    cat <<EOF
+Built Windows single-process bundle in: $out
+Install from WSL:
+  nix run .#install-wsl -- "/mnt/c/Games/Civilization III Complete"
+Or deploy to a Windows machine over SSH:
+  nix run .#deploy-windows -- user@windows-host "C:\\Games\\Civilization III Complete"
+EOF
+    ;;
+esac

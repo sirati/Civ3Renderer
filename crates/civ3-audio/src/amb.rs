@@ -747,7 +747,10 @@ mod tests {
 
     #[test]
     fn parses_all_civ3_amb_corpus_files_if_present() {
-        let root = Path::new("/path/to/civ3/civ3-src/Civilization III Complete");
+        let Ok(root) = std::env::var("CIV3_INSTALL") else {
+            return;
+        };
+        let root = Path::new(&root);
         if !root.is_dir() {
             return;
         }

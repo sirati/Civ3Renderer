@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn the_shutdowns_restore_of_a_mode_never_saved_succeeds() {
-        // +0x08 with +0x04 all zero: what Wine answered -2 on macOS Retina.
+        // +0x08 with +0x04 all zero: what Wine answered -2 on Apple Silicon macOS.
         assert_eq!(answer_change(&change(0, 0, 0, 0, 0)), (DISP_CHANGE_SUCCESSFUL, ChangeKind::Unsaved));
         assert_eq!(answer_change(&Change { mode: None, flags: 0 }), (DISP_CHANGE_SUCCESSFUL, ChangeKind::Registry));
     }

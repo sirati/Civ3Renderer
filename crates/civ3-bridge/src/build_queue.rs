@@ -230,7 +230,7 @@ mod tests {
         use crate::text::{Fonts, TextRun};
         use crate::ui_screen::Item;
         use menu::screen::{Element, Region, ScreenArt};
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let files = civ3_assets::GameFiles::complete(&install);
         let directory = std::path::PathBuf::from(std::env::var("C3R_QUEUE_SHOTS").unwrap_or_else(|_| "/tmp/c3r-citylist-shots".into()));
         std::fs::create_dir_all(&directory).unwrap();

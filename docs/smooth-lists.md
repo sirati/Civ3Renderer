@@ -60,7 +60,7 @@ state instead.
   Nothing waits for the game to reach a whole entry, and snapping (only
   with "Snap lists to items") happens after the input stops.
 - **Display rate.** The game repaints its interface about 15 times a
-  second (76 presents in 5 s on macOS Retina; the viewer itself runs at 60+);
+  second (76 presents in 5 s on Apple Silicon macOS; the viewer itself runs at 60+);
   the viewer draws the list at its position every frame from
   the content it has, and the bridge keeps the entries round the position
   published ahead (at least a page each way) so a fast scroll never waits

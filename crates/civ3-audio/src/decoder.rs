@@ -636,7 +636,10 @@ mod tests {
 
     #[test]
     fn decodes_real_civ3_wav_adpcm_mp3_in_wav_and_mp3_if_present() {
-        let root = Path::new("/path/to/civ3/civ3-src/Civilization III Complete");
+        let Ok(root) = std::env::var("CIV3_INSTALL") else {
+            return;
+        };
+        let root = Path::new(&root);
         if !root.is_dir() {
             return;
         }
@@ -708,7 +711,8 @@ mod tests {
         probe_amb_header(&valid_amb).expect("probe padded amb");
 
         // Real Civ3 assets if present
-        let root = Path::new("/path/to/civ3/civ3-src/Civilization III Complete");
+        let root = std::env::var("CIV3_INSTALL").unwrap_or_default();
+        let root = Path::new(&root);
         if root.is_dir() {
             let wav = root.join("Sounds/Button.wav");
             if wav.is_file() {

@@ -89,7 +89,7 @@ fn viewport(args: &[String]) -> Result<(u32, u32), String> {
 /// folders first), with the unit art the trace's world needs.
 fn compile(trace: Option<&Trace>) -> Result<(Compiled, Option<(units::UnitArt, text::Fonts)>), String> {
     let install = std::env::var("CIV3_INSTALL")
-        .unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        .unwrap_or_default();
     let desc_path = std::env::var("CIV3_DESC")
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/civ3/civ3.toml").into());
     let mut text = std::fs::read_to_string(&desc_path).map_err(|e| format!("{desc_path}: {e}"))?;
@@ -142,7 +142,7 @@ fn trace_scene(trace: &Trace, compiled: &Compiled, art: Option<&mut (units::Unit
     // An open city screen, as live handles it.
     let city = match (trace.world.focus_city, &trace.ui) {
         (Some(_), Some(frame)) => {
-            let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+            let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
             let files = assets::game_files(install.as_ref(), trace.scenario_folder.as_deref(), &trace.search_roots);
             ui_screen::city_screen(frame, &files, &[], &mut Default::default())
         }
@@ -166,7 +166,7 @@ fn trace_scene(trace: &Trace, compiled: &Compiled, art: Option<&mut (units::Unit
         // Choosing a target (§10.15), as live draws it.
         scene.sprites.extend(ifc23::targeting::range_sprites(&trace.world, compiled, trace.view.zoomed_out));
         scene.sprites.extend(ifc23::targeting::sprites(&trace.world, trace.view.zoomed_out, art, compiled));
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let files = assets::game_files(install.as_ref(), trace.scenario_folder.as_deref(), &trace.search_roots);
         let mut env = ifc23::city_labels::FileEnv::new(Box::new(files));
         let target_items = ifc23::world_items::WorldItems::new(trace.view.zoomed_out, |reduced| ifc23::targeting::label_items(&trace.world, reduced, &mut env));
@@ -476,7 +476,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             // The Load Scenario screen's own small map of the scenario
             // (docs §19.3), at the size the game makes it.
             let usage = "scenario-map SCENARIO.biq OUT.png";
-            let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+            let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
             let p = ifc23::preview::load(install.as_ref(), args.get(1).ok_or(usage)?).map_err(|e| e.to_string())?;
             let out = args.get(2).ok_or(usage)?;
             let size = ifc23::minimap::scenario_map_size(&p.world);
@@ -701,7 +701,7 @@ fn bench(compiled: &Compiled, scene: &scene::Scene, size: (u32, u32), frames: u3
 /// it (`ifc23::preview`), beside the screen's place (a 1024×768 dialog in
 /// the middle of the window, left empty), as the viewer arranges it.
 fn preview(file: &str, out: &str, size: (u32, u32)) -> Result<ExitCode, String> {
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let desc_path = std::env::var("CIV3_DESC").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/civ3/civ3.toml").into());
     let mut text = std::fs::read_to_string(&desc_path).map_err(|e| format!("{desc_path}: {e}"))?;
     let p = ifc23::preview::load(install.as_ref(), file).map_err(|e| e.to_string())?;
@@ -733,7 +733,7 @@ fn preview(file: &str, out: &str, size: (u32, u32)) -> Result<ExitCode, String> 
 /// Compares the city labels our rules draw with the game's own, per dump (see
 /// `ifc23::label_check`).
 fn labels(paths: &[&String], verbose: bool) -> Result<ExitCode, String> {
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let (mut cities, mut exact, mut expected, mut matched, mut unexplained, mut dumps, mut unchecked) = (0, 0, 0, 0, 0, 0, 0);
     let mut in_places = 0;
     let (mut own_cities, mut own_exact) = (0, 0);

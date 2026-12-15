@@ -6,10 +6,8 @@ It merged `83caad24ed9dabe1e899d29fb5ebd9ef4b466e3f` into the app branch
 `[V]` means the specified binary inspection or test passed. It does not mean
 the integrated game acceptance matrix passed.
 
-The evidence root is `/path/to/data/c3r-build/jgl-t3-12959774`.
-`audit/inputs.sha256` binds original jgl, SHA-256
-`0b0cd514de0d95b93d20655f4b5194173fe257325af82e558a152305ff0dbdf2`.
-`audit/graphics.asm` retains the disassembly at RVAs `3B290..3D900`.
+Original `jgl.dll` reference SHA-256:
+`0b0cd514de0d95b93d20655f4b5194173fe257325af82e558a152305ff0dbdf2` (graphics RVAs `3B290..3D900`).
 The original and owned code call the same substituted Win32 functions in
 `jgl-ffi/tests/owned_window.rs`; no original object is passed to an owned
 slot. `owned_window_live.rs` separately compares actual Win32 queues and
@@ -79,14 +77,12 @@ screen/input acceptance run. The real-window oracle uses Wine staging 11.16;
 the deterministic fixture also runs on the production Wine 11.0 build, which
 has only the Wayland driver and cannot provide X11 windows.
 
-The exact accepted source and artifact bindings, failed attempts and process
-cleanup receipts are recorded in
-[the receipt](evidence/jgl-window-contracts/receipt.json). The replay command is
+The replay command is
 `nix develop -c tools/test-jgl-window`, with `CARGO_TARGET_DIR` and
-`CIV3R_JGL_WINDOW_EVIDENCE` pointing under an owned evidence directory. Set
+`CIV3R_JGL_WINDOW_EVIDENCE` pointing under an owned directory. Set
 `CIV3R_JGL_WINDOW_PROFILE=release` for the optimized checks. For
-`owned_window_live`, also set `CIV3R_JGL_WINDOW_WINE` to the X11-capable Wine
-path recorded in the receipt. The runner creates its own prefix and Xvfb,
+`owned_window_live`, also set `CIV3R_JGL_WINDOW_WINE` to an X11-capable Wine
+build. The runner creates its own prefix and Xvfb,
 suppresses installer/debugger prompts, snapshots source and binary hashes,
 and stops only those owned processes. Test-process deadlines are confined to
 this standalone runner; no production watchdog was added.

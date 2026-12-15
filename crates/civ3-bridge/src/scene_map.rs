@@ -519,7 +519,7 @@ mod edge_fog_tests {
     /// colours come from actual tile states, never native border pixels.
     #[test]
     fn edge_brightness_matches_a_complete_logical_fog_sweep_with_real_art() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).is_dir() {
             return eprintln!("no Civ III install, skipped");
         }
@@ -581,7 +581,7 @@ mod edge_fog_tests {
 
     #[test]
     fn real_fog_art_keeps_uniform_brightness_on_all_edge_half_tiles() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).is_dir() { return eprintln!("no Civ III install, skipped"); }
         let loader = civ3_assets::loader::Civ3Loader::new(civ3_assets::GameFiles::complete(&install));
         let compiled = fog_description().compile(&loader, 1024).unwrap();
@@ -615,7 +615,7 @@ mod edge_fog_tests {
 
     #[test]
     fn real_inland_edge_art_has_no_invented_coast_but_actual_water_stays_blue() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).is_dir() { return eprintln!("no Civ III install, skipped"); }
         let loader = civ3_assets::loader::Civ3Loader::new(civ3_assets::GameFiles::complete(&install));
         let mut desc = render_desc::Description::parse(crate::assets::BUILTIN_DESC).unwrap();

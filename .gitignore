@@ -1,4 +1,5 @@
 target/
+dist/
 *.png
 !docs/**/*.png
 !crates/civ3r-viewer/assets/*.png

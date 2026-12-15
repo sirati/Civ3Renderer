@@ -15,7 +15,7 @@ I've written a slot-by-slot spec for jgl's image, sprite, colour table and font 
 
 ## Binary comparison corrections from the later continuation
 
-[V, original jgl tests in `/path/to/data/c3r-build/jgl-group6-data-20261025`]
+[V, original jgl tests]
 The image constructor's RGB555 key is `0x80007C1F`. Its arithmetic at
 RVA `0x16D7..0x16F8` does not produce the earlier `0x7FFF7C1F` value.
 Image create compares geometry/depth before checking any DC: after clear,

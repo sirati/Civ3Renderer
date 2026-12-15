@@ -858,7 +858,7 @@ mod prune_tests {
     /// underline as bars; nothing without the face's outlines.
     #[test]
     fn outline_glyphs_follow_the_one_to_one_pens() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("LSANS.TTF").is_file() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -1038,7 +1038,7 @@ pub(crate) mod readiness_tests {
 
     #[test]
     fn real_cached_copyright_renders_the_windows_apostrophe_and_keeps_adjacent_metrics() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let files = GameFiles::complete(&install);
         let run = TextRun { x: 717, y: 884, color: [248; 3], face: "Lucida Sans".into(), height: -10, weight: 0, italic: false, underline: false, text: "Sid Meier\u{92}s Civilization III, 2K Games, the 2K Games logo, and Take-Two Interactive Software are all".into(), backdrop: None };
         let Ok(metrics) = civ3_assets::fonts::load(&files, &key(&run).0, run.color) else { return eprintln!("no real Lucida cache, skipped") };
@@ -1225,7 +1225,7 @@ mod window_resolution_tests {
     }
 
     /// The user's case: the game's title rows and Preferences labels
-    /// (Lucida Sans, the game's sizes and glyph metrics) on macOS Retina's
+    /// (Lucida Sans, the game's sizes and glyph metrics) on Apple Silicon macOS's
     /// 3274×2048 screen, in a 3258×1904 window at desktop scale 2 and the
     /// default pixel scale ×1 (every window pixel rendered), menus scaled
     /// to 100 % and 75 % of the window. Every run is
@@ -1235,7 +1235,7 @@ mod window_resolution_tests {
     /// the 1:1 glyph sheets.
     #[test]
     fn title_and_preferences_text_is_drawn_at_the_window_resolution() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let files = GameFiles::complete(&install);
         if files.read("LSANS.TTF").is_err() {
             return eprintln!("no Civ III installation, skipped");
@@ -1274,7 +1274,7 @@ mod window_resolution_tests {
             for menu_scale_percent in [100.0, 75.0] {
                 let settings = viewer_settings::Resolution { scale_menus: true, menu_scale_percent, ..Default::default() };
                 let plan = tile_viewer::scaling::plan((3258, 1904), screen, &settings).for_scene(&scene, rect_of);
-                assert_eq!((plan.present.zoom, plan.canvas()), ((1, 1), (3258, 1904)), "macOS Retina at the default ×1");
+                assert_eq!((plan.present.zoom, plan.canvas()), ((1, 1), (3258, 1904)), "Apple Silicon macOS at the default ×1");
                 let mut layout = tile_viewer::layout::Layout::default();
                 layout.driver_screen = Some(plan.screen);
                 layout.menu_scale = plan.menu.zoom;
@@ -1338,7 +1338,7 @@ mod fit_tests {
     /// glyph's ink reaches past the game's text box.
     #[test]
     fn tooltip_and_popup_text_stays_within_the_games_measure_at_every_scale() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let files = GameFiles::complete(&install);
         if files.read("LSANS.TTF").is_err() {
             return eprintln!("no Civ III installation, skipped");

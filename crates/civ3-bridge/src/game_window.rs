@@ -20,7 +20,7 @@ static NOTES: LazyLock<handoff::Mailbox<String>> = LazyLock::new(handoff::Mailbo
 /// `jgl.dll`'s base once it is redirected (0: not yet).
 static JGL: AtomicU32 = AtomicU32::new(0);
 
-fn note(s: String) {
+pub(crate) fn note(s: String) {
     NOTES.send(s);
 }
 

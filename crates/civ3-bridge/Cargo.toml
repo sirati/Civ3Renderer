@@ -16,6 +16,11 @@ workspace = true
 name = "ifc23"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Opt-in legacy jgl.dll mode (laggy; for debugging/comparison only).
+legacy-jgl = []
+
 [dependencies]
 toml = "0.9"
 

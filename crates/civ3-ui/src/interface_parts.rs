@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(popup(&unit, 2, None, (1920, 1080)), Some((0, [0, 0, 1920, 1080])));
     }
 
-    /// macOS Retina: a 3274 by 2048 game window. Besides the backdrop and the
+    /// Apple Silicon macOS: a 3274 by 2048 game window. Besides the backdrop and the
     /// title the game draws the version number in the window's bottom
     /// left corner and a bar at its bottom. Player Setup (and the other
     /// setup screens, Load Scenario among them) replaces the title: a full

@@ -434,7 +434,7 @@ mod tests {
     /// with its hot spot in its middle.
     #[test]
     fn wines_wait_cursor_is_found_in_its_user32() {
-        let prefix = std::env::var("WINEPREFIX").unwrap_or_else(|_| "/path/to/civ3/wine-civ3".into());
+        let prefix = std::env::var("WINEPREFIX").unwrap_or_default();
         let dll = Path::new(&prefix).join("drive_c/windows/syswow64/user32.dll");
         if !dll.is_file() {
             return eprintln!("no Wine prefix, skipped");

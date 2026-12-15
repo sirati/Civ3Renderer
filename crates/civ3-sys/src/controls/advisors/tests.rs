@@ -38,7 +38,7 @@ impl Mem for Fake {
 /// installed executable when present (mapped by its section table), else
 /// the same PCGames bytes.
 fn load_code(m: &mut Fake) -> bool {
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let ranges: [(u32, usize); 6] = [(0x51_FD79, 0x24), (0x49_E064, 0x20), (0x52_1680, 16), (0x66_8F60, 4), (0x51_F850, 0x4A0), (0x52_1680, 0x400)];
     if let Ok(pe) = std::fs::read(std::path::Path::new(&install).join("Conquests/Civ3Conquests.exe")) {
         let u32_at = |o: usize| u32::from_le_bytes(pe[o..o + 4].try_into().unwrap());

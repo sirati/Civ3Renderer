@@ -169,7 +169,7 @@ const UNIT_ORDER: i32 = 2;
 /// Which kinds of units are in the game or come next turn: each unit type
 /// in each civ's colours and era. A plan is made again when that changes:
 /// a game's units are read after its first plan (which then had none, and
-/// planned none of them: macOS Retina, a bomber invisible through its first
+/// planned none of them: Apple Silicon macOS, a bomber invisible through its first
 /// attack), or a new type is built, or a civ enters an era.
 fn units_signature(world: &Civ3World) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -651,7 +651,7 @@ impl Preload {
 mod tests {
     use super::*;
 
-    /// macOS Retina: a game's first plan was made before its units were read,
+    /// Apple Silicon macOS: a game's first plan was made before its units were read,
     /// so it planned none of them and was never made again; the bomber an
     /// AI flew in its first turn showed nothing until its attack ended.
     #[test]

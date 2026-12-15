@@ -2029,7 +2029,7 @@ mod tests {
     #[test]
     fn an_enlarged_hud_slides_with_its_unit() {
         use viewer_settings::accessibility::Accessibility;
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2164,7 +2164,7 @@ mod tests {
 
     #[test]
     fn the_selection_cursor_animates_on_the_viewer_clock_with_the_game_frozen() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2315,7 +2315,7 @@ mod tests {
     #[test]
     #[ignore]
     fn the_selected_unit_s_depth_rendered() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let stage = std::env::var("C3R_DEPTH_STAGE").unwrap_or_else(|_| "now".into());
         let (width, height) = (16, 12);
         let tile = crate::world::Civ3Tile { city: -1, explored: !0, visibility: !0, fow_status: !0, v3: !0, visibility_d0: !0, ..Default::default() };
@@ -2369,7 +2369,7 @@ mod tests {
     /// the same whichever way they go.
     #[test]
     fn units_keep_their_colours_on_every_path() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2507,7 +2507,7 @@ mod tests {
     /// stays on the layers (`CIV3_INSTALL`; skipped without it).
     #[test]
     fn a_sliding_unit_is_told_as_one_motion_over_its_cells_at_the_game_s_depth() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2667,7 +2667,7 @@ mod tests {
 
     #[test]
     fn special_units_resolve_real_era_and_scientific_art() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2799,7 +2799,7 @@ group = "smoke"
 
     #[test]
     fn four_k_independent_views_keep_far_army_hud_and_selection_current() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }
@@ -2883,7 +2883,7 @@ group = "smoke"
     /// owner's colours; and the picture has them.
     #[test]
     fn armies_draw_in_their_owners_colours() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).join("Art").is_dir() {
             return eprintln!("no Civ III installation, skipped");
         }

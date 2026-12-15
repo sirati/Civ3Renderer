@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Copies a Windows Civ3Renderer build out of WSL into the Windows filesystem
+# and installs it against an existing Civilization III (with C3X) directory.
+#
+#   nix run .#install-wsl -- "/mnt/c/Games/Civilization III Complete"
+#   tools/install-windows-wsl [options] <windows-game-dir>
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: install-windows-wsl [options] <game-dir>
+
+Copies the compiled Windows bundle out of WSL into Windows and configures
+Civ3Renderer for the specified Civilization III installation (with C3X).
+
+Arguments:
+  <game-dir>            Path to Civilization III Complete (or its Conquests
+                        folder), as a WSL path (/mnt/c/...) or Windows path
+                        (C:\Games\Civilization III Complete).
+
+Options:
+  --dist DIR            Compiled Windows bundle (default: ./dist/windows)
+  --runtime-dir DIR     Target Windows runtime folder (default: <game-root>/civ3r-wow64)
+  --no-register         Skip DirectPlay COM registration via Windows PowerShell
+  --dry-run             Validate inputs and print planned paths without copying
+  -h, --help            Show this help
+EOF
+}
+
+die() { echo "install-windows-wsl: $*" >&2; exit 1; }
+
+to_wsl_path() {
+  local p=$1
+  if [[ "$p" =~ ^[A-Za-z]:\\ ]] || [[ "$p" =~ ^[A-Za-z]:/ ]]; then
+    if command -v wslpath >/dev/null 2>&1; then
+      wslpath -u "$p"
+    else
+      local drive=${p:0:1}
+      drive=$(printf '%s' "$drive" | tr '[:upper:]' '[:lower:]')
+      local rest=${p:2}
+      rest=${rest//\\//}
+      printf '/mnt/%s%s\n' "$drive" "$rest"
+    fi
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
+to_win_path() {
+  local p=$1
+  if command -v wslpath >/dev/null 2>&1; then
+    wslpath -w "$p"
+  elif [[ "$p" =~ ^/mnt/([a-zA-Z])(/.*)?$ ]]; then
+    local drive
+    drive=$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')
+    local rest=${BASH_REMATCH[2]:-}
+    printf '%s:%s\n' "$drive" "${rest//\//\\}"
+  else
+    die "cannot convert '$p' to a Windows path (use a path under /mnt/<drive>/... or run inside WSL)"
+  fi
+}
+
+dist=""
+runtime_dir=""
+no_register=0
+dry_run=0
+game_arg=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help|help) usage; exit 0 ;;
+    --dist) [ $# -ge 2 ] || die "--dist requires a directory"; dist=$2; shift ;;
+    --dist=*) dist=${1#--dist=} ;;
+    --runtime-dir) [ $# -ge 2 ] || die "--runtime-dir requires a path"; runtime_dir=$2; shift ;;
+    --runtime-dir=*) runtime_dir=${1#--runtime-dir=} ;;
+    --no-register) no_register=1 ;;
+    --dry-run) dry_run=1 ;;
+    -*) die "unknown option '$1' (see --help)" ;;
+    *)
+      [ -z "$game_arg" ] || die "unexpected extra argument '$1'"
+      game_arg=$1
+      ;;
+  esac
+  shift
+done
+
+[ -n "$game_arg" ] || { usage >&2; exit 1; }
+
+repo=$(pwd)
+dist=${dist:-${CIV3R_DIST:-"$repo/dist/windows"}}
+[ -d "$dist" ] || die "no Windows bundle at '$dist' (run 'nix run .#build-windows' first)"
+
+for req in IFC23.dll sound.dll dllpath/i386-windows/civ3r_native.dll dllpath/x86_64-native/civ3r_native.dll civ3r-wow64.cmd install-windows.ps1; do
+  [ -f "$dist/$req" ] || die "Windows bundle at '$dist' is missing '$req'"
+done
+
+game_wsl=$(to_wsl_path "$game_arg")
+[ -d "$game_wsl" ] || die "game directory does not exist: $game_wsl"
+game_wsl=$(cd "$game_wsl" && pwd)
+
+if [ -f "$game_wsl/Conquests/Civ3Conquests.exe" ]; then
+  game_root=$game_wsl
+  conquests_dir="$game_wsl/Conquests"
+elif [ -f "$game_wsl/Civ3Conquests.exe" ]; then
+  conquests_dir=$game_wsl
+  game_root=$(dirname "$game_wsl")
+else
+  die "Civ3Conquests.exe not found in '$game_wsl' or '$game_wsl/Conquests'"
+fi
+
+if [ ! -f "$conquests_dir/default.c3x_config.ini" ] && [ ! -d "$conquests_dir/c3x" ]; then
+  echo "install-windows-wsl: warning: C3X files (default.c3x_config.ini) not detected in '$conquests_dir'" >&2
+fi
+
+if [ -n "$runtime_dir" ]; then
+  runtime_wsl=$(to_wsl_path "$runtime_dir")
+else
+  runtime_wsl="$game_root/civ3r-wow64"
+fi
+
+conquests_win=$(to_win_path "$conquests_dir")
+runtime_win=$(to_win_path "$runtime_wsl")
+
+if [ "$dry_run" = 1 ]; then
+  cat <<EOF
+Dry run:
+  Bundle:      $dist
+  Conquests:   $conquests_dir ($conquests_win)
+  Runtime dir: $runtime_wsl ($runtime_win)
+EOF
+  exit 0
+fi
+
+backup_dll() {
+  local dir=$1 name=$2 backup=$3
+  local existing_backup existing_cur
+  existing_backup=$(find "$dir" -maxdepth 1 -iname "$backup" | head -1 || true)
+  [ -z "$existing_backup" ] || return 0
+  existing_cur=$(find "$dir" -maxdepth 1 -iname "$name" | head -1 || true)
+  [ -n "$existing_cur" ] || die "original $name not found in '$dir'"
+  mv "$existing_cur" "$dir/$backup"
+  echo "Backed up $(basename "$existing_cur") -> $backup"
+}
+
+echo "==> Copying Windows runtime files out of WSL to $runtime_wsl..."
+mkdir -p "$runtime_wsl"
+cp -R --no-preserve=mode "$dist/." "$runtime_wsl/"
+
+if [ "$no_register" = 0 ] && command -v powershell.exe >/dev/null 2>&1; then
+  echo "==> Running Windows installer via PowerShell..."
+  ps_script_win=$(to_win_path "$runtime_wsl/install-windows.ps1")
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ps_script_win" \
+    -GameDir "$conquests_win" -RuntimeDir "$runtime_win"
+else
+  echo "==> Installing DLLs into $conquests_dir..."
+  backup_dll "$conquests_dir" "IFC23.dll" "ifc23_orig.dll"
+  backup_dll "$conquests_dir" "sound.dll" "sound_orig.dll"
+  cp -f "$dist/IFC23.dll" "$conquests_dir/IFC23.dll"
+  cp -f "$dist/sound.dll" "$conquests_dir/sound.dll"
+  cp -f "$dist/dllpath/i386-windows/civ3r_native.dll" "$conquests_dir/civ3r_native.dll"
+
+  printf '@echo off\r\nset "CIV3R_CONQUESTS=%s"\r\n' "$conquests_win" > "$runtime_wsl/civ3r-paths.cmd"
+  printf '@echo off\r\ncall "%%~dp0civ3r-wow64.cmd" %%*\r\n' > "$runtime_wsl/Play Civilization III (Civ3Renderer).cmd"
+
+  cat <<EOF
+
+Civ3Renderer copied to Windows.
+  Game folder: $conquests_win
+  Runtime dir: $runtime_win
+  Launch with: $runtime_win\\Play Civilization III (Civ3Renderer).cmd
+EOF
+  if [ "$no_register" = 0 ]; then
+    echo "Note: powershell.exe was not found; for LAN/Direct IP multiplayer, run install-windows.ps1 once on Windows to register DirectPlay." >&2
+  fi
+fi

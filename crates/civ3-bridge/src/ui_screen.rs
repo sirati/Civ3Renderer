@@ -492,7 +492,7 @@ pub fn city_screen(
 /// where the picture is, however much of it a draw paints: the game repaints
 /// the screen in parts (the map's rows, the citizens' row), and a band cut
 /// to the part painted last left the rest of the map black, or showing
-/// whatever world lay below, until the next whole repaint (macOS Retina).
+/// whatever world lay below, until the next whole repaint (Apple Silicon macOS).
 fn city_band(frame: &Frame, mut band_of: impl FnMut(&str) -> Option<[i32; 4]>) -> Option<([i32; 4], usize)> {
     frame.draws.iter().enumerate().find_map(|(i, d)| {
         let ScreenDraw::Image { path, rect, x, y, .. } = d else { return None };
@@ -527,7 +527,7 @@ mod tests {
     use super::*;
     use crate::text::TextRun;
 
-    /// macOS Retina: the city screen's map sometimes ended above the citizens'
+    /// Apple Silicon macOS: the city screen's map sometimes ended above the citizens'
     /// row (black there, or the world under the screen), until opening
     /// the build menu repainted the whole screen. The game repaints its
     /// background in parts; the map's band is the picture's wherever it is,
@@ -556,7 +556,7 @@ mod tests {
     }
 
     fn install() -> Option<civ3_assets::GameFiles> {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         std::path::Path::new(&install).is_dir().then(|| civ3_assets::GameFiles::complete(&install))
     }
 
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn full_native_background_pictures_filter_behind_separate_controls_and_text() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !std::path::Path::new(&install).is_dir() { return eprintln!("no Civ III assets for native mixed-art regression"); }
         let files = civ3_assets::GameFiles::complete(&install);
         let gpu = tile_render::Headless::new().expect("GPU for full native mixed-art regression");
@@ -1979,7 +1979,7 @@ mod readiness_tests {
 
     #[test]
     fn every_civ_select_image_of_every_scenario_resolves_in_the_real_game() {
-        let install = PathBuf::from(std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into()));
+        let install = PathBuf::from(std::env::var("CIV3_INSTALL").unwrap_or_default());
         if !install.is_dir() { return eprintln!("no Civ III install, skipped") }
         let complete = civ3_assets::GameFiles::complete(&install);
         let mut scenarios = Vec::new();

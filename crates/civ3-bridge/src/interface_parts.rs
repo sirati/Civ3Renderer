@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(menu_popup(&alone, 3, size), None);
     }
 
-    /// macOS Retina: the Hall of Fame from the title in a 3274 by 2048 window. Its
+    /// Apple Silicon macOS: the Hall of Fame from the title in a 3274 by 2048 window. Its
     /// form (as the victory screen's) has an opaque canvas of the whole
     /// window, black where it never draws, with its 1024 by 768 board in
     /// the middle. That board is its size: as a modal part (the game's

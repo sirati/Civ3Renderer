@@ -168,7 +168,7 @@ fn save(dir: &std::path::Path, name: &str, pixels: &[[u8; 3]]) {
 /// none of the diamond's filler.
 #[test]
 fn tile_info_picture_with_cattle_road_and_river_matches_the_games_blits() {
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     if !std::path::Path::new(&install).is_dir() { return eprintln!("no Civ III assets for the tile information picture"); }
     let files = civ3_assets::GameFiles::complete(&install);
     let load = |image: u32, path: &'static str| Art { image, path, pcx: civ3_assets::pcx::decode(&files.read(path).unwrap()).unwrap() };

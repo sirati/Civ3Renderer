@@ -137,14 +137,26 @@ fn hooks() -> jgl::Hooks {
 
 /// Whether our jgl stands in for jgl.dll, which is then never loaded:
 /// whenever our renderer draws the game (`docs/jgl-replacement.md` §8).
-/// `CIV3R_JGL=original` keeps jgl.dll, for comparing with it. The plain
-/// game without a viewer always has jgl.dll.
+/// Default builds only allow this no-jgl mode. Compiling with
+/// `--features legacy-jgl` re-enables `CIV3R_JGL=original` (laggy; for
+/// comparison only). The plain game without a viewer always has jgl.dll.
 pub(crate) fn own_mode() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        crate::pass_through::active_here()
-            && crate::ui_trace::placeholder_sprites()
-            && std::env::var("CIV3R_JGL").as_deref() != Ok("original")
+        let base = crate::pass_through::active_here() && crate::ui_trace::placeholder_sprites();
+        #[cfg(feature = "legacy-jgl")]
+        {
+            base && std::env::var("CIV3R_JGL").as_deref() != Ok("original")
+        }
+        #[cfg(not(feature = "legacy-jgl"))]
+        {
+            if base && std::env::var("CIV3R_JGL").as_deref() == Ok("original") {
+                crate::game_window::note(
+                    "CIV3R_JGL=original ignored: this build is no-jgl only (compile civ3-bridge with --features legacy-jgl for legacy jgl.dll mode)".into(),
+                );
+            }
+            base
+        }
     })
 }
 

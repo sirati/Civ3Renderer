@@ -238,7 +238,7 @@ mod tests {
     }
     #[test]
     fn native_accept_is_the_round_button_callback_that_sets_the_result_before_closing() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let game = std::path::Path::new(&install).join("Conquests/Civ3Conquests.exe");
         let Ok(bytes) = std::fs::read(&game) else { return eprintln!("native accept contract check skipped: {} unavailable", game.display()); };
         let code = |at: u32, length: usize| &bytes[(at - 0x401000 + 0x400) as usize..][..length];
@@ -253,7 +253,7 @@ mod tests {
     }
     #[test]
     fn preferences_callback_and_cancel_callsite_contracts_match_the_installed_game() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let game = std::path::Path::new(&install).join("Conquests/Civ3Conquests.exe");
         let Ok(bytes) = std::fs::read(&game) else { return eprintln!("native binary contract check skipped: {} unavailable", game.display()); };
         // This PCGames PE maps .text RVA0x1000 at raw offset0x400.

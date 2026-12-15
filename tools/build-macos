@@ -4,18 +4,25 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
-[ "$(uname -s)" = Darwin ] || { echo 'build-macos: run this inside macOS (the QA VM is supported)' >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || { echo 'build-macos: run this inside macOS' >&2; exit 1; }
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/Library/Caches/civ3r/build}
 # Supply a module built from the same shader sources on the Linux build
 # machine when the rust-gpu toolchain cannot be installed on the Mac guest.
 if [ -n "${CIV3_PRECOMPILED_SPV:-}" ]; then
   [ -f "$CIV3_PRECOMPILED_SPV" ] || { echo 'missing precompiled shader module' >&2; exit 1; }
 fi
-cargo build --locked --release -p civ3r-viewer -p civ3r-launcher
+cargo build --locked --release -p civ3r-native -p civ3r-launcher --bin civ3-play-macos --bin civ3-app-macos
 install_home=${CIV3R_HOME:-$HOME/Library/Application Support/civ3r}
-mkdir -p "$install_home/bin"
-install -m 755 "$CARGO_TARGET_DIR/release/civ3r-viewer" "$install_home/bin/civ3r-viewer"
+arch=$(uname -m)
+case "$arch" in
+  arm64|aarch64) unix_dir=aarch64-unix ;;
+  x86_64) unix_dir=x86_64-unix ;;
+  *) echo "build-macos: unsupported architecture $arch" >&2; exit 1 ;;
+esac
+mkdir -p "$install_home/bin" "$install_home/native/$unix_dir"
 install -m 755 "$CARGO_TARGET_DIR/release/civ3-play-macos" "$install_home/bin/civ3-play-macos"
+install -m 755 "$CARGO_TARGET_DIR/release/civ3-app-macos" "$install_home/bin/civ3-app-macos"
+cp -f "$CARGO_TARGET_DIR/release/libciv3r_native.dylib" "$install_home/native/$unix_dir/civ3r_native.so"
 # The game bridge is produced by the Linux build host, not by a Mac C compiler.
 if [ -n "${CIV3R_BRIDGE:-}" ]; then
   install -m 755 "$CIV3R_BRIDGE" "$install_home/bin/IFC23.dll"

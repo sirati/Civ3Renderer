@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Deploys a Windows Civ3Renderer build compiled on Linux or macOS to a remote
+# Windows machine over OpenSSH and installs it against an existing Civilization
+# III installation (with C3X already installed).
+#
+#   nix run .#deploy-windows -- user@windows-host "C:\Games\Civilization III Complete"
+#   tools/deploy-windows-ssh [options] <ssh-target> <windows-game-dir>
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: deploy-windows-ssh [options] <ssh-target> <windows-game-dir>
+
+Transfers a compiled Windows Civ3Renderer bundle over SSH/SCP to a Windows
+machine, backs up the original game DLLs, installs Civ3Renderer into the
+Civilization III (with C3X) directory, and registers DirectPlay.
+
+Arguments:
+  <ssh-target>          OpenSSH target, e.g. user@windows-host or an SSH alias
+  <windows-game-dir>    Windows path to Civilization III Complete (or its
+                        Conquests folder), e.g. "C:\Games\Civilization III Complete"
+
+Options:
+  --dist DIR            Compiled Windows bundle (default: ./dist/windows)
+  --runtime-dir PATH    Remote Windows runtime folder (default: <game-root>\civ3r-wow64)
+  -p, --port PORT       SSH port
+  -i, --identity FILE   SSH private key file
+  -J, --jump HOST       SSH ProxyJump host
+  --ssh-opt OPT         Additional -o option passed to ssh and scp (repeatable)
+  --no-register         Skip DirectPlay COM registration on the Windows host
+  --dry-run             Validate local bundle and print planned actions without connecting
+  -h, --help            Show this help
+EOF
+}
+
+die() { echo "deploy-windows-ssh: $*" >&2; exit 1; }
+
+dist=""
+runtime_dir=""
+no_register=0
+dry_run=0
+ssh_opts=()
+scp_opts=()
+positional=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help|help) usage; exit 0 ;;
+    --dist) [ $# -ge 2 ] || die "--dist requires a directory"; dist=$2; shift ;;
+    --dist=*) dist=${1#--dist=} ;;
+    --runtime-dir) [ $# -ge 2 ] || die "--runtime-dir requires a Windows path"; runtime_dir=$2; shift ;;
+    --runtime-dir=*) runtime_dir=${1#--runtime-dir=} ;;
+    -p|--port) [ $# -ge 2 ] || die "-p requires a port"; ssh_opts+=(-p "$2"); scp_opts+=(-P "$2"); shift ;;
+    -i|--identity) [ $# -ge 2 ] || die "-i requires a key path"; ssh_opts+=(-i "$2"); scp_opts+=(-i "$2"); shift ;;
+    -J|--jump) [ $# -ge 2 ] || die "-J requires a jump host"; ssh_opts+=(-J "$2"); scp_opts+=(-J "$2"); shift ;;
+    --ssh-opt) [ $# -ge 2 ] || die "--ssh-opt requires KEY=VALUE"; ssh_opts+=(-o "$2"); scp_opts+=(-o "$2"); shift ;;
+    --no-register) no_register=1 ;;
+    --dry-run) dry_run=1 ;;
+    --) shift; while [ $# -gt 0 ]; do positional+=("$1"); shift; done; break ;;
+    -*) die "unknown option '$1' (see --help)" ;;
+    *) positional+=("$1") ;;
+  esac
+  shift
+done
+
+[ "${#positional[@]}" -eq 2 ] || { usage >&2; exit 1; }
+ssh_target=${positional[0]}
+win_game_dir=${positional[1]}
+
+repo=$(pwd)
+dist=${dist:-${CIV3R_DIST:-"$repo/dist/windows"}}
+[ -d "$dist" ] || die "no Windows bundle at '$dist' (run 'nix run .#build-windows' first)"
+
+for req in IFC23.dll sound.dll dllpath/i386-windows/civ3r_native.dll dllpath/x86_64-native/civ3r_native.dll civ3r-wow64.cmd install-windows.ps1; do
+  [ -f "$dist/$req" ] || die "Windows bundle at '$dist' is missing '$req'"
+done
+
+if [ ! -f "$dist/runtime/wine-host.exe" ]; then
+  echo "deploy-windows-ssh: warning: '$dist/runtime/wine-host.exe' is absent (only DLLs and scripts will be deployed)." >&2
+fi
+
+command -v ssh >/dev/null 2>&1 || die "ssh not found in PATH"
+command -v scp >/dev/null 2>&1 || die "scp not found in PATH"
+command -v tar >/dev/null 2>&1 || die "tar not found in PATH"
+command -v python3 >/dev/null 2>&1 || die "python3 not found in PATH"
+
+if [ "$dry_run" = 1 ]; then
+  cat <<EOF
+Dry run:
+  Local bundle: $dist
+  SSH target:   $ssh_target
+  Windows game: $win_game_dir
+  Runtime dir:  ${runtime_dir:-<game-root>\\civ3r-wow64}
+  DirectPlay:   $([ "$no_register" = 1 ] && echo "skip registration" || echo "register if needed")
+EOF
+  exit 0
+fi
+
+stage_id="civ3r-deploy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+local_tmp=$(mktemp -d)
+trap 'rm -rf "$local_tmp"' EXIT
+archive="$local_tmp/$stage_id.tar.gz"
+
+echo "==> Packing Windows bundle from $dist..."
+tar -czf "$archive" -C "$dist" .
+
+echo "==> Uploading bundle to $ssh_target..."
+scp "${scp_opts[@]}" "$archive" "$ssh_target:$stage_id.tar.gz"
+
+# Build a Base64 UTF-16LE PowerShell command so execution works identically
+# whether the remote Windows OpenSSH shell is cmd.exe or powershell.exe.
+encoded_ps=$(python3 - "$stage_id" "$win_game_dir" "$runtime_dir" "$no_register" <<'PY'
+import base64, sys
+
+stage_id, game_dir, runtime_dir, no_reg = sys.argv[1:5]
+
+def ps_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+extra_args = []
+if runtime_dir:
+    extra_args.append(f"-RuntimeDir {ps_quote(runtime_dir)}")
+if no_reg == "1":
+    extra_args.append("-NoRegister")
+extra = " ".join(extra_args)
+
+script = f"""
+$ErrorActionPreference = 'Stop'
+$archive = Join-Path (Get-Location).Path {ps_quote(stage_id + '.tar.gz')}
+$stage = Join-Path $env:TEMP {ps_quote(stage_id)}
+try {{
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    & tar.exe -xzf $archive -C $stage
+    if ($LASTEXITCODE -ne 0) {{ throw "tar.exe failed with exit code $LASTEXITCODE" }}
+    $installer = Join-Path $stage 'install-windows.ps1'
+    & $installer -GameDir {ps_quote(game_dir)} {extra}
+}} finally {{
+    if (Test-Path -LiteralPath $stage) {{ Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path -LiteralPath $archive) {{ Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue }}
+}}
+"""
+print(base64.b64encode(script.encode("utf-16-le")).decode("ascii"))
+PY
+)
+
+echo "==> Installing Civ3Renderer on $ssh_target..."
+ssh "${ssh_opts[@]}" "$ssh_target" \
+  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded_ps"

@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+# Starts Civilization III (with C3X) locally on Linux or macOS using the
+# compiled single-process Civ3Renderer bundle.
+#
+#   nix run .#play -- "/path/to/Civilization III Complete"
+#   tools/play [options] "/path/to/Civilization III Complete"
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: play [options] <game-dir>
+       play --stop
+
+Starts Civilization III: Conquests (with C3X) using the compiled single-process
+Civ3Renderer bundle. The original game directory is never modified; assets are
+linked into a private runtime directory under CIV3R_HOME.
+
+Arguments:
+  <game-dir>              Path to Civilization III Complete (or its Conquests
+                          subdirectory). May also be passed via --game PATH.
+
+Options:
+  --game PATH             Path to Civilization III Complete (or Conquests)
+  --dist DIR              Compiled bundle dir (default: ./dist/linux or ./dist/macos)
+  --wine PATH             Wine binary or Wine install root (optional)
+  --window                Open the renderer in a window instead of fullscreen
+  --scale S               Override desktop scale (e.g. 2 or 1.5)
+  --intel                 Use the Intel Vulkan driver (Linux)
+  --nvidia                Use NVIDIA PRIME offload (Linux)
+  --compare               Show original game window alongside the renderer
+  --show-game-window      Show the original window (pixels stay off)
+  --stop                  Stop a running game owned by this runtime
+  -h, --help              Show this help
+EOF
+}
+
+die() { echo "civ3r-play: $*" >&2; exit 1; }
+
+os=$(uname -s)
+repo=$(pwd)
+
+game_arg=""
+dist=""
+wine_arg=""
+stop_only=0
+viewer=native-fullscreen
+scale=""
+gpu=inherit
+gpu_explicit=0
+game_render=${CIV3R_GAME_RENDER:-off}
+game_window=hide
+map=off
+mac_extra_args=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help|help) usage; exit 0 ;;
+    --stop|stop) stop_only=1 ;;
+    --game) [ $# -ge 2 ] || die "--game requires a path"; game_arg=$2; shift ;;
+    --game=*) game_arg=${1#--game=} ;;
+    --dist) [ $# -ge 2 ] || die "--dist requires a directory"; dist=$2; shift ;;
+    --dist=*) dist=${1#--dist=} ;;
+    --wine) [ $# -ge 2 ] || die "--wine requires a path"; wine_arg=$2; shift ;;
+    --wine=*) wine_arg=${1#--wine=} ;;
+    --window) viewer=native; mac_extra_args+=(--window) ;;
+    --scale) [ $# -ge 2 ] || die "--scale requires a number"; scale=$2; mac_extra_args+=(--scale "$2"); shift ;;
+    --scale=*) scale=${1#--scale=}; mac_extra_args+=(--scale "$scale") ;;
+    --intel) gpu=intel; gpu_explicit=1 ;;
+    --nvidia) gpu=nvidia; gpu_explicit=1 ;;
+    --compare|--compare-game) game_render=on; map=on; game_window=show; mac_extra_args+=(--compare) ;;
+    --show-game-window) game_window=show; mac_extra_args+=(--show-game-window) ;;
+    --map) map=on; mac_extra_args+=(--map) ;;
+    --compatibility-fallback) game_render=compat; mac_extra_args+=(--compatibility-fallback) ;;
+    -*) die "unknown option '$1' (see --help)" ;;
+    *)
+      [ -z "$game_arg" ] || die "unexpected extra argument '$1'"
+      game_arg=$1
+      ;;
+  esac
+  shift
+done
+
+resolve_game_dirs() {
+  local input=$1
+  [ -d "$input" ] || die "game directory does not exist: $input"
+  input=$(cd "$input" && pwd)
+  if [ -f "$input/Conquests/Civ3Conquests.exe" ]; then
+    GAME_ROOT=$input
+    CONQUESTS_DIR="$input/Conquests"
+  elif [ -f "$input/Civ3Conquests.exe" ]; then
+    CONQUESTS_DIR=$input
+    GAME_ROOT=$(dirname "$input")
+  else
+    die "Civ3Conquests.exe not found in '$input' or '$input/Conquests'"
+  fi
+  if [ ! -f "$CONQUESTS_DIR/default.c3x_config.ini" ] && [ ! -d "$CONQUESTS_DIR/c3x" ]; then
+    echo "civ3r-play: warning: C3X files (default.c3x_config.ini) not detected in '$CONQUESTS_DIR'" >&2
+  fi
+}
+
+# ── macOS ─────────────────────────────────────────────────────────────────────
+if [ "$os" = Darwin ]; then
+  home=${CIV3R_HOME:-"$HOME/Library/Application Support/civ3r"}
+  dist=${dist:-${CIV3R_DIST:-"$repo/dist/macos"}}
+
+  if [ "$stop_only" = 1 ]; then
+    [ -x "$dist/bin/civ3-app-macos" ] && exec "$dist/bin/civ3-app-macos" stop
+    die "use the installed app bundle or close the viewer window to stop"
+  fi
+
+  [ -n "$game_arg" ] || { usage >&2; exit 1; }
+  resolve_game_dirs "$game_arg"
+
+  launcher="$dist/bin/civ3-play-macos"
+  [ -x "$launcher" ] || die "no macOS build at '$dist' (run 'nix run .#build-macos' first)"
+  [ -f "$dist/bin/IFC23.dll" ] || die "missing '$dist/bin/IFC23.dll' (run 'nix run .#build-macos')"
+
+  wine_bin=${wine_arg:-${CIV3R_WINE:-}}
+  if [ -n "$wine_bin" ] && [ -x "$wine_bin/bin/wine" ]; then
+    wine_bin="$wine_bin/bin/wine"
+  fi
+  if [ -z "$wine_bin" ]; then
+    for candidate in \
+      "$(command -v wine 2>/dev/null || true)" \
+      "/Applications/Wine Stable.app/Contents/Resources/wine/bin/wine" \
+      "/Applications/Wine Devel.app/Contents/Resources/wine/bin/wine" \
+      "/opt/homebrew/bin/wine" \
+      "/usr/local/bin/wine"; do
+      if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        wine_bin=$candidate
+        break
+      fi
+    done
+  fi
+  [ -n "$wine_bin" ] || die "Wine not found; install Wine and pass --wine /path/to/wine or set CIV3R_WINE"
+
+  export CIV3R_HOME=$home
+  export CIV3R_BRIDGE="$dist/bin/IFC23.dll"
+  export CIV3R_NATIVE_DIR="$dist/native"
+  [ -f "$dist/bin/sound.dll" ] && export CIV3R_SOUND_DLL="$dist/bin/sound.dll"
+  [ -d "$dist/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$dist/directplay"
+  export WGPU_BACKEND=${WGPU_BACKEND:-metal}
+
+  exec "$launcher" --in-process --game "$CONQUESTS_DIR" --wine "$wine_bin" "${mac_extra_args[@]}"
+fi
+
+# ── Linux ─────────────────────────────────────────────────────────────────────
+[ "$os" = Linux ] || die "unsupported operating system: $os"
+
+home=${CIV3R_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/civ3r}
+export WINEPREFIX=${WINEPREFIX:-"$home/wine-prefix"}
+
+wine_root=${wine_arg:-${CIV3R_WINE:-${WINE:-}}}
+if [ -n "$wine_root" ]; then
+  if [ -x "$wine_root/bin/wine" ]; then
+    wine_bin="$wine_root/bin/wine"
+    wineserver_bin="$wine_root/bin/wineserver"
+  else
+    wine_bin=$wine_root
+    wineserver_bin="$(dirname "$wine_root")/wineserver"
+  fi
+else
+  wine_bin=$(command -v wine 2>/dev/null || true)
+  wineserver_bin=$(command -v wineserver 2>/dev/null || true)
+fi
+
+if [ "$stop_only" = 1 ]; then
+  [ -x "${wineserver_bin:-}" ] && "$wineserver_bin" -k 2>/dev/null || true
+  echo "stopped"
+  exit 0
+fi
+
+[ -n "$game_arg" ] || { usage >&2; exit 1; }
+resolve_game_dirs "$game_arg"
+
+dist=${dist:-${CIV3R_DIST:-"$repo/dist/linux"}}
+[ -f "$dist/native/x86_64-unix/civ3r_native.so" ] ||
+  die "no Linux build at '$dist' (run 'nix run .#build-linux' first)"
+[ -f "$dist/native/i386-windows/civ3r_native.dll" ] ||
+  die "missing '$dist/native/i386-windows/civ3r_native.dll' (run 'nix run .#build-linux')"
+[ -f "$dist/bin/IFC23.dll" ] ||
+  die "missing '$dist/bin/IFC23.dll' (run 'nix run .#build-linux')"
+[ -x "${wine_bin:-}" ] ||
+  die "Wine not found (run via 'nix run .#play -- ...' or pass --wine /path/to/wine)"
+[ -n "${WAYLAND_DISPLAY:-}" ] ||
+  die "WAYLAND_DISPLAY is not set (Civ3Renderer on Linux requires a Wayland session)"
+
+# Stage a private game directory linking read-only assets from the user's install.
+private_root="$home/game/Civilization III Complete"
+private_conquests="$private_root/Conquests"
+mkdir -p "$private_conquests/Saves/Auto" "$home/logs"
+
+link_if_missing() {
+  local src=$1 dst=$2
+  [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$src" "$dst"
+}
+
+for entry in "$GAME_ROOT"/*; do
+  [ -e "$entry" ] || continue
+  base=$(basename "$entry")
+  [ "$base" != "Conquests" ] || continue
+  link_if_missing "$entry" "$private_root/$base"
+done
+
+orig_ifc=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'ifc23_orig.dll' | head -1 || true)
+[ -n "$orig_ifc" ] || orig_ifc=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'ifc23.dll' | head -1 || true)
+[ -n "$orig_ifc" ] || die "original IFC23.dll not found in '$CONQUESTS_DIR'"
+
+orig_sound=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'sound_orig.dll' | head -1 || true)
+[ -n "$orig_sound" ] || orig_sound=$(find "$CONQUESTS_DIR" -maxdepth 1 -iname 'sound.dll' | head -1 || true)
+
+shopt -s nullglob
+for entry in "$CONQUESTS_DIR"/*; do
+  base=$(basename "$entry")
+  lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+  case "$lower" in
+    ifc23.dll|ifc23_orig.dll|sound.dll|sound_orig.dll|civ3r_native.dll|saves|conquests.ini|campaignrecord.hof|highscores.cv3|lsans.fot|*.tmp|civ3-bridge*.log|civ3-render-errors.log)
+      continue ;;
+  esac
+  link_if_missing "$entry" "$private_conquests/$base"
+done
+
+for save in "$CONQUESTS_DIR"/Saves/*; do
+  [ -e "$save" ] || continue
+  link_if_missing "$save" "$private_conquests/Saves/$(basename "$save")"
+done
+
+for seed in conquests.ini Conquests.ini CampaignRecord.hof HighScores.cv3; do
+  if [ -f "$CONQUESTS_DIR/$seed" ] && [ ! -e "$private_conquests/$seed" ]; then
+    cp -f "$CONQUESTS_DIR/$seed" "$private_conquests/$seed"
+  fi
+done
+shopt -u nullglob
+
+ln -sfn "$orig_ifc" "$private_conquests/ifc23_orig.dll"
+cp -f "$dist/bin/IFC23.dll" "$private_conquests/IFC23.dll"
+cp -f "$dist/native/i386-windows/civ3r_native.dll" "$private_conquests/civ3r_native.dll"
+if [ -f "$dist/bin/sound.dll" ] && [ -n "$orig_sound" ]; then
+  ln -sfn "$orig_sound" "$private_conquests/sound_orig.dll"
+  cp -f "$dist/bin/sound.dll" "$private_conquests/sound.dll"
+fi
+
+# Initialize the Wine prefix, Wayland driver, Civ III registry keys, and DirectPlay once.
+export WINEDEBUG=${WINEDEBUG:--all}
+export WINEDLLOVERRIDES="civ3r_native=b;mscoree,mshtml=;${WINEDLLOVERRIDES:-}"
+unset DISPLAY
+
+winpath() { printf 'Z:%s' "${1//\//\\}"; }
+
+if [ ! -f "$WINEPREFIX/system.reg" ]; then
+  echo "civ3r-play: initializing Wine prefix at $WINEPREFIX..."
+  mkdir -p "$WINEPREFIX"
+  "$wine_bin" wineboot -i >/dev/null 2>&1 || true
+  "$wine_bin" reg add 'HKCU\Software\Wine\Drivers' /v Graphics /d wayland /f >/dev/null 2>&1
+  "$wineserver_bin" -w
+fi
+
+reg_marker="$WINEPREFIX/civ3r-install-path"
+desired_reg="$(winpath "$private_root")\\"
+if [ "$(cat "$reg_marker" 2>/dev/null || true)" != "$desired_reg" ]; then
+  base_w="$(winpath "$private_root")\\"
+  ptw_w="$(winpath "$private_root/civ3PTW")\\"
+  conq_w="$(winpath "$private_conquests")\\"
+  "$wine_bin" reg add 'HKLM\Software\Infogrames\Conquests' /v Install_Path /t REG_SZ /d "$conq_w" /f /reg:32 >/dev/null 2>&1
+  "$wine_bin" reg add 'HKLM\Software\Infogrames\Conquests' /v Complete_Version /t REG_DWORD /d 1 /f /reg:32 >/dev/null 2>&1
+  "$wine_bin" reg add 'HKLM\Software\Infogrames\Civ3PTW' /v Install_Path /t REG_SZ /d "$ptw_w" /f /reg:32 >/dev/null 2>&1
+  "$wine_bin" reg add 'HKLM\Software\Infogrames\Civ3PTW' /v Gold_Version /t REG_DWORD /d 1 /f /reg:32 >/dev/null 2>&1
+  "$wine_bin" reg add 'HKLM\Software\Infogrames Interactive\Civilization III' /v Install_Path /t REG_SZ /d "$base_w" /f /reg:32 >/dev/null 2>&1
+  "$wineserver_bin" -w
+  printf '%s' "$desired_reg" > "$reg_marker"
+fi
+
+if [ -d "$dist/directplay" ] && [ ! -f "$WINEPREFIX/civ3r-directplay" ]; then
+  echo "civ3r-play: installing Microsoft DirectPlay into prefix..."
+  WINE="$wine_bin" "$repo/tools/install-directplay" "$dist/directplay"
+fi
+
+wayland_info=${CIV3R_WAYLAND_INFO:-$(command -v wayland-info 2>/dev/null || true)}
+if [ -z "$scale" ] && [ -x "${wayland_info:-}" ]; then
+  scale=$("$wayland_info" 2>/dev/null | awk '
+    /^[ \t]*logical_width:/ && !lw { lw = $2 + 0 }
+    /^[ \t]*width: [0-9]+ px/ { mode = $2 + 0 }
+    /^[ \t]*flags:.*current/ && !mw { mw = mode }
+    / scale: [0-9]+,/ && !ws { for (i = 1; i <= NF; i++) if ($i == "scale:") ws = $(i + 1) + 0 }
+    END { s = (lw > 0 && mw > 0) ? mw / lw : (ws > 0 ? ws : 1); if (s < 1) s = 1; s = sprintf("%.2f", s); sub(/\.?0+$/, "", s); print s }')
+fi
+scale=${scale:-1}
+
+if [ -n "${CIV3R_RUNTIME_LIBS:-}" ]; then
+  export LD_LIBRARY_PATH="$CIV3R_RUNTIME_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+export WINEDLLPATH="$dist/native"
+export CIV3R_VIEWER=$viewer
+export CIV3R_SETTINGS=${CIV3R_SETTINGS:-${XDG_CONFIG_HOME:-$HOME/.config}/civ3r/settings.toml}
+export CIV3R_GAME_MAP=$map
+export CIV3R_GAME_RENDER=$game_render
+if awk -v s="$scale" 'BEGIN { exit !(s > 1) }'; then export CIV3R_SCALE=$scale; else unset CIV3R_SCALE; fi
+if [ "$game_window" = show ]; then export CIV3R_GAME_WINDOW=show; else unset CIV3R_GAME_WINDOW; fi
+
+icd=/run/opengl-driver/share/vulkan/icd.d
+if [ "$gpu" != inherit ]; then
+  export __GLX_VENDOR_LIBRARY_NAME=mesa
+  unset VK_ICD_FILENAMES
+  case "$gpu" in
+    intel)
+      files=$icd/intel_icd.x86_64.json
+      export TILE_RENDER_ADAPTER=intel
+      unset __NV_PRIME_RENDER_OFFLOAD __VK_LAYER_NV_optimus
+      [ ! -f /run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json ] ||
+        export __EGL_VENDOR_LIBRARY_FILENAMES=/run/opengl-driver/share/glvnd/egl_vendor.d/50_mesa.json ;;
+    nvidia)
+      files=$icd/nvidia_icd.json:$icd/intel_icd.x86_64.json
+      export TILE_RENDER_ADAPTER=nvidia
+      unset __EGL_VENDOR_LIBRARY_FILENAMES __EGL_VENDOR_LIBRARY_DIRS __VK_LAYER_NV_optimus
+      export __NV_PRIME_RENDER_OFFLOAD=1
+      export VK_LOADER_DEBUG=${VK_LOADER_DEBUG:-error,warn,driver} ;;
+  esac
+  if [ -n "${CIV3R_VK_DRIVER_FILES:-}" ]; then export VK_DRIVER_FILES=$CIV3R_VK_DRIVER_FILES
+  elif [ -f "${files%%:*}" ]; then export VK_DRIVER_FILES=$files; else unset VK_DRIVER_FILES; fi
+fi
+
+log="$home/logs/civ3-play-$(date +%Y%m%d-%H%M%S).log"
+echo "civ3r-play: starting Civilization III ($viewer, scale $scale)"
+echo "civ3r-play: Wine log:   $log"
+echo "civ3r-play: Bridge log: $private_conquests/civ3-bridge.log"
+cd "$private_conquests"
+rm -f "$private_conquests/civ3-bridge.log"
+exec "$wine_bin" "$(winpath "$private_conquests/Civ3Conquests.exe")" > "$log" 2>&1

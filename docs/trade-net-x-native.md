@@ -58,5 +58,5 @@ shows:
 - the time spent flood-filling road networks.
 
 Measure a large late-game save over a few turns, with Trade Net X on and
-off, on x86-64 (Linux host) and, if the user agrees, on the Mac, where the 32-bit
+off, on x86-64 Linux and on Apple Silicon macOS, where the 32-bit
 code runs emulated. Port only if those times are a real share of the turn.

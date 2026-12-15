@@ -130,7 +130,7 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/c3r-hudbar-shots".into());
     let dir = Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let files = GameFiles::complete(&install);
     // Warriors (1/1/1) and spearmen (1/2/1) of player 1 at experience
     // levels of 3, 4 and 5 hit points; one of player 2.

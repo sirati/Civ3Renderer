@@ -319,7 +319,7 @@ jgl's one `ChangeDisplaySettingsA` import is answered: the shutdown
 through it, none changes the display and each is told it did. Without it
 the shutdown restored the mode +0x64 saves at +0x04, which nothing filled
 once +0x58..+0x60 were taken over, and Wine answered -2 ("Changing (null)
-display settings returned -2", seen at the end of a game on macOS Retina). A
+display settings returned -2", seen at the end of a game on Apple Silicon macOS). A
 binary test checks that these four are all the calls through that import.
 
 ### Groups 2 and 3 (second round)
@@ -679,9 +679,7 @@ data corrections. Parent replay accepts the tested data/state/DC contracts.
 Full integration remains unaccepted because the final loaded-save run exits
 on the unresolved HUD query at `0x9fdd84`. Frame/source semantics, native
 mill icons and broader live qualification remain open. Earlier navigator
-results below apply to their bound checkpoints. See the
-[current handover](jgl-continuation.md) and
-[latest review](evidence/jgl-readback-review/review.json).
+results below apply to their bound checkpoints.
 Since `d1910cd` our jgl is the default with a viewer: jgl.dll is not
 loaded. `CIV3R_JGL=original` keeps jgl.dll for comparison; no-viewer and
 no-trace launches keep the plain-game pass-through.
@@ -708,8 +706,6 @@ with zero index or palette differences, plus four matching final Palace
 crops. Both upgrades, style changes, reopening without credits and confirmed
 Quit passed in the retained local runs. Labels remain under Rename and Quit
 and disappear under F1. DLL and ini restoration receipts match the baseline.
-See [the Palace review](evidence/jgl-palace-review/review.json) and
-[the latest source review](evidence/jgl-source-review/review.json).
 
 ### Registry and font lifetimes
 
@@ -745,9 +741,7 @@ contract checks covered 40 calls and 1,369,360 bytes. Parent review also
 confirmed eight live buffer pairs, 546,720 bytes, and exact final minimap,
 F3 and F5 crops. Ordinary canvas drawing remains records; these bytes are not
 sent to the viewer. This covers the identified static buffers. Dynamic and
-replay navigator instances remain open. The earlier diagnostic F5 text
-difference and empty trace limits remain recorded in
-[the data review](evidence/jgl-data-review/review.json).
+replay navigator instances remain open.
 
 Group 6 still needs the other indexed-reader families, both frame hit masks,
 dynamic/generated-data contracts, image +0x38/+0x58 and DC/C3X behavior. The
@@ -759,24 +753,14 @@ Group 7's standalone window/pump implementation is accepted at `5ca2cf6`.
 Parent review verified 26 source/artifact/log/cleanup bindings and replayed
 2,840 deterministic and 438 real Win32 comparisons with zero differences.
 They include nested pump re-entry and 24 sequential hidden-window lifetimes.
-See the [window contract matrix](jgl-window-contracts.md) and
-[parent review](evidence/jgl-window-review/review.json).
+See the [window contract matrix](jgl-window-contracts.md).
 
 The integrated game still needs launch lock, windowed mode, Alt/capture,
 stale input, screen/turn/combat checks, confirmed Quit and the 30-minute
 soak. The standalone fixtures intentionally load original jgl as their
 oracle; they establish no no-jgl game-session claim. Existing owned game
 sessions had no loader entry or mapping, but do not qualify all these
-contracts or Neo behavior.
-
-The active HUD/frame continuation owns exact source/read-back contracts and
-the shared game reservation. The isolated candidate already includes accepted
-Group 7. A separate GPT-6.1 Sol task implements native mill-icon
-state/art without shared GUI/files/target access. After accepted common-source
-integration, continue any remaining integrated Group 7 work using
-[its brief](jgl-group7-integration.md) and reassign the reservation. The
-[continuation state](jgl-continuation-state.json) has current tasks and the
-backup receipt. Completed work has no agent entry.
+contracts or macOS behavior.
 
 ### Group 6 correction candidate, 25 October 2026
 
@@ -795,8 +779,6 @@ guess are removed. Queries share the retained UI model; incomplete semantic
 sources are refused in owned mode. This is a contract error boundary, not an
 equivalence claim. The [matrix](jgl-contract-audit.md) records the remaining
 source/transform and live gates, along with the paired-build startup diagnosis.
-Evidence and source/artifact/restoration bindings are at
-`/path/to/data/c3r-build/jgl-group6-data-20261025`.
 
 [V] The final-code live check reached the loaded map, then stopped on HUD
 entry with `owned keyed canvas 0x9fdd84: no exact model answer`.

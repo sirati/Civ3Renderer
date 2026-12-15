@@ -32,7 +32,7 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/c3r-access2-shots".into());
     let dir = Path::new(&dir);
     std::fs::create_dir_all(dir).unwrap();
-    let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+    let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
     let files = GameFiles::complete(&install);
     let panels = Panels::parse(prefs::PANELS).unwrap();
     let p = panels.panel("preferences").unwrap();

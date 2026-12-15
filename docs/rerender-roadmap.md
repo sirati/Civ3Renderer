@@ -11,7 +11,7 @@ Tags: **[V]** checked for this document (method given), **[D]** stated by
 the repo's code or docs (cited), **[G]** a guess or inference, still to be
 checked. Addresses are PCGames v1.22 (the base of the C3X exe), as in
 `docs/civ3-map-rendering.md`. Binaries used:
-`/path/to/civ3/civ3-src-c3x28/Civilization III Complete/Conquests/`
+`$CIV3_INSTALL/Conquests/`
 (`jgl.dll` of 2004-03-17, `Civ3Conquests-Unmodded.exe`, `Civ3Conquests.exe`
 = C3X R28), read with pefile and capstone.
 
@@ -308,7 +308,7 @@ Blockers (each needs design work, none needs jgl):
   reads it in place.
 - There is no per-call thunk into native code and no per-pixel loop.
   Publication is one release store of the head index. The Mac launcher sets
-  `HADRON_HARDWARE_TSO=1` (`docs/macos-host.md:116`), so plain stores
+  `HADRON_HARDWARE_TSO=1` (`docs/macos.md`), so plain stores
   already have x86 ordering.
 - The native consumer runs on its own thread. It wakes once per present,
   either polling or woken by one futex/`WakeByAddressSingle`.
@@ -342,7 +342,7 @@ performance wins come first. "Verify" lists the evidence a step must show.
 | 0 | **In progress (branch `native-tradenet`, another agent):** stop mirroring the world/map canvas (grid, trade net, labels drawn onto MSF canvas). Do not duplicate it. | — | — | — |
 | 1 | **Lines as one command.** `pcx_line` emits one `Line` event instead of per-pixel fills (`ui_trace.rs:1185`). The OpenGL/GDI+ line emits one anti-aliased line with width and alpha, not coverage fills (`ui_trace.rs:1500`). The display list rasterises natively. Remaining callers: city screen 0x41A402/0x4211E1, Main_GUI 0x5535F3.., 0x5A80D7, 0x5BA89D, plus whatever step 0 leaves. | S | low | `civ3-pixel-audit.request` counts before/after; the same Mac stall repro; screenshot diff of the city screen and HUD lines |
 | 2 | **Command ring plus slot capture, jgl still loaded.** Patch the used slots of the five jgl vtables in place (the technique of `ui_hooks.rs:819-870`). Each slot appends a ring record and, in this step, still calls the original where §4 needs pixels. Move the exe-side detours (`ui_hooks.rs:299-370`) to slot level one family at a time; keep `read_file`/`slice` hooks for file names (cheap, once per load). Also catches C3X and other unaudited writers that bypass the exe wrappers (README "outside that audit"). | M | medium (record format, colour-table and crop semantics per blit slot) | a record-for-record equivalence test against today's `Event` stream on tracer dumps (`civ3-tool`); no jgl slot used with an unhandled opcode (counter); screenshots of every screen family |
-| 3 | **Native consumer.** Move the UI model to the native side, reading the ring in place; the 32-bit publisher shrinks to world snapshots. The largest gain under FEX. | L | medium-high (big move; keep the in-process Windows viewer working) | Mac frame-time and game-thread hook-time logs (`inproc::hook_time`); an unchanged acceptance matrix (`docs/handover-2026-10-22/evidence/handover/creative-qa/acceptance-matrix.json`) |
+| 3 | **Native consumer.** Move the UI model to the native side, reading the ring in place; the 32-bit publisher shrinks to world snapshots. The largest gain under FEX. | L | medium-high (big move; keep the in-process Windows viewer working) | Mac frame-time and game-thread hook-time logs (`inproc::hook_time`) |
 | 4 | **Answer the keyed hit test.** **Partly done (group 4, `docs/jgl-replacement.md` §9): the hit test is answered from the interface model, and every blit is a record only (placeholder sprites). Fills, copies and text still keep jgl's pixels on read-back canvases.** Hook the call at 0x608FE3. Answer from the per-keyed-canvas opacity model (§4 #1). Then make every 16-bit drawing slot unconditionally a no-op plus record; the `Skipper` and read-back keep-sets (`game_render.rs:101-160`, `ui_trace.rs:343-372`) go away. | M | medium (clicks through the HUD to the map) | scripted clicks on transparent and opaque HUD pixels with the answer compared to the original pixel (run with `CIV3R_GAME_RENDER=compare`); `CIV3R_TRACE_PIXELS=1` shows no reads of skipped canvases |
 | 5 | **Partly done (jgl group 6, first part, `docs/jgl-replacement.md` §9): the factories and deletes are taken over and every object gets our method tables; the objects, their memory and DCs are still jgl's.** Own pixel objects: factories +0x74/+0x78/+0x7C/+0x80 return our objects with ABI-compatible layouts (§1.2 field list), plain memory, 16-bit canvases allocated lazily on first lock. Real `copy` for the navigator images. Fonts measure through GDI. jgl remains only for the window. | M-L | medium (layout mismatches crash; C3X reads fields) | the game reaches the map, opens every screen, saves and loads; no access to a jgl image from code (assert on our vtables); the minimap stays pixel-exact against `minimap.rs` |
 | 6 | **Own graphics object and window.** Our `get_graphsy_object_ptr`: hidden window, window procedure mapped to the controller, pump slots with heartbeat, idle paint synthesis, screen size from `game_size`, display modes as no-ops, pointer position from the viewer. Remove the import hooks on jgl (`inproc::hidden`, `inproc::paint`, `inproc::screen`, `inproc::pointer::hook_cursor_pos`, `heartbeat`). Not loading jgl yet: the factory just stops being jgl's. | M-L | high (input, modal loops, timers, focus) | `docs/modal-input.md` scenarios; wheel, keys, edge scroll, Alt mode; the stale-input tests; a 30-minute autoplay soak; heartbeat in the viewer |
@@ -357,7 +357,7 @@ and file-art commands while bypassing its legacy mill drawing block in
 owned mode. Twelve supported-binary pairs match query/order/return
 observations and avoid 41 DC/blit/release calls, with zero owned raster
 calls [V]. Original-jgl/viewer drawing and plain-game pass-through remain.
-Enabled-mill live game and Neo qualification are still open [G]. See the
+Enabled-mill live game and Apple Silicon macOS qualification are still open [G]. See the
 [mill contract](jgl-mill-icons.md) for source, art and fixture bindings.
 
 ## 7. Open points

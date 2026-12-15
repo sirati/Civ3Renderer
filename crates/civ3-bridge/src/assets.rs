@@ -92,7 +92,7 @@ mod tests {
     /// cell), and sampled from there (§3.1).
     #[test]
     fn zoomed_out_terrain_is_sampled_from_its_box() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !Path::new(&install).is_dir() {
             return eprintln!("no Civ III install, skipped");
         }
@@ -197,7 +197,7 @@ mod tests {
     /// A compile no longer wanted ends at the next sheet it loads.
     #[test]
     fn a_compile_no_longer_wanted_stops() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !Path::new(&install).is_dir() {
             return eprintln!("no Civ III install, skipped");
         }
@@ -238,7 +238,7 @@ mod tests {
     /// for each of its four sprites, in a pass of its own before the fog's.
     #[test]
     fn the_grid_layer_resolves_its_generated_sprites() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         if !Path::new(&install).is_dir() {
             return eprintln!("no Civ III install, skipped");
         }
@@ -254,7 +254,7 @@ mod tests {
     /// city art in place of the game's: same file names, other files).
     #[test]
     fn cached_compiles_follow_the_art_folders() {
-        let install = std::env::var("CIV3_INSTALL").unwrap_or_else(|_| "/path/to/civ3/civ3-src/Civilization III Complete".into());
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
         let install = Path::new(&install);
         if !install.join("Conquests/Conquests/WWII in the Pacific").is_dir() {
             return eprintln!("no Civ III install with the WWII scenario, skipped");

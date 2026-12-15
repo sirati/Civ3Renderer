@@ -13,8 +13,11 @@ use std::process::Command;
 use civ3_audio::mixer::{AudioEngine, SNDERR_OK};
 use civ3_audio::wire::{Op, RequestHeader, SoundKind};
 
-const ORIG_CONQUESTS: &str = "/path/to/civ3/civ3-src/Civilization III Complete/Conquests";
 const STEP_FRAMES: usize = 882; // 20 ms at 44100 Hz
+
+fn orig_conquests() -> Option<PathBuf> {
+    std::env::var_os("CIV3_INSTALL").map(|r| PathBuf::from(r).join("Conquests"))
+}
 
 #[derive(Debug)]
 struct CompareMetrics {
@@ -405,9 +408,13 @@ fn render_native_scenario(
 
 #[test]
 fn numerical_equality_against_original_sound_dll_and_mss32() {
-    let conquests = Path::new(ORIG_CONQUESTS);
+    let Some(conquests) = orig_conquests() else {
+        eprintln!("skipping equality test: set CIV3_INSTALL to run against original game assets");
+        return;
+    };
+    let conquests = conquests.as_path();
     if !conquests.join("sound.dll").is_file() {
-        eprintln!("skipping equality test: original game assets not present at {ORIG_CONQUESTS}");
+        eprintln!("skipping equality test: original game assets not present at {}", conquests.display());
         return;
     }
     let root = repo_root();
@@ -564,7 +571,11 @@ fn rms_envelope_corr(orig: &[i16], native: &[i16], lag: isize, window_frames: us
 
 #[test]
 fn end_to_end_32bit_sound_dll_via_wine_wow64_unixlib() {
-    let conquests = Path::new(ORIG_CONQUESTS);
+    let Some(conquests) = orig_conquests() else {
+        eprintln!("skipping e2e Wine WoW64 test: set CIV3_INSTALL to run against original game assets");
+        return;
+    };
+    let conquests = conquests.as_path();
     if !conquests.join("sound.dll").is_file() {
         eprintln!("skipping e2e Wine WoW64 test: game assets missing");
         return;
@@ -581,13 +592,14 @@ fn end_to_end_32bit_sound_dll_via_wine_wow64_unixlib() {
         eprintln!("skipping e2e Wine WoW64 test: release artifacts not built yet");
         return;
     }
-    let wine = std::env::var_os("HOME")
-        .map(|h| Path::new(&h).join(".cache/civ3r-wine/wine-wow64"))
-        .and_then(|p| std::fs::canonicalize(p).ok())
-        .map(|d| d.join("bin/wine"))
+    let wine = std::env::var_os("CIV3R_WINE")
+        .map(|d| {
+            let p = PathBuf::from(d);
+            if p.join("bin/wine").is_file() { p.join("bin/wine") } else { p }
+        })
         .filter(|p| p.is_file());
     let Some(wine) = wine else {
-        eprintln!("skipping e2e Wine WoW64 test: ~/.cache/civ3r-wine/wine-wow64 not found");
+        eprintln!("skipping e2e Wine WoW64 test: set CIV3R_WINE to a Wine WoW64 executable or directory");
         return;
     };
 
