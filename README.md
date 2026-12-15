@@ -17,7 +17,7 @@ A GPU-driven replacement renderer and native audio engine for Civilization III: 
 - [x] Experimental snap mouse to UI accessibility (`ALT` toggles it)
 - [x] Visual accessibility features
 - [x] New audio engine
-- [x] Steam edition & Steam multiplayer (bridged to host Steam on Windows WoW64, Linux, and macOS)
+- [x] Steam edition & Steam multiplayer (works on macOS/Linux; untested on Windows/WineWoW64)
 
 ## Broken
 
