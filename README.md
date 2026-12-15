@@ -4,29 +4,29 @@ A GPU-driven replacement renderer and native audio engine for Civilization III: 
 
 ## Working features
 
-- Windowed mode
-- Arbitrary screen ratio
-- Renderer is 100% GPU controlled
-- World and UI updates by the game are processed 100% async
-- Interturn information popups no longer stop the calculation until confirmed
-- Scale World, Shell UI, and Menu UI independently
-- Split screen
-- Mousepad 2D world scrolling and flicking
-- Civ VI style world panning and unit movement
-- Experimental unit + mouse locked splitscreen
-- Experimental snap mouse to UI accessibility (`ALT` toggles it)
-- Visual accessibility features
+- [x] Windowed mode
+- [x] Arbitrary screen ratio
+- [x] Renderer is 100% GPU controlled
+- [x] World and UI updates by the game are processed 100% async
+- [x] Interturn information popups no longer stop the calculation until confirmed
+- [x] Scale World, Shell UI, and Menu UI independently
+- [x] Split screen
+- [x] Mousepad 2D world scrolling and flicking
+- [x] Civ VI style world panning and unit movement
+- [x] Experimental unit + mouse locked splitscreen
+- [x] Experimental snap mouse to UI accessibility (`ALT` toggles it)
+- [x] Visual accessibility features
 
 ## Broken
 
-- Steam multiplayer (LAN works)
-- Windows detecting that you are missing the DirectPlay library (if multiplayer works without Civ3Renderer it will work with it)
+- ⚠️ Steam multiplayer (LAN works)
+- ⚠️ Windows detecting that you are missing the DirectPlay library (if multiplayer works without Civ3Renderer it will work with it)
 
 ## Wishlist (all very close to done)
 
-- Co-op mode multiplayer
-- Multi-monitor aligned views
-- Modular or scripted graphics overrides for modpacks (for example, each civilization or individual cities using different graphics)
+- ❌ Co-op mode multiplayer
+- ❌ Multi-monitor aligned views
+- ❌ Modular or scripted graphics overrides for modpacks (for example, each civilization or individual cities using different graphics)
 
 ## Prerequisites
 
