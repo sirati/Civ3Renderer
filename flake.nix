@@ -10,7 +10,7 @@
 
   outputs = { self, nixpkgs, nixpkgs-darwin, wine-wow64-windows }:
     let
-      systems = [ "x86_64-linux" "x86_64-darwin" "aarch64-darwin" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
       pkgsFor = system:
@@ -211,8 +211,10 @@
             program = "${pkgs.writeShellScript "civ3r-play" ''
               set -euo pipefail
               export PATH="${pkgs.lib.makeBinPath playTools}:$PATH"
-              ${pkgs.lib.optionalString linux ''
+              ${pkgs.lib.optionalString (system == "x86_64-linux") ''
                 export CIV3R_WINE="''${CIV3R_WINE:-${pkgs.wineWow64Packages.waylandFull}}"
+              ''}
+              ${pkgs.lib.optionalString linux ''
                 export CIV3R_RUNTIME_LIBS="''${CIV3R_RUNTIME_LIBS:-${pkgs.lib.makeLibraryPath runtimeLibs}}"
                 export CIV3R_WAYLAND_INFO="''${CIV3R_WAYLAND_INFO:-${pkgs.wayland-utils}/bin/wayland-info}"
               ''}
@@ -222,6 +224,7 @@
         }
         // pkgs.lib.optionalAttrs linux {
           build-linux = mkBuildApp "Build the Linux single-process Civ3Renderer bundle" "linux" "";
+          build-macos-dlls = mkBuildApp "Cross-build the 32-bit Windows DLLs, shaders, and DirectPlay files for macOS" "macos-dlls" "";
 
           build-linux-deb = {
             type = "app";

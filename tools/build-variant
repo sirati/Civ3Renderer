@@ -8,7 +8,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: build-variant <linux|macos|windows> [output-dir]
+Usage: build-variant <linux|macos|macos-dlls|windows> [output-dir]
 
 Builds the single-process Civ3Renderer artifacts for the requested target and
 stages them into [output-dir] (default: ./dist/<variant>).
@@ -34,8 +34,8 @@ fi
 
 case "$1" in
   -h|--help|help) usage; exit 0 ;;
-  linux|macos|windows) variant=$1; shift ;;
-  *) die "unknown variant '$1' (expected linux, macos, or windows)" ;;
+  linux|macos|macos-dlls|windows) variant=$1; shift ;;
+  *) die "unknown variant '$1' (expected linux, macos, macos-dlls, or windows)" ;;
 esac
 
 repo=$(pwd)
@@ -159,6 +159,29 @@ Built macOS single-process bundle in: $out
 Start the game with:
   nix run .#play -- "/path/to/Civilization III Complete"
 EOF
+    ;;
+
+  macos-dlls)
+    echo "==> Cross-building 32-bit Windows game DLLs for macOS (IFC23.dll, sound.dll, steam_api.dll, civ3r_native.dll)..."
+    build_i686_dlls
+
+    echo "==> Precompiling GPU shaders (civ3_shaders.spv)..."
+    cargo build --locked --release -p civ3-spirv
+
+    mkdir -p "$out/bin" "$out/native/i386-windows"
+    cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/bin/IFC23.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/sound.dll" "$out/bin/sound.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/steam_api.dll" "$out/bin/steam_api.dll"
+    cp -f "$target/i686-pc-windows-gnu/release/civ3r_native.dll" "$out/native/i386-windows/civ3r_native.dll"
+    "$repo/tools/mark-wine-builtin" "$out/native/i386-windows/civ3r_native.dll"
+    copy_directplay "$out/directplay"
+
+    spv=$(find "$target/release/build" -path '*/civ3-spirv-*/out/civ3_shaders.spv' -type f 2>/dev/null | head -n 1 || true)
+    if [ -n "$spv" ] && [ -f "$spv" ]; then
+      cp -f "$spv" "$out/civ3_shaders.spv"
+    fi
+
+    echo "Built macOS companion DLLs and shaders in: $out"
     ;;
 
   windows)
