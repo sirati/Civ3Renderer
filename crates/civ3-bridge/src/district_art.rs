@@ -113,6 +113,40 @@ impl DistrictArt {
         }
         out
     }
+
+    /// Populates `out` directly with the same district image and sheet entries
+    /// as [`Self::description`].
+    pub fn addition_into(&self, out: &mut render_desc::Addition) {
+        let images: BTreeSet<&str> = self.slices.iter().map(|s| s.image.as_str()).collect();
+        let index: std::collections::HashMap<&str, usize> =
+            images.iter().enumerate().map(|(i, img)| (*img, i)).collect();
+        for (n, image) in images.iter().enumerate() {
+            out.images.insert(
+                format!("district_image_{n}"),
+                render_desc::ImageDesc {
+                    source: (*image).to_owned(),
+                    options: toml::Table::new(),
+                },
+            );
+        }
+        for (n, s) in self.slices.iter().enumerate() {
+            let ((x, y), (w, h), (dx, dy)) = (s.origin, s.size, s.offset);
+            out.sheets.insert(
+                format!("district_{n}"),
+                render_desc::SheetDesc {
+                    image: format!("district_image_{}", index[s.image.as_str()]),
+                    origin: [x, y],
+                    cell: [w, h],
+                    grid: Some([1, 1]),
+                    anchor: [dx, dy],
+                    group: Some(s.sprite().trim_end_matches("/0").to_owned()),
+                    sample_from: render_desc::SampleFrom::Box,
+                    scaling: render_desc::SheetScaling::ScaleKeepAnchor,
+                    ..Default::default()
+                },
+            );
+        }
+    }
 }
 
 #[cfg(test)]

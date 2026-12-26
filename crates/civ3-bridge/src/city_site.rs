@@ -48,6 +48,36 @@ pub fn description(colors: &[(i32, [u8; 3])]) -> String {
     out
 }
 
+/// Populates `out` directly with the same city-site preview line entries as
+/// [`description`], avoiding TOML formatting and parsing overhead.
+pub fn addition_into(colors: &[(i32, [u8; 3])], out: &mut render_desc::Addition) {
+    for &(c, [r, g, b]) in colors {
+        for (d, &(dx, dy)) in DIAGONALS.iter().enumerate() {
+            let (ex, ey) = edge(dx, dy);
+            let (ax, ay) = render_desc::line_origin(ex, ey, 2);
+            let name = format!("city_site_{c}_{d}");
+            out.images.insert(
+                name.clone(),
+                render_desc::ImageDesc {
+                    source: format!("line:{r},{g},{b},128:{ex},{ey}:2"),
+                    options: toml::Table::new(),
+                },
+            );
+            out.sheets.insert(
+                name.clone(),
+                render_desc::SheetDesc {
+                    image: name,
+                    cell: [ex.unsigned_abs(), ey.unsigned_abs() + 1],
+                    anchor: [ax, ay],
+                    group: Some(format!("CitySite@{c}")),
+                    first_index: d as u32,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
 /// The unit whose preview is shown, if any.
 fn previewing(world: &Civ3World) -> Option<&Civ3Unit> {
     // (Traces from before `current_unit` was recorded: the cursor's unit.)

@@ -720,6 +720,247 @@ impl Needed {
         }
         out
     }
+
+    /// Populates `out` directly with the same unit, plain, effect, and
+    /// city-site entries as [`Needed::addition`], avoiding TOML formatting
+    /// and parsing overhead.
+    pub fn addition_into(&self, out: &mut render_desc::Addition) {
+        let all_256: Vec<toml::Value> = (0..256i64).map(toml::Value::Integer).collect();
+        let body_transparent = toml::Value::Array(
+            (224..=254i64)
+                .chain(std::iter::once(255i64))
+                .map(toml::Value::Integer)
+                .collect(),
+        );
+        let mut shade_options = toml::Table::new();
+        shade_options.insert(
+            "transparent".into(),
+            toml::Value::Array(
+                (0..256u32)
+                    .filter(|i| !SHADES.contains(i))
+                    .map(|i| toml::Value::Integer(i64::from(i)))
+                    .collect(),
+            ),
+        );
+        let mut shade_rgba = toml::Table::new();
+        for i in SHADES {
+            shade_rgba.insert(
+                i.to_string(),
+                toml::Value::Array(vec![
+                    toml::Value::Integer(i64::from(i - 239)),
+                    toml::Value::Integer(0),
+                    toml::Value::Integer(0),
+                    toml::Value::Integer(255),
+                ]),
+            );
+        }
+        shade_options.insert("rgba".into(), toml::Value::Table(shade_rgba));
+
+        let mut smoke_options = toml::Table::new();
+        smoke_options.insert("transparent".into(), toml::Value::Array(all_256));
+        let mut smoke_pa = toml::Table::new();
+        smoke_pa.insert("source".into(), toml::Value::String(EXPLOSION_PALETTE.to_owned()));
+        smoke_pa.insert("first".into(), toml::Value::Integer(224));
+        smoke_pa.insert("count".into(), toml::Value::Integer(16));
+        smoke_pa.insert(
+            "skip".into(),
+            toml::Value::Array(vec![
+                toml::Value::Integer(0),
+                toml::Value::Integer(0),
+                toml::Value::Integer(255),
+            ]),
+        );
+        smoke_options.insert("palette_alpha".into(), toml::Value::Table(smoke_pa));
+
+        let remap_val = toml::Value::Array(vec![toml::Value::Integer(0), toml::Value::Integer(64)]);
+
+        for (n, (path, (file, colors))) in self.files.iter().enumerate() {
+            let stills = self.stills.get(path);
+            let only_frames_val: Option<toml::Value> = stills.map(|s| {
+                toml::Value::Array(s.iter().map(|&k| toml::Value::Integer(i64::from(k))).collect())
+            });
+            let push_sheets = |out: &mut render_desc::Addition, image: &str, group: &str| match stills {
+                None => {
+                    out.sheets.insert(
+                        image.to_owned(),
+                        render_desc::SheetDesc {
+                            image: image.to_owned(),
+                            all_frames: true,
+                            cell: [file.size.0, file.size.1],
+                            anchor: [file.anchor.0, file.anchor.1],
+                            group: Some(group.to_owned()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Some(frames) => {
+                    for &k in frames {
+                        out.sheets.insert(
+                            format!("{image}_{k}"),
+                            render_desc::SheetDesc {
+                                image: image.to_owned(),
+                                frame: k as usize,
+                                cell: [file.size.0, file.size.1],
+                                anchor: [file.anchor.0, file.anchor.1],
+                                group: Some(group.to_owned()),
+                                first_index: k,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            };
+            let shown = if path == CURSOR_FLC { file.frames_per_direction } else { file.frames_per_direction + 1 };
+            let push_blocks = |out: &mut render_desc::Addition, set: &str, sprite: &str| {
+                let per = file.frames_per_direction + 1;
+                for b in 0..file.chunks.div_ceil(per) {
+                    let frames: Vec<String> = (b * per..(b * per + shown).min(file.chunks))
+                        .filter(|k| stills.is_none_or(|s| s.contains(k)))
+                        .map(|k| format!("{sprite}/{k}"))
+                        .collect();
+                    if frames.is_empty() {
+                        continue;
+                    }
+                    out.sets.insert(
+                        format!("{set}/{b}"),
+                        render_desc::SetDesc {
+                            frames,
+                            blend: render_desc::BlendDesc::Alpha,
+                        },
+                    );
+                }
+            };
+
+            let shadow = format!("unitshadow{n}");
+            let mut sh_opts = shade_options.clone();
+            if let Some(ref f) = only_frames_val {
+                sh_opts.insert("frames".into(), f.clone());
+            }
+            out.images.insert(
+                shadow.clone(),
+                render_desc::ImageDesc { source: path.clone(), options: sh_opts },
+            );
+            push_sheets(out, &shadow, &format!("UnitShadow@{path}"));
+            push_blocks(out, &format!("UnitShadowAnim@{path}"), &format!("UnitShadow@{path}"));
+
+            let smoke_image = format!("unitsmoke{n}");
+            let mut sm_opts = smoke_options.clone();
+            if let Some(ref f) = only_frames_val {
+                sm_opts.insert("frames".into(), f.clone());
+            }
+            out.images.insert(
+                smoke_image.clone(),
+                render_desc::ImageDesc { source: path.clone(), options: sm_opts },
+            );
+            push_sheets(out, &smoke_image, &format!("UnitSmoke@{path}"));
+            push_blocks(out, &format!("UnitSmokeAnim@{path}"), &format!("UnitSmoke@{path}"));
+
+            let kinds: BTreeSet<Recolor> = colors.iter().map(|c| Recolor { table: 0, ..*c }).collect();
+            for color in kinds {
+                let kind = color.art_kind();
+                let image = format!("unit{n}{kind}");
+                let mut opts = toml::Table::new();
+                if let Some(ref f) = only_frames_val {
+                    opts.insert("frames".into(), f.clone());
+                }
+                opts.insert("remap".into(), remap_val.clone());
+                opts.insert("transparent".into(), body_transparent.clone());
+                if let Some((first, members, owner)) = color.army {
+                    opts.insert(
+                        "palette".into(),
+                        toml::Value::String(format!("Art/Units/Palettes/ntp{first:02}.pcx")),
+                    );
+                    opts.insert(
+                        "palette_range".into(),
+                        toml::Value::Array(vec![toml::Value::Integer(0), toml::Value::Integer(0)]),
+                    );
+                    let mut map1 = toml::Table::new();
+                    let mut map2 = toml::Table::new();
+                    for i in 64..128u32 {
+                        let v = toml::Value::Integer(i64::from(i % 16));
+                        if (i - 64) / 16 < u32::from(members) {
+                            map1.insert(i.to_string(), v);
+                        } else {
+                            map2.insert(i.to_string(), v);
+                        }
+                    }
+                    opts.insert("palette_map".into(), toml::Value::Table(map1));
+                    opts.insert(
+                        "palette2".into(),
+                        toml::Value::String(format!("Art/Units/Palettes/ntp{owner:02}.pcx")),
+                    );
+                    opts.insert("palette2_map".into(), toml::Value::Table(map2));
+                }
+                out.images.insert(
+                    image.clone(),
+                    render_desc::ImageDesc { source: path.clone(), options: opts },
+                );
+                push_sheets(out, &image, &format!("UnitArt@{path}{kind}"));
+                push_blocks(out, &format!("UnitAnim@{path}{kind}"), &format!("UnitArt@{path}{kind}"));
+            }
+        }
+        for (n, (path, file)) in self.plain.iter().enumerate() {
+            let image = format!("flc{n}");
+            out.images.insert(
+                image.clone(),
+                render_desc::ImageDesc { source: path.clone(), options: toml::Table::new() },
+            );
+            for k in 0..file.chunks {
+                out.sheets.insert(
+                    format!("{image}_{k}"),
+                    render_desc::SheetDesc {
+                        image: image.clone(),
+                        frame: k as usize,
+                        cell: [file.size.0, file.size.1],
+                        group: Some(format!("Flc@{path}")),
+                        first_index: k,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        for (n, (path, file)) in self.effects.iter().enumerate() {
+            let push_sheet = |out: &mut render_desc::Addition, image: &str, group: &str| {
+                out.sheets.insert(
+                    image.to_owned(),
+                    render_desc::SheetDesc {
+                        image: image.to_owned(),
+                        all_frames: true,
+                        cell: [file.size.0, file.size.1],
+                        anchor: [file.anchor.0, file.anchor.1],
+                        group: Some(group.to_owned()),
+                        ..Default::default()
+                    },
+                );
+            };
+            let image = format!("effect{n}");
+            let mut opts = toml::Table::new();
+            opts.insert("transparent".into(), body_transparent.clone());
+            out.images.insert(
+                image.clone(),
+                render_desc::ImageDesc { source: path.clone(), options: opts },
+            );
+            push_sheet(out, &image, &format!("EffectArt@{path}"));
+
+            let smoke_image = format!("effectsmoke{n}");
+            out.images.insert(
+                smoke_image.clone(),
+                render_desc::ImageDesc { source: path.clone(), options: smoke_options.clone() },
+            );
+            push_sheet(out, &smoke_image, &format!("EffectSmoke@{path}"));
+
+            let shadow = format!("effectshadow{n}");
+            out.images.insert(
+                shadow.clone(),
+                render_desc::ImageDesc { source: path.clone(), options: shade_options.clone() },
+            );
+            push_sheet(out, &shadow, &format!("EffectShadow@{path}"));
+        }
+        let sites: Vec<(i32, [u8; 3])> = self.site_colors.iter().map(|(k, v)| (*k, *v)).collect();
+        if !sites.is_empty() {
+            crate::city_site::addition_into(&sites, out);
+        }
+    }
 }
 
 fn toml_str(s: &str) -> String {

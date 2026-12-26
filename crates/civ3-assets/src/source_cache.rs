@@ -35,10 +35,64 @@ struct BytesFingerprint {
     h2: u64,
 }
 
+/// Decoded FLC frames stored directly as shared [`tile_render::IndexImage`]
+/// buffers so body, shadow, and smoke sheets share pixel bytes with zero copies.
+#[cfg(feature = "render-desc")]
+pub struct IndexedFlc {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<(Arc<tile_render::IndexImage>, Palette)>,
+}
+
+#[cfg(feature = "render-desc")]
+fn flc_into_indexed(anim: flc::Flc) -> IndexedFlc {
+    let width = anim.width;
+    let height = anim.height;
+    let frames = anim
+        .frames
+        .into_iter()
+        .map(|f| {
+            (
+                Arc::new(tile_render::IndexImage { width, height, pixels: f.pixels }),
+                f.palette,
+            )
+        })
+        .collect();
+    IndexedFlc { width, height, frames }
+}
+
+#[cfg(feature = "render-desc")]
+fn flc_to_indexed(anim: &flc::Flc) -> IndexedFlc {
+    let width = anim.width;
+    let height = anim.height;
+    let frames = anim
+        .frames
+        .iter()
+        .map(|f| {
+            (
+                Arc::new(tile_render::IndexImage { width, height, pixels: f.pixels.clone() }),
+                f.palette.clone(),
+            )
+        })
+        .collect();
+    IndexedFlc { width, height, frames }
+}
+
+#[cfg(feature = "render-desc")]
+fn approx_indexed_bytes(indexed: &IndexedFlc) -> usize {
+    indexed
+        .frames
+        .iter()
+        .map(|(img, _)| img.pixels.len().saturating_add(768))
+        .fold(128usize, usize::saturating_add)
+}
+
 struct CachedAnim {
     file_stamp: Option<FileStamp>,
     bytes_fp: Option<BytesFingerprint>,
-    anim: Arc<flc::Flc>,
+    anim: Option<Arc<flc::Flc>>,
+    #[cfg(feature = "render-desc")]
+    indexed: Arc<IndexedFlc>,
     approx_bytes: usize,
     last_used: AtomicU64,
     aliases: Vec<String>,
@@ -67,7 +121,7 @@ impl AnimCache {
         let entry = self.entries.get(id_key)?;
         if entry.file_stamp == Some(stamp) {
             entry.last_used.store(tick, Ordering::Relaxed);
-            return Some(Arc::clone(&entry.anim));
+            return entry.anim.clone();
         }
         None
     }
@@ -76,18 +130,59 @@ impl AnimCache {
         let entry = self.entries.get(id_key)?;
         if entry.bytes_fp == Some(fp) {
             entry.last_used.store(tick, Ordering::Relaxed);
-            return Some(Arc::clone(&entry.anim));
+            return entry.anim.clone();
         }
         None
     }
 
+    #[cfg(feature = "render-desc")]
+    fn get_indexed_by_file_stamp(&self, id_key: &str, stamp: FileStamp, tick: u64) -> Option<Arc<IndexedFlc>> {
+        let entry = self.entries.get(id_key)?;
+        if entry.file_stamp == Some(stamp) {
+            entry.last_used.store(tick, Ordering::Relaxed);
+            return Some(Arc::clone(&entry.indexed));
+        }
+        None
+    }
+
+    #[cfg(feature = "render-desc")]
+    fn get_indexed_by_bytes_fp(&self, id_key: &str, fp: BytesFingerprint, tick: u64) -> Option<Arc<IndexedFlc>> {
+        let entry = self.entries.get(id_key)?;
+        if entry.bytes_fp == Some(fp) {
+            entry.last_used.store(tick, Ordering::Relaxed);
+            return Some(Arc::clone(&entry.indexed));
+        }
+        None
+    }
+
+    #[cfg(feature = "render-desc")]
+    fn get_indexed_by_source(&self, source_key: &str, tick: u64) -> Option<Arc<IndexedFlc>> {
+        let entry = self
+            .entries
+            .get(source_key)
+            .or_else(|| self.by_alias.get(source_key).and_then(|id| self.entries.get(id)))?;
+        entry.last_used.store(tick, Ordering::Relaxed);
+        Some(Arc::clone(&entry.indexed))
+    }
+
+    #[cfg(not(feature = "render-desc"))]
     fn get_by_source(&self, source_key: &str, tick: u64) -> Option<Arc<flc::Flc>> {
         let entry = self
             .entries
             .get(source_key)
             .or_else(|| self.by_alias.get(source_key).and_then(|id| self.entries.get(id)))?;
         entry.last_used.store(tick, Ordering::Relaxed);
-        Some(Arc::clone(&entry.anim))
+        entry.anim.clone()
+    }
+
+    #[cfg(test)]
+    fn get_by_source_test(&self, source_key: &str, tick: u64) -> Option<Arc<flc::Flc>> {
+        let entry = self
+            .entries
+            .get(source_key)
+            .or_else(|| self.by_alias.get(source_key).and_then(|id| self.entries.get(id)))?;
+        entry.last_used.store(tick, Ordering::Relaxed);
+        entry.anim.clone()
     }
 
     fn has_alias(&self, source_key: &str, id_key: &str) -> bool {
@@ -115,6 +210,57 @@ impl AnimCache {
         anim: Arc<flc::Flc>,
         tick: u64,
     ) {
+        let approx_bytes = approx_flc_bytes(&anim);
+        #[cfg(feature = "render-desc")]
+        let indexed = Arc::new(flc_to_indexed(&anim));
+        self.insert_raw(
+            id_key,
+            source_key,
+            file_stamp,
+            bytes_fp,
+            Some(anim),
+            #[cfg(feature = "render-desc")]
+            indexed,
+            approx_bytes,
+            tick,
+        );
+    }
+
+    #[cfg(feature = "render-desc")]
+    fn insert_indexed(
+        &mut self,
+        id_key: String,
+        source_key: String,
+        file_stamp: Option<FileStamp>,
+        bytes_fp: Option<BytesFingerprint>,
+        indexed: Arc<IndexedFlc>,
+        tick: u64,
+    ) {
+        let approx_bytes = approx_indexed_bytes(&indexed);
+        self.insert_raw(
+            id_key,
+            source_key,
+            file_stamp,
+            bytes_fp,
+            None,
+            indexed,
+            approx_bytes,
+            tick,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_raw(
+        &mut self,
+        id_key: String,
+        source_key: String,
+        file_stamp: Option<FileStamp>,
+        bytes_fp: Option<BytesFingerprint>,
+        anim: Option<Arc<flc::Flc>>,
+        #[cfg(feature = "render-desc")] indexed: Arc<IndexedFlc>,
+        approx_bytes: usize,
+        tick: u64,
+    ) {
         if let Some(old) = self.entries.remove(&id_key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
             for alias in old.aliases {
@@ -123,7 +269,6 @@ impl AnimCache {
                 }
             }
         }
-        let approx_bytes = approx_flc_bytes(&anim);
         let mut aliases = Vec::new();
         if source_key != id_key {
             aliases.push(source_key.clone());
@@ -136,6 +281,8 @@ impl AnimCache {
                 file_stamp,
                 bytes_fp,
                 anim,
+                #[cfg(feature = "render-desc")]
+                indexed,
                 approx_bytes,
                 last_used: AtomicU64::new(tick),
                 aliases,
@@ -171,9 +318,18 @@ impl AnimCache {
 
 static ANIM_CACHE: LazyLock<RwLock<AnimCache>> =
     LazyLock::new(|| RwLock::new(AnimCache::new(MAX_ANIM_BYTES, MAX_ANIM_ENTRIES)));
+static DECODE_STRIPES: LazyLock<[RwLock<()>; 64]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(())));
 static PALETTES: LazyLock<RwLock<HashMap<String, Palette>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static LRU_TICK: AtomicU64 = AtomicU64::new(1);
+
+fn stripe_index(s: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    (h.finish() as usize) & 63
+}
 
 fn next_tick() -> u64 {
     LRU_TICK.fetch_add(1, Ordering::Relaxed)
@@ -266,6 +422,76 @@ pub fn animation_from_file(files: &GameFiles, source: &str) -> Result<Arc<flc::F
     Ok(anim)
 }
 
+/// Loads (or retrieves from the bounded LRU cache) an FLC animation as
+/// zero-copy shared [`tile_render::IndexImage`] frames, moving decoded pixel
+/// buffers directly without intermediate copies and deduplicating concurrent
+/// misses per file.
+#[cfg(feature = "render-desc")]
+pub fn animation_indexed_from_file(files: &GameFiles, source: &str) -> Result<Arc<IndexedFlc>, String> {
+    let resolved = files.resolve(source).map_err(|e| e.to_string())?;
+    let id_key = key(&resolved.to_string_lossy());
+    let source_key = key(source);
+    let stamp = file_stamp(&resolved);
+
+    if let Some(st) = stamp {
+        let tick = next_tick();
+        let hit = {
+            let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_indexed_by_file_stamp(&id_key, st, tick)
+                .map(|anim| (anim, guard.has_alias(&source_key, &id_key)))
+        };
+        if let Some((anim, has_alias)) = hit {
+            if !has_alias {
+                let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+                guard.register_alias(source_key, &id_key);
+            }
+            return Ok(anim);
+        }
+    }
+
+    let _stripe = DECODE_STRIPES[stripe_index(&id_key)]
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = stamp {
+        let tick = next_tick();
+        let hit = {
+            let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_indexed_by_file_stamp(&id_key, st, tick)
+                .map(|anim| (anim, guard.has_alias(&source_key, &id_key)))
+        };
+        if let Some((anim, has_alias)) = hit {
+            if !has_alias {
+                let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+                guard.register_alias(source_key, &id_key);
+            }
+            return Ok(anim);
+        }
+    }
+
+    let bytes = crate::files::read_file(&resolved)
+        .map_err(|e| format!("{}: {e}", resolved.display()))?;
+    let fp = stamp.is_none().then(|| fingerprint(&bytes));
+    let tick = next_tick();
+    let existing = {
+        let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        stamp
+            .and_then(|st| guard.get_indexed_by_file_stamp(&id_key, st, tick))
+            .or_else(|| fp.and_then(|f| guard.get_indexed_by_bytes_fp(&id_key, f, tick)))
+    };
+    let indexed = match existing {
+        Some(a) => a,
+        None => {
+            let decoded = flc::decode(&bytes).map_err(|e| format!("{source}: {e}"))?;
+            Arc::new(flc_into_indexed(decoded))
+        }
+    };
+    let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    guard.insert_indexed(id_key, source_key, stamp, fp, Arc::clone(&indexed), tick);
+    Ok(indexed)
+}
+
 /// Returns `(width, height, frame_count)` if `source` is already cached and its
 /// file stamp matches, avoiding any file read.
 pub fn peek_dimensions(files: &GameFiles, source: &str) -> Option<(u32, u32, usize)> {
@@ -273,8 +499,16 @@ pub fn peek_dimensions(files: &GameFiles, source: &str) -> Option<(u32, u32, usi
     let stamp = file_stamp(&resolved)?;
     let id_key = key(&resolved.to_string_lossy());
     let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
-    let anim = guard.get_by_file_stamp(&id_key, stamp, next_tick())?;
-    Some((anim.width, anim.height, anim.frames.len()))
+    #[cfg(feature = "render-desc")]
+    {
+        let anim = guard.get_indexed_by_file_stamp(&id_key, stamp, next_tick())?;
+        Some((anim.width, anim.height, anim.frames.len()))
+    }
+    #[cfg(not(feature = "render-desc"))]
+    {
+        let anim = guard.get_by_file_stamp(&id_key, stamp, next_tick())?;
+        Some((anim.width, anim.height, anim.frames.len()))
+    }
 }
 
 pub fn animation(source: &str, identity: &str, bytes: &[u8]) -> Result<Arc<flc::Flc>, flc::FlcError> {
@@ -323,21 +557,39 @@ pub fn sample(
     y: i32,
     recolor: Option<&str>,
 ) -> Option<Option<(u8, [u8; 3])>> {
-    let a = {
-        let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        guard.get_by_source(&key(source), next_tick())?
+    #[cfg(feature = "render-desc")]
+    let (width, height, index, base_rgb) = {
+        let a = {
+            let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            guard.get_indexed_by_source(&key(source), next_tick())?
+        };
+        let (img, pal) = a.frames.get(frame as usize)?;
+        if x < 0 || y < 0 || x as u32 >= a.width || y as u32 >= a.height {
+            return Some(None);
+        }
+        let index = img.pixels[y as usize * a.width as usize + x as usize];
+        (a.width, a.height, index, pal.get(index))
     };
-    let f = a.frames.get(frame as usize)?;
-    if x < 0 || y < 0 || x as u32 >= a.width || y as u32 >= a.height {
-        return Some(None);
-    }
-    let index = f.pixels[y as usize * a.width as usize + x as usize];
+    #[cfg(not(feature = "render-desc"))]
+    let (width, height, index, base_rgb) = {
+        let a = {
+            let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            guard.get_by_source(&key(source), next_tick())?
+        };
+        let f = a.frames.get(frame as usize)?;
+        if x < 0 || y < 0 || x as u32 >= a.width || y as u32 >= a.height {
+            return Some(None);
+        }
+        let index = f.pixels[y as usize * a.width as usize + x as usize];
+        (a.width, a.height, index, f.palette.get(index))
+    };
+    let _ = (width, height);
     // As the viewer's unit art (`remap = [0, 64]`): the civ's first 64 colours.
     let crate::Rgb(r, g, b) = if let Some(recolor) = recolor.filter(|_| index < 64) {
         let guard = PALETTES.read().unwrap_or_else(|e| e.into_inner());
         guard.get(&key(recolor))?.get(index)
     } else {
-        f.palette.get(index)
+        base_rgb
     };
     Some(Some((index, [r, g, b])))
 }
@@ -394,9 +646,9 @@ mod tests {
         cache.insert("id3".into(), "src3".into(), Some(st3), None, Arc::clone(&a3), 4);
         assert_eq!(cache.entries.len(), 2);
         assert!(cache.get_by_file_stamp("id2", st2, 5).is_none());
-        assert!(cache.get_by_source("src2", 5).is_none());
-        assert!(Arc::ptr_eq(&cache.get_by_source("src1", 5).unwrap(), &a1));
-        assert!(Arc::ptr_eq(&cache.get_by_source("src3", 5).unwrap(), &a3));
+        assert!(cache.get_by_source_test("src2", 5).is_none());
+        assert!(Arc::ptr_eq(&cache.get_by_source_test("src1", 5).unwrap(), &a1));
+        assert!(Arc::ptr_eq(&cache.get_by_source_test("src3", 5).unwrap(), &a3));
     }
 
     #[test]

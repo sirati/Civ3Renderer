@@ -325,6 +325,7 @@ fn run(options: Options) -> Result<(), String> {
         pipeline_cache_path: civ3_ui::viewer::pipeline_cache_path(),
         initial_atlas_reserve: civ3_ui::viewer::INITIAL_ATLAS_RESERVE,
         startup_transfer_budget: civ3_ui::viewer::STARTUP_TRANSFER_BUDGET,
+        growth_transfer_budget: civ3_ui::viewer::GROWTH_TRANSFER_BUDGET,
         startup_ready_file: civ3_ui::viewer::startup_ready_file(),
         launcher_scale: civ3_ui::viewer::launcher_scale(),
         title: "Civ III (native renderer)".into(),

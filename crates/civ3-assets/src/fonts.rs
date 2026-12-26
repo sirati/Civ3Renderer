@@ -172,17 +172,41 @@ pub(crate) fn from_sheets() -> bool {
 
 /// The heights there are sheets for in the font cache `dir` of `font`'s
 /// face and style (any height), ascending.
+fn cached_dir_names(dir: &std::path::Path) -> Option<Arc<Vec<String>>> {
+    static DIR_CACHE: LazyLock<RwLock<HashMap<PathBuf, (Option<std::time::SystemTime>, Arc<Vec<String>>)>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    let mtime = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    if let Some((cached_mtime, names)) = DIR_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(dir) {
+        if *cached_mtime == mtime {
+            return Some(Arc::clone(names));
+        }
+    }
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    let names = Arc::new(names);
+    DIR_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dir.to_path_buf(), (mtime, Arc::clone(&names)));
+    Some(names)
+}
+
 fn sheet_heights(dir: Option<PathBuf>, font: &FontStyle) -> Vec<i32> {
     let probe = FontStyle { height: 0, ..font.clone() };
     let stem = cache_stem(&probe);
     let (head, tail) = stem.split_once("-0").unwrap_or((&stem, ""));
     let (head, tail) = (format!("{head}-"), format!("{tail}.toml"));
     let mut out: Vec<i32> = dir
-        .and_then(|d| std::fs::read_dir(d).ok())
+        .and_then(|d| cached_dir_names(&d))
         .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter_map(|n| n.strip_prefix(&head)?.strip_suffix(&tail)?.parse().ok())
+        .flat_map(|names| {
+            names
+                .iter()
+                .filter_map(|n| n.strip_prefix(&head)?.strip_suffix(&tail)?.parse().ok())
+                .collect::<Vec<i32>>()
+        })
         .collect();
     out.sort_unstable();
     out
@@ -319,19 +343,148 @@ static META_CACHE: LazyLock<RwLock<HashMap<PathBuf, Arc<ParsedSheetMeta>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static SHEET_CACHE: LazyLock<RwLock<HashMap<PathBuf, Arc<DecodedSheet>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+static SHEET_DECODE_STRIPES: LazyLock<[RwLock<()>; 64]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(())));
+
+fn stripe_index(path: &std::path::Path) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    (h.finish() as usize) & 63
+}
+
+/// Returns the on-disk sheet files (`<stem>.toml`, `<stem>.png`,
+/// `<stem>-light.png`) backing `font` when glyph sheets are active, for cache
+/// invalidation stamping.
+pub fn font_sheet_files(font: &FontStyle) -> Option<Vec<PathBuf>> {
+    if !from_sheets() {
+        return None;
+    }
+    let dir = cache_dir()?;
+    let resolved = FontStyle { height: available_height(font), ..font.clone() };
+    let stem_name = cache_stem(&resolved);
+    let stem = dir.join(&stem_name);
+    Some(vec![
+        stem.with_extension("toml"),
+        stem.with_extension("png"),
+        stem.with_file_name(format!("{stem_name}-light.png")),
+    ])
+}
 
 fn int(v: Option<&toml::Value>) -> i64 {
     v.and_then(|v| v.as_integer()).unwrap_or(0)
+}
+
+fn parse_pair_i32(s: &str) -> Option<(i32, i32)> {
+    let inner = s.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (a, b) = inner.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// Zero-TOML fast parser for canonical `gen-civ3-fonts` `<stem>.toml` files.
+/// Returns `None` on any non-canonical syntax so the caller seamlessly falls
+/// back to `toml::Table`.
+fn parse_sheet_meta_fast(text: &str, stem: PathBuf, stem_name: String) -> Option<ParsedSheetMeta> {
+    let mut cell: Option<(u32, u32)> = None;
+    let mut first: u32 = 0;
+    let mut ascent: i32 = 0;
+    let mut underline: (i32, i32) = (1, 1);
+    let mut coverage_rgb = false;
+    let mut in_glyphs = false;
+    let mut glyphs = BTreeMap::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if !in_glyphs {
+            if line == "[glyphs]" {
+                in_glyphs = true;
+                continue;
+            }
+            if line.starts_with('[') {
+                return None;
+            }
+            let (k, v) = line.split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "cell" => {
+                    let (w, h) = parse_pair_i32(v)?;
+                    if w < 0 || h < 0 {
+                        return None;
+                    }
+                    cell = Some((w as u32, h as u32));
+                }
+                "first" => first = v.parse().ok()?,
+                "ascent" => ascent = v.parse().ok()?,
+                "underline" => underline = parse_pair_i32(v)?,
+                "coverage" => {
+                    if v != "\"rgb\"" {
+                        return None;
+                    }
+                    coverage_rgb = true;
+                }
+                _ => return None,
+            }
+        } else {
+            if line.starts_with('[') {
+                return None;
+            }
+            let (code_s, rest) = line.split_once('=')?;
+            let code: u32 = code_s.trim().parse().ok()?;
+            let inner = rest.trim().strip_prefix('{')?.strip_suffix('}')?;
+            let mut left: i32 = 0;
+            let mut advance: i32 = 0;
+            let mut extent: Option<i32> = None;
+            let mut width: i32 = 0;
+            for field in inner.split(',') {
+                let field = field.trim();
+                if field.is_empty() {
+                    continue;
+                }
+                let (fk, fv) = field.split_once('=')?;
+                let val: i32 = fv.trim().parse().ok()?;
+                match fk.trim() {
+                    "left" => left = val,
+                    "advance" => advance = val,
+                    "extent" => extent = Some(val),
+                    "width" => width = val,
+                    _ => return None,
+                }
+            }
+            if let Some(c) = char::from_u32(code) {
+                glyphs.insert(
+                    c,
+                    SheetGlyphEntry {
+                        code,
+                        left,
+                        advance,
+                        extent: extent.unwrap_or(advance),
+                        raw_width: width.max(0) as u32,
+                    },
+                );
+            }
+        }
+    }
+
+    let cell = cell?;
+    if !coverage_rgb || !in_glyphs {
+        return None;
+    }
+    Some(ParsedSheetMeta { stem, stem_name, cell, first, ascent, underline, glyphs })
 }
 
 fn parse_sheet_meta(stem: PathBuf, stem_name: String) -> Result<ParsedSheetMeta, String> {
     let missing = |e: &dyn std::fmt::Display| format!("{}: {e} (run tools/gen-civ3-fonts)", stem.display());
     // (`read_file`: no `metadata()` size hint, a volume query under Wine.)
     let meta = crate::files::read_file(stem.with_extension("toml")).map_err(|e| missing(&e))?;
-    let meta: toml::Table = String::from_utf8(meta)
-        .map_err(|e| missing(&e))?
-        .parse()
-        .map_err(|e| missing(&e))?;
+    let text = String::from_utf8(meta).map_err(|e| missing(&e))?;
+    if let Some(fast) = parse_sheet_meta_fast(&text, stem.clone(), stem_name.clone()) {
+        return Ok(fast);
+    }
+    let meta: toml::Table = text.parse().map_err(|e| missing(&e))?;
     let cell = meta.get("cell").and_then(|c| c.as_array()).ok_or_else(|| missing(&"no cell"))?;
     let cell = (int(cell.first()) as u32, int(cell.get(1)) as u32);
     if meta.get("coverage").and_then(|c| c.as_str()) != Some("rgb") {
@@ -378,6 +531,12 @@ fn cached_sheet_meta(font: &FontStyle) -> Result<Arc<ParsedSheetMeta>, String> {
 
 fn cached_decoded_sheet(font: &FontStyle) -> Result<Arc<DecodedSheet>, String> {
     let meta = cached_sheet_meta(font)?;
+    if let Some(hit) = SHEET_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&meta.stem) {
+        return Ok(Arc::clone(hit));
+    }
+    let _stripe = SHEET_DECODE_STRIPES[stripe_index(&meta.stem)]
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = SHEET_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&meta.stem) {
         return Ok(Arc::clone(hit));
     }
@@ -670,9 +829,18 @@ pub fn load_sheet(files: &GameFiles, font: &FontStyle, color: [u8; 3]) -> Result
                 let dst_row = &mut pixels[sy * dst_stride + ox as usize..sy * dst_stride + ox as usize + w_usize];
                 for x in 0..w_usize {
                     let p = x * 4;
-                    let r = ((ir * d_row[p] as u32 + cr * l_row[p] as u32 + 127) / 255) as u8;
-                    let g = ((ig * d_row[p + 1] as u32 + cg * l_row[p + 1] as u32 + 127) / 255) as u8;
-                    let b = ((ib * d_row[p + 2] as u32 + cb * l_row[p + 2] as u32 + 127) / 255) as u8;
+                    let (d0, d1, d2) = (d_row[p], d_row[p + 1], d_row[p + 2]);
+                    let (l0, l1, l2) = (l_row[p], l_row[p + 1], l_row[p + 2]);
+                    if (d0 | d1 | d2 | l0 | l1 | l2) == 0 {
+                        continue;
+                    }
+                    // Exact `(a + 127) / 255` for `a in 0..=65025` without division.
+                    let xr = ir * d0 as u32 + cr * l0 as u32 + 128;
+                    let xg = ig * d1 as u32 + cg * l1 as u32 + 128;
+                    let xb = ib * d2 as u32 + cb * l2 as u32 + 128;
+                    let r = ((xr + (xr >> 8)) >> 8) as u8;
+                    let g = ((xg + (xg >> 8)) >> 8) as u8;
+                    let b = ((xb + (xb >> 8)) >> 8) as u8;
                     dst_row[x] = [r, g, b, r.max(g).max(b)];
                 }
             }
@@ -925,6 +1093,31 @@ width = 0
         let space = meta.glyphs.get(&' ').unwrap();
         assert_eq!((space.left, space.advance, space.extent, space.raw_width), (0, 4, 4, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_font_meta_parser_matches_toml_table_parser() {
+        let canonical = r#"# Lucida Sans 12px weight 0: cell 12x15, 16 per row, from 32
+cell = [12, 15]
+first = 32
+ascent = 12
+underline = [2, 1]
+coverage = "rgb"
+[glyphs]
+32 = { left = 0, advance = 4, width = 0 }
+35 = { left = -1, advance = 8, extent = 7, width = 10 }
+65 = { left = 0, advance = 8, width = 8 }
+"#;
+        let fast = parse_sheet_meta_fast(canonical, PathBuf::from("test"), "test".into()).unwrap();
+        assert_eq!(fast.cell, (12, 15));
+        assert_eq!(fast.first, 32);
+        assert_eq!(fast.ascent, 12);
+        assert_eq!(fast.underline, (2, 1));
+        assert_eq!(fast.glyphs.len(), 3);
+        let hash = fast.glyphs[&'#'];
+        assert_eq!((hash.left, hash.advance, hash.extent, hash.raw_width), (-1, 8, 7, 10));
+        let a = fast.glyphs[&'A'];
+        assert_eq!((a.left, a.advance, a.extent, a.raw_width), (0, 8, 8, 8));
     }
 
     #[test]

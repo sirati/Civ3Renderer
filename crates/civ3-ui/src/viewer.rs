@@ -14,11 +14,16 @@ pub const ORACLE: tile_render::reference::Oracle<'static> = tile_render::referen
 
 /// Initial `(rgba_pages, index_pages)` reserved on startup so early atlas
 /// growths do not trigger repeated `PageArray` resizes.
-pub const INITIAL_ATLAS_RESERVE: (u32, u32) = (2, 16);
+pub const INITIAL_ATLAS_RESERVE: (u32, u32) = (4, 16);
 
-/// Startup GPU transfer batch budget in bytes (32 MiB) so initial art uploads
-/// complete in one to two submissions instead of stalling on 4 MiB frames.
-pub const STARTUP_TRANSFER_BUDGET: u64 = 32 << 20;
+/// Startup GPU transfer batch budget in bytes (48 MiB) so initial art uploads
+/// complete in a single submission on hardware GPUs.
+pub const STARTUP_TRANSFER_BUDGET: u64 = 48 << 20;
+
+/// Incremental growth GPU transfer batch budget in bytes (36 MiB) so preload
+/// chunks upload in one submission per chunk on hardware GPUs while software
+/// renderers stay capped at 4 MiB.
+pub const GROWTH_TRANSFER_BUDGET: u64 = 36 << 20;
 
 /// Defaults for a viewer hosted by this application, including its effect.
 pub fn config() -> tile_viewer::ViewerConfig {
@@ -28,6 +33,7 @@ pub fn config() -> tile_viewer::ViewerConfig {
         pipeline_cache_path: pipeline_cache_path(),
         initial_atlas_reserve: INITIAL_ATLAS_RESERVE,
         startup_transfer_budget: STARTUP_TRANSFER_BUDGET,
+        growth_transfer_budget: GROWTH_TRANSFER_BUDGET,
         ..Default::default()
     }
 }
@@ -358,9 +364,154 @@ pub fn atlas_cache_u64(key_hex: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Keeps at most `keep` newest `.rdcache` files in `dir`, deleting older cache
-/// entries so the atlas cache directory stays bounded.
-pub fn prune_atlas_cache(dir: &std::path::Path, keep: usize) {
+/// Deterministic SHA-256 cache key for a whole description using embedded
+/// `FileStamp` validation inside `.rdcache` (allowing warm hits without
+/// parsing TOML or resolving files first).
+pub fn atlas_base_cache_key(
+    description: &str,
+    roots: &[std::path::PathBuf],
+    max_page: u32,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"civ3r-rdcache-v2\0");
+    h.update(&max_page.to_le_bytes());
+    h.update_len_prefixed(description.as_bytes());
+    h.update(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        h.update_len_prefixed(root.to_string_lossy().as_bytes());
+    }
+    h.finish_hex()
+}
+
+/// Deterministic SHA-256 cache key for an incremental `.rdgrow` entry keyed by
+/// the preceding `Growing::state_hash`, addition payload, search `roots`, and
+/// `max_page`.
+pub fn growth_cache_key(
+    state_hash: u64,
+    addition: &str,
+    roots: &[std::path::PathBuf],
+    max_page: u32,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"civ3r-rdgrow-v1\0");
+    h.update(&state_hash.to_le_bytes());
+    h.update(&max_page.to_le_bytes());
+    h.update_len_prefixed(addition.as_bytes());
+    h.update(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        h.update_len_prefixed(root.to_string_lossy().as_bytes());
+    }
+    h.finish_hex()
+}
+
+fn stamp_path(path: &std::path::Path) -> render_desc::cache::FileStamp {
+    let path_str = path.to_string_lossy().into_owned();
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let (mtime_secs, mtime_nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+            render_desc::cache::FileStamp {
+                path: path_str,
+                len: meta.len(),
+                mtime_secs,
+                mtime_nanos,
+                exists: true,
+            }
+        }
+        Err(_) => render_desc::cache::FileStamp {
+            path: path_str,
+            len: 0,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            exists: false,
+        },
+    }
+}
+
+/// Collects file metadata stamps for embedding into `.rdcache` / `.rdgrow`.
+pub fn collect_file_stamps(paths: &[std::path::PathBuf]) -> Vec<render_desc::cache::FileStamp> {
+    if paths.len() < 32 {
+        return paths.iter().map(|p| stamp_path(p)).collect();
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(paths.len() / 16)
+        .max(1);
+    if threads <= 1 {
+        return paths.iter().map(|p| stamp_path(p)).collect();
+    }
+    let chunk = paths.len().div_ceil(threads);
+    let mut out = Vec::with_capacity(paths.len());
+    let parts: Vec<Vec<render_desc::cache::FileStamp>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for slice in paths.chunks(chunk) {
+            handles.push(scope.spawn(move || slice.iter().map(|p| stamp_path(p)).collect()));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for part in parts {
+        out.extend(part);
+    }
+    out
+}
+
+fn stamp_matches(s: &render_desc::cache::FileStamp) -> bool {
+    match std::fs::metadata(&s.path) {
+        Ok(meta) => {
+            if !s.exists || meta.len() != s.len {
+                return false;
+            }
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+            secs == s.mtime_secs && nanos == s.mtime_nanos
+        }
+        Err(_) => !s.exists,
+    }
+}
+
+/// Validates embedded `FileStamp` records against the live filesystem, using
+/// parallel stat calls for larger stamp sets.
+pub fn validate_file_stamps(stamps: &[render_desc::cache::FileStamp]) -> bool {
+    if stamps.len() < 32 {
+        return stamps.iter().all(stamp_matches);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(stamps.len() / 16)
+        .max(1);
+    if threads <= 1 {
+        return stamps.iter().all(stamp_matches);
+    }
+    let ok = std::sync::atomic::AtomicBool::new(true);
+    let chunk = stamps.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        for slice in stamps.chunks(chunk) {
+            let ok_ref = &ok;
+            scope.spawn(move || {
+                for s in slice {
+                    if !ok_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if !stamp_matches(s) {
+                        ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    ok.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn prune_cache_ext(dir: &std::path::Path, ext: &str, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -368,7 +519,7 @@ pub fn prune_atlas_cache(dir: &std::path::Path, keep: usize) {
         .flatten()
         .filter_map(|e| {
             let path = e.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("rdcache") {
+            if path.extension().and_then(|x| x.to_str()) != Some(ext) {
                 return None;
             }
             let mtime = e
@@ -386,6 +537,18 @@ pub fn prune_atlas_cache(dir: &std::path::Path, keep: usize) {
     for (_, path) in files.into_iter().skip(keep) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Keeps at most `keep` newest `.rdcache` files in `dir`, deleting older cache
+/// entries so the atlas cache directory stays bounded.
+pub fn prune_atlas_cache(dir: &std::path::Path, keep: usize) {
+    prune_cache_ext(dir, "rdcache", keep);
+}
+
+/// Keeps at most `keep` newest `.rdgrow` files in `dir`, deleting older growth
+/// cache entries so the atlas cache directory stays bounded.
+pub fn prune_growth_cache(dir: &std::path::Path, keep: usize) {
+    prune_cache_ext(dir, "rdgrow", keep);
 }
 
 /// Where a host records the Alt mode: `CIV3R_ALTREC_DIR` if set, else
@@ -542,6 +705,39 @@ mod tests {
         assert_eq!(cfg.default_settings, Some(super::default_settings()));
         assert_eq!(cfg.initial_atlas_reserve, super::INITIAL_ATLAS_RESERVE);
         assert_eq!(cfg.startup_transfer_budget, super::STARTUP_TRANSFER_BUDGET);
+        assert_eq!(cfg.growth_transfer_budget, super::GROWTH_TRANSFER_BUDGET);
+    }
+
+    #[test]
+    fn file_stamps_and_growth_keys_invalidate_on_mutation() {
+        let dir = std::env::temp_dir().join(format!("civ3-ui-stamps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.pcx");
+        let f2 = dir.join("missing.pcx");
+        std::fs::write(&f1, b"abc").unwrap();
+
+        let stamps = super::collect_file_stamps(&[f1.clone(), f2.clone()]);
+        assert_eq!(stamps.len(), 2);
+        assert!(super::validate_file_stamps(&stamps));
+
+        // Mutating file size invalidates stamps.
+        std::fs::write(&f1, b"abcdef").unwrap();
+        assert!(!super::validate_file_stamps(&stamps));
+
+        // Restoring original content length & re-stamping succeeds, creating missing file invalidates.
+        let stamps2 = super::collect_file_stamps(&[f1.clone(), f2.clone()]);
+        assert!(super::validate_file_stamps(&stamps2));
+        std::fs::write(&f2, b"now-present").unwrap();
+        assert!(!super::validate_file_stamps(&stamps2));
+
+        let g1 = super::growth_cache_key(123, "add-a", std::slice::from_ref(&dir), 8192);
+        let g2 = super::growth_cache_key(124, "add-a", std::slice::from_ref(&dir), 8192);
+        let g3 = super::growth_cache_key(123, "add-b", std::slice::from_ref(&dir), 8192);
+        assert_ne!(g1, g2);
+        assert_ne!(g1, g3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

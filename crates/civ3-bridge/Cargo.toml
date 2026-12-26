@@ -55,26 +55,26 @@ path = "../gdi-text"
 
 [dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [dependencies.viewer-transport]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [dependencies.menu]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"
 
 [dependencies.tile-game]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [dependencies.civ3-world]
 path = "../civ3-world"
@@ -104,7 +104,7 @@ workspace = true
 
 [dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [dependencies.thiserror]
 workspace = true
@@ -117,7 +117,7 @@ workspace = true
 
 [dependencies.viewer-settings]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
+rev = "78c442dbd977835aa2394b328b73a52e8ba3a478"
 
 [target]
 

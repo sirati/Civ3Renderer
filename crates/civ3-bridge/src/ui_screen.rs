@@ -153,6 +153,36 @@ pub fn description(art: &ScreenArt) -> String {
     }, crate::ui_background::regions)
 }
 
+/// Populates `out` directly with the same screen art entries as
+/// [`description`], avoiding TOML formatting and parsing overhead.
+pub fn addition_into(art: &ScreenArt, out: &mut render_desc::Addition) {
+    let mut keyed = toml::Table::new();
+    keyed.insert(
+        "transparent".into(),
+        toml::Value::Array(vec![toml::Value::Integer(254), toml::Value::Integer(255)]),
+    );
+    let mut opaque = toml::Table::new();
+    opaque.insert("transparent".into(), toml::Value::Array(Vec::new()));
+    art.addition_with_backgrounds(
+        out,
+        &keyed,
+        &opaque,
+        |mask, (dx, dy)| {
+            let mut t = toml::Table::new();
+            t.insert("alpha_image".into(), toml::Value::String(mask.to_owned()));
+            t.insert(
+                "alpha_offset".into(),
+                toml::Value::Array(vec![
+                    toml::Value::Integer(i64::from(dx)),
+                    toml::Value::Integer(i64::from(dy)),
+                ]),
+            );
+            t
+        },
+        crate::ui_background::regions,
+    );
+}
+
 /// The zooms the scene has zoomed art for (`scene::Scene::zooms`): every
 /// zoom, (0, 0), where text can be drawn from outlines (the art has the
 /// game's face), else none.

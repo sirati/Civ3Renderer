@@ -320,6 +320,117 @@ impl Fonts {
         Self::entries(&new, false)
     }
 
+    /// Populates `out` directly with the same font entries as
+    /// [`Fonts::addition`], avoiding TOML formatting and parsing overhead.
+    /// Returns `true` if any new fonts were added.
+    pub fn addition_into(&mut self, out: &mut render_desc::Addition) -> bool {
+        let new: Vec<(FontKey, LoadedFont)> = self
+            .fonts
+            .iter()
+            .filter_map(|(k, f)| {
+                let f = f.as_ref()?;
+                (!self.described.contains(k)).then(|| (k.clone(), f.clone()))
+            })
+            .collect();
+        if new.is_empty() {
+            return false;
+        }
+        for (k, _) in &new {
+            self.described.insert(k.clone());
+        }
+        for (n, ((style, [r, g, b], backdrop), font)) in new.into_iter().enumerate() {
+            let tag = Self::tag(&(style.clone(), [r, g, b], backdrop));
+            let FontStyle { face, height, weight, italic } = style;
+            let on = backdrop.map_or(String::new(), |[r, g, b]| format!("/on={r},{g},{b}"));
+            let img_name = format!("text{n}");
+            match &font {
+                LoadedFont::Metrics(metrics) => {
+                    out.images.insert(
+                        img_name.clone(),
+                        render_desc::ImageDesc {
+                            source: format!("font-sheet:{face}/{height}/{r},{g},{b}/{weight}/{}{on}", italic as u8),
+                            options: toml::Table::new(),
+                        },
+                    );
+                    let mut glyphs = Vec::with_capacity(metrics.glyphs.len());
+                    for c in charset() {
+                        let Some(glyph) = metrics.glyphs.get(&c) else { continue };
+                        glyphs.push([
+                            c as i32,
+                            glyph.sheet_x as i32,
+                            glyph.sheet_y as i32,
+                            glyph.width as i32,
+                            glyph.height as i32,
+                            glyph.left,
+                            -metrics.ascent,
+                        ]);
+                    }
+                    out.font_sheets.insert(
+                        img_name.clone(),
+                        render_desc::FontSheetDesc {
+                            image: img_name,
+                            group: Some(format!("Text@{tag}")),
+                            scaling: render_desc::SheetScaling::Keep,
+                            sampling: render_desc::Sampling::Nearest,
+                            glyphs,
+                        },
+                    );
+                }
+                LoadedFont::Full(full) => {
+                    out.images.insert(
+                        img_name.clone(),
+                        render_desc::ImageDesc {
+                            source: format!("font:{face}/{height}/{r},{g},{b}/{weight}/{}{on}", italic as u8),
+                            options: toml::Table::new(),
+                        },
+                    );
+                    for (k, c) in charset().enumerate() {
+                        let Some(glyph) = full.glyphs.get(&c) else { continue };
+                        out.sheets.insert(
+                            format!("text{n}_{k}"),
+                            render_desc::SheetDesc {
+                                image: img_name.clone(),
+                                frame: k,
+                                cell: [glyph.image.width, glyph.image.height],
+                                anchor: [glyph.left, -full.ascent],
+                                group: Some(format!("Text@{tag}")),
+                                first_index: c as u32,
+                                scaling: render_desc::SheetScaling::Keep,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            let (top, thick) = font.underline();
+            let advances = font.unique_advances();
+            if thick > 0
+                && let Some(&max_a) = advances.iter().max()
+            {
+                let line_name = format!("text{n}_line");
+                out.images.insert(
+                    line_name.clone(),
+                    render_desc::ImageDesc {
+                        source: format!("solid:{r},{g},{b},255:{max_a}x{thick}"),
+                        options: toml::Table::new(),
+                    },
+                );
+                let glyphs = advances.into_iter().map(|a| [a, 0, 0, a, thick, 0, top]).collect();
+                out.font_sheets.insert(
+                    line_name.clone(),
+                    render_desc::FontSheetDesc {
+                        image: line_name,
+                        group: Some(format!("TextLine@{tag}")),
+                        scaling: render_desc::SheetScaling::Keep,
+                        sampling: render_desc::Sampling::Nearest,
+                        glyphs,
+                    },
+                );
+            }
+        }
+        true
+    }
+
     /// Glyph pixels (RGBA bytes) of the fonts the art does not have yet.
     pub fn new_bytes(&self) -> u64 {
         self.fonts

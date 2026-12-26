@@ -122,10 +122,21 @@ impl ArtJob {
                 })
             }
             Work::Addition(text) => match state.as_mut() {
-                Some((compiled, growing)) => crate::assets::grow(growing, compiled, text, self.files).map(|g| {
-                    compiled.apply(&g);
-                    Built::Growth(Arc::new(g))
-                }),
+                Some((compiled, growing)) => {
+                    let stop = self.stop.clone();
+                    crate::assets::grow_cached(
+                        growing,
+                        compiled,
+                        text,
+                        self.files,
+                        self.max_page,
+                        &|| stop.as_ref().is_some_and(ArtStop::superseded),
+                    )
+                    .map(|g| {
+                        compiled.apply(&g);
+                        Built::Growth(Arc::new(g))
+                    })
+                }
                 None => Ok(Built::Growth(Arc::new(Growth::default()))),
             },
         }

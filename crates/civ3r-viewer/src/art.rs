@@ -1,7 +1,7 @@
 use crate::paths::PathMapper;
 use civ3_assets::{GameFiles, loader::Civ3Loader};
 use scene::wire::Assets;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -9,66 +9,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 const MAX_JOBS: usize = 8;
 const MAX_BYTES: usize = viewer_transport::MAX_FRAME;
 const ATLAS_CACHE_MAX_FILES: usize = 8;
-
-fn is_generated_source(source: &str) -> bool {
-    [
-        "solid:",
-        "rects:",
-        "line:",
-        "glyphs:",
-        "arrow:",
-        "gilded_arrow:",
-        "hourglass:",
-        "crosshair:",
-        "system-cursor:",
-        "font:",
-        "font-sheet:",
-    ]
-    .iter()
-    .any(|prefix| source.starts_with(prefix))
-}
-
-fn collect_description_files(desc: &render_desc::Description, files: &GameFiles) -> Vec<PathBuf> {
-    let mut resolved = BTreeSet::new();
-    let mut push_rel = |rel: &str| {
-        if is_generated_source(rel) {
-            return;
-        }
-        if let Ok(path) = files.resolve(rel) {
-            resolved.insert(path);
-        }
-    };
-    for img in desc.images.values() {
-        push_rel(&img.source);
-        for key in ["palette", "palette2", "alpha_image"] {
-            if let Some(rel) = img.options.get(key).and_then(|v| v.as_str()) {
-                push_rel(rel);
-            }
-        }
-        if let Some(rel) = img
-            .options
-            .get("palette_alpha")
-            .and_then(|v| v.get("source"))
-            .and_then(|v| v.as_str())
-        {
-            push_rel(rel);
-        }
-    }
-    for pal in desc.palettes.values() {
-        if let Some(rel) = &pal.source {
-            push_rel(rel);
-        }
-    }
-    for font in desc.fonts.values() {
-        if let Ok(path) = files
-            .resolve(&font.source)
-            .or_else(|_| files.resolve(&format!("../{}", font.source)))
-        {
-            resolved.insert(path);
-        }
-    }
-    resolved.into_iter().collect()
-}
+const GROWTH_CACHE_MAX_FILES: usize = 64;
 
 fn compile_whole_with_cache(
     description: &str,
@@ -78,48 +19,107 @@ fn compile_whole_with_cache(
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<(render_desc::Compiled, render_desc::Growing, bool), render_desc::DescError> {
     let files = GameFiles::with_roots(roots.to_vec());
-    let desc = render_desc::Description::parse(description)?;
     let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
-    let cache_target = if desc
-        .images
-        .values()
-        .any(|i| i.source.starts_with("font:") || i.source.starts_with("font-sheet:"))
-    {
-        None
-    } else {
-        cache_dir.map(|dir| {
-            let extra = collect_description_files(&desc, &files);
-            let key_hex = civ3_ui::viewer::atlas_cache_key(description, roots, max_page, &extra);
-            let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
-            let path = dir.join(format!("{key_hex}.rdcache"));
-            (dir, path, key_u64)
-        })
-    };
+    let cache_target = cache_dir.map(|dir| {
+        let key_hex = civ3_ui::viewer::atlas_base_cache_key(description, roots, max_page);
+        let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
+        let path = dir.join(format!("{key_hex}.rdcache"));
+        (dir, path, key_u64)
+    });
 
     if let Some((_, ref cache_path, key_u64)) = cache_target {
-        if let Some((compiled, growing)) =
-            render_desc::cache::read_cache(cache_path, key_u64, &loader)
-        {
+        if let Some((compiled, growing)) = render_desc::cache::read_cache_stamped(
+            cache_path,
+            key_u64,
+            &loader,
+            civ3_ui::viewer::validate_file_stamps,
+        ) {
             return Ok((compiled, growing, true));
         }
     }
 
+    let desc = render_desc::Description::parse(description)?;
     let (compiled, growing) = desc.compile_growing_parallel(&loader, max_page, true)?;
     if let Some((dir, cache_path, key_u64)) = cache_target {
         if !stop() {
-            if let Err(e) =
-                render_desc::cache::write_cache(&cache_path, key_u64, &compiled, &growing)
-            {
-                log::warn!(
-                    "civ3r-viewer: writing atlas cache {}: {e}",
-                    cache_path.display()
-                );
-            } else {
-                civ3_ui::viewer::prune_atlas_cache(&dir, ATLAS_CACHE_MAX_FILES);
+            if let Some(paths) = civ3_assets::loader::collect_description_files(&desc, &files) {
+                let stamps = civ3_ui::viewer::collect_file_stamps(&paths);
+                if let Err(e) = render_desc::cache::write_cache_stamped(
+                    &cache_path,
+                    key_u64,
+                    &stamps,
+                    &compiled,
+                    &growing,
+                ) {
+                    log::warn!(
+                        "civ3r-viewer: writing atlas cache {}: {e}",
+                        cache_path.display()
+                    );
+                } else {
+                    civ3_ui::viewer::prune_atlas_cache(&dir, ATLAS_CACHE_MAX_FILES);
+                }
             }
         }
     }
     Ok((compiled, growing, false))
+}
+
+fn grow_with_cache(
+    growing: &mut render_desc::Growing,
+    compiled: &render_desc::Compiled,
+    addition: &str,
+    roots: &[PathBuf],
+    max_page: u32,
+    cache_dir: Option<PathBuf>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<(render_desc::Growth, bool), render_desc::DescError> {
+    let files = GameFiles::with_roots(roots.to_vec());
+    let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
+    let cache_target = cache_dir.map(|dir| {
+        let key_hex = civ3_ui::viewer::growth_cache_key(growing.state_hash(), addition, roots, max_page);
+        let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
+        let path = dir.join(format!("{key_hex}.rdgrow"));
+        (dir, path, key_u64)
+    });
+
+    if let Some((_, ref cache_path, key_u64)) = cache_target {
+        if let Some((growth, delta)) = render_desc::cache::read_growth_cache(
+            cache_path,
+            key_u64,
+            &loader,
+            civ3_ui::viewer::validate_file_stamps,
+        ) {
+            growing.apply_cached_delta(delta);
+            return Ok((growth, true));
+        }
+    }
+
+    let parsed = render_desc::Addition::parse(addition)?;
+    if let Some((dir, cache_path, key_u64)) = cache_target {
+        if let Some(paths) = civ3_assets::loader::collect_addition_files(&parsed, &files) {
+            let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &loader)?;
+            if !stop() {
+                let stamps = civ3_ui::viewer::collect_file_stamps(&paths);
+                if let Err(e) = render_desc::cache::write_growth_cache(
+                    &cache_path,
+                    key_u64,
+                    &stamps,
+                    &growth,
+                    &delta,
+                ) {
+                    log::warn!(
+                        "civ3r-viewer: writing growth cache {}: {e}",
+                        cache_path.display()
+                    );
+                } else {
+                    civ3_ui::viewer::prune_growth_cache(&dir, GROWTH_CACHE_MAX_FILES);
+                }
+            }
+            return Ok((growth, false));
+        }
+    }
+    let growth = growing.grow_addition_parallel(compiled, parsed, &loader)?;
+    Ok((growth, false))
 }
 
 /// What is queued since the last whole description (its additions), so
@@ -290,16 +290,19 @@ pub fn worker(
                         .collect::<Result<Vec<_>, _>>()?;
                     let started = std::time::Instant::now();
                     if a.append {
-                        let loader = render_desc::StopWhen::new(
-                            Civ3Loader::new(GameFiles::with_roots(roots)),
-                            &stop,
-                        );
                         let (compiled, growing) = art
                             .as_mut()
                             .ok_or("an art addition arrived before a whole description")?;
-                        let growth = growing
-                            .grow_parallel(compiled, &a.description, &loader)
-                            .map_err(|e| { failed = Some(e.render_error()); e.to_string() })?;
+                        let (growth, from_cache) = grow_with_cache(
+                            growing,
+                            compiled,
+                            &a.description,
+                            &roots,
+                            max_page,
+                            civ3_ui::viewer::atlas_cache_dir(),
+                            &stop,
+                        )
+                        .map_err(|e| { failed = Some(e.render_error()); e.to_string() })?;
                         compiled.apply(&growth);
                         jobs.with_current(a.generation, || {
                             if let Some(assets) = state.assets.get() {
@@ -312,8 +315,9 @@ pub fn worker(
                             }
                         });
                         log::info!(
-                            "native art {} grown in {} ms",
+                            "native art {} grown {} in {} ms",
                             a.generation,
+                            if from_cache { "(cache)" } else { "(compiled)" },
                             started.elapsed().as_millis()
                         );
                     } else {

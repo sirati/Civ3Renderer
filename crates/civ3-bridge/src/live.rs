@@ -43,8 +43,9 @@ const FONT_KEPT: Duration = Duration::from_secs(60);
 /// through the list never queues the menu's art behind such a build.
 const PREVIEW_ART_REST: Duration = Duration::from_millis(250);
 /// About how many bytes of pixels an addition of art made ahead has
-/// (`crate::preload`): art the screen needs waits at most for one.
-const PRELOAD_CHUNK: u64 = 3 << 20;
+/// (`crate::preload`): large enough to amortize parallel compile and GPU
+/// upload batches while staying under `GROWTH_TRANSFER_BUDGET`.
+const PRELOAD_CHUNK: u64 = 28 << 20;
 /// How often new interface art is written to the remembered list at most
 /// (`crate::preload::Remembered`).
 const REMEMBER_EVERY: Duration = Duration::from_secs(5);
@@ -442,6 +443,7 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
             recording_dir: civ3_ui::viewer::recording_dir(std::env::current_dir().ok()),
             initial_atlas_reserve: civ3_ui::viewer::INITIAL_ATLAS_RESERVE,
             startup_transfer_budget: civ3_ui::viewer::STARTUP_TRANSFER_BUDGET,
+            growth_transfer_budget: civ3_ui::viewer::GROWTH_TRANSFER_BUDGET,
             ..Default::default()
         };
         Presenter::in_process_pending(config).map_err(LiveError::Install)?
@@ -1431,7 +1433,7 @@ fn publish(
         let preload_allowed = !prefs.first_run_pending() && prefs.screen_rect().is_none();
         let planning = preload_allowed && planner.as_ref().is_some_and(crate::preload::Planner::ready);
         let preload_ready = if preload_allowed && (planning || !preload.finished()) {
-            let ready = presenter.preload_pipeline_ready(1);
+            let ready = presenter.preload_pipeline_ready(2);
             mark(&mut profile, "preload: upload acknowledgment", &mut t);
             ready
         } else { false };
@@ -2046,10 +2048,10 @@ fn publish(
         }
         mark(&mut profile, "art needs", &mut t);
         // Art made ahead, while the art thread has nothing else to do (art
-        // wanted now goes first). Allow up to 1 growth ahead of GPU upload
-        // (`pending_growths.len() <= 1`) for CPU/GPU pipelining.
+        // wanted now goes first). Allow up to 2 growths ahead of GPU upload
+        // (`pending_growths.len() <= 2`) for CPU/GPU pipelining and coalescing.
         let mut preload_dispatched = false;
-        if preload_allowed && preload_ready && art_thread.idle() && pending_growths.len() <= 1 && !schedule.pending() && !whole_wanted {
+        if preload_allowed && preload_ready && art_thread.idle() && pending_growths.len() <= 2 && !schedule.pending() && !whole_wanted {
             let have_ref = &have;
             let wanted = |item: &crate::preload::Item| match item {
                 crate::preload::Item::Unit(f, colors) => have_ref.files.get(&f.path).is_some_and(|(_, c)| colors.is_subset(c)) && !have_ref.stills.contains_key(&f.path),
@@ -2565,18 +2567,19 @@ fn addition(
     *described_screen = screen_art.clone();
     let districts = district_art.minus(described_districts);
     *described_districts = district_art.clone();
-    let new_fonts = fonts.has_new();
-    let mut text = if new_fonts { fonts.addition() } else { String::new() };
+    let mut add = render_desc::Addition::default();
+    let new_fonts = fonts.addition_into(&mut add);
     if !units.is_empty() {
-        text += &units.addition();
+        units.addition_into(&mut add);
     }
     if !screen.is_empty() {
-        text += &ui_screen::description(&screen);
+        ui_screen::addition_into(&screen, &mut add);
     }
     if !districts.is_empty() {
-        text += &districts.description();
+        districts.addition_into(&mut add);
     }
-    (!units.is_empty() || !screen.is_empty() || !districts.is_empty() || new_fonts).then_some(text)
+    (!units.is_empty() || !screen.is_empty() || !districts.is_empty() || new_fonts)
+        .then(|| add.encode_fast())
 }
 
 /// `CIV3R_TEXT_TRACE=1`: distinguish text missing from the mirror from
