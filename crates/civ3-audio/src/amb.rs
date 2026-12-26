@@ -97,11 +97,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], ParseError> {
-        if self.remaining() < n {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| ParseError(format!("offset overflow at {} (+{n})", self.pos)))?;
+        if end > self.data.len() {
             return Err(ParseError(format!("unexpected EOF at {} (need {n})", self.pos)));
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -175,7 +179,10 @@ pub fn parse_amb(bytes: &[u8]) -> Result<AmbScript, ParseError> {
             b"MThd" => break,
             b"prgm" => {
                 let sz = cur.read_u32_le()? as usize;
-                let end = cur.pos + sz;
+                let end = cur
+                    .pos
+                    .checked_add(sz)
+                    .ok_or_else(|| ParseError("prgm chunk size overflow".into()))?;
                 let id = cur.read_u32_le()?;
                 let flags = cur.read_u32_le()?;
                 let pitch_max = cur.read_i32_le()?;
@@ -220,7 +227,9 @@ pub fn parse_amb(bytes: &[u8]) -> Result<AmbScript, ParseError> {
                     let high_note = if hdr_sz >= 4 { cur.read_u32_le()? as u8 } else { 127 };
                     let low_note = if hdr_sz >= 8 { cur.read_u32_le()? as u8 } else { 0 };
                     let polyphony = if hdr_sz >= 12 { cur.read_u32_le()? } else { 1 };
-                    let hdr_end = hdr_start + hdr_sz;
+                    let hdr_end = hdr_start
+                        .checked_add(hdr_sz)
+                        .ok_or_else(|| ParseError("kmap header size overflow".into()))?;
                     if hdr_end <= cur.data.len() && cur.pos < hdr_end {
                         cur.pos = hdr_end;
                     }
@@ -254,7 +263,10 @@ pub fn parse_amb(bytes: &[u8]) -> Result<AmbScript, ParseError> {
     if mthd_len < 6 {
         return Err(ParseError("MThd too short".into()));
     }
-    let mthd_end = cur.pos + mthd_len;
+    let mthd_end = cur
+        .pos
+        .checked_add(mthd_len)
+        .ok_or_else(|| ParseError("MThd length overflow".into()))?;
     let _format = cur.read_u16_be()?;
     let ntrks = cur.read_u16_be()? as usize;
     let division = cur.read_u16_be()?;
@@ -263,7 +275,7 @@ pub fn parse_amb(bytes: &[u8]) -> Result<AmbScript, ParseError> {
         cur.pos = mthd_end;
     }
 
-    let mut tracks = Vec::with_capacity(ntrks);
+    let mut tracks = Vec::with_capacity(ntrks.min(64));
     for _ in 0..ntrks {
         if cur.remaining() < 8 {
             break;
@@ -289,7 +301,10 @@ fn parse_midi_track(bytes: &[u8]) -> Result<Vec<MidiEvent>, ParseError> {
     while cur.remaining() > 0 {
         let delta = cur.read_vlq()?;
         abs_tick = abs_tick.saturating_add(delta);
-        let peek = cur.data[cur.pos];
+        let peek = *cur
+            .data
+            .get(cur.pos)
+            .ok_or_else(|| ParseError(format!("unexpected EOF at {} after delta", cur.pos)))?;
         let status = if peek & 0x80 != 0 {
             cur.pos += 1;
             if peek < 0xF0 {
@@ -970,5 +985,32 @@ mod tests {
                 "zero-duration .amb (flags_58={flags_58}) must never loop infinitely"
             );
         }
+    }
+
+    #[test]
+    fn rejects_truncated_midi_track_and_overflowing_chunk_sizes_without_panicking() {
+        // Truncated MIDI track: VLQ delta followed immediately by EOF (no status byte).
+        let mut amb = Vec::new();
+        amb.extend_from_slice(b"MThd");
+        amb.extend_from_slice(&6u32.to_be_bytes());
+        amb.extend_from_slice(&0u16.to_be_bytes()); // format
+        amb.extend_from_slice(&1u16.to_be_bytes()); // 1 track
+        amb.extend_from_slice(&480u16.to_be_bytes()); // ppq
+        amb.extend_from_slice(b"MTrk");
+        amb.extend_from_slice(&1u32.to_be_bytes());
+        amb.push(0x00); // delta = 0, then EOF!
+        assert!(parse_amb(&amb).is_err());
+
+        // Huge u32::MAX prgm chunk size must error cleanly instead of overflowing usize.
+        let mut huge_prgm = Vec::new();
+        huge_prgm.extend_from_slice(b"prgm");
+        huge_prgm.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_amb(&huge_prgm).is_err());
+
+        // Huge u32::MAX MThd length must error cleanly.
+        let mut huge_mthd = Vec::new();
+        huge_mthd.extend_from_slice(b"MThd");
+        huge_mthd.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_amb(&huge_mthd).is_err());
     }
 }

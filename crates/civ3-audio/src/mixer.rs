@@ -1195,10 +1195,10 @@ impl AudioEngine {
                 w.probed_duration_ms = probed_duration_ms;
                 w.pending_is_stream = want_stream;
                 if !want_stream {
-                    // Instant hit if this canonical path is already decoded in memory.
-                    let key = std::fs::canonicalize(&host_path)
-                        .unwrap_or_else(|_| host_path.clone());
-                    if let Some(cached) = self.wav_cache.get(&key).cloned() {
+                    // Instant hit if this path is already decoded in memory
+                    // (canonicalized on the caller thread before reaching the
+                    // real-time mixer thread, avoiding blocking fs I/O here).
+                    if let Some(cached) = self.wav_cache.get(&host_path).cloned() {
                         if let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&handle) {
                             w.stream = None;
                             w.wav = Some(cached);
@@ -2468,6 +2468,7 @@ impl AudioEngine {
             }
 
             let mut promoted: Vec<(SoundHandle, SoundHandle, Option<SoundHandle>)> = Vec::new();
+            let mut faded_out_playlist: Vec<(SoundHandle, SoundHandle)> = Vec::new();
             let mut stopped_handles: Vec<SoundHandle> = Vec::new();
 
             for i in 0..chunk {
@@ -2505,6 +2506,7 @@ impl AudioEngine {
                                 st.playing = false;
                                 stopped_handles.push(sh);
                                 if let Some(pl) = st.playlist_owner {
+                                    faded_out_playlist.push((sh, pl));
                                     stopped_handles.push(pl);
                                 }
                                 continue;
@@ -2531,6 +2533,21 @@ impl AudioEngine {
                                 stopped_handles.push(pl);
                             }
                         }
+                    }
+                }
+
+                // Clear playlist `current` and remove faded-out track so
+                // `STATE_LOADED` and `obj.current_marker` reset cleanly.
+                if !faded_out_playlist.is_empty() {
+                    for (old_h, pl) in faded_out_playlist.drain(..) {
+                        if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                            if p.current == Some(old_h) {
+                                p.current = None;
+                            }
+                        }
+                        self.sounds.remove(&old_h);
+                        stopped_handles.push(old_h);
+                        stopped_handles.push(pl);
                     }
                 }
 
@@ -3110,5 +3127,66 @@ mod tests {
             );
         }
         assert!(engine.sw_voices.is_empty(), "no stray sw_voices may linger during stall");
+    }
+
+    #[test]
+    fn playlist_volume_clamps_and_fade_out_clears_current_and_loaded_state() {
+        let dir = std::env::temp_dir().join(format!("civ3-pl-fade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("music.wav");
+        let samples = vec![10_000i16; 44_100]; // 1 second mono at 44.1 kHz
+        let mut bytes = make_wav_header(44_100, 1, (samples.len() * 2) as u32).to_vec();
+        bytes.extend_from_slice(bytemuck::cast_slice(&samples));
+        std::fs::write(&track, bytes).unwrap();
+
+        let mut engine = AudioEngine::new();
+        let pl = engine
+            .handle_request(
+                RequestHeader::new(Op::CreateSound, 0).with_a(SoundKind::Playlist as i32),
+                "",
+            )
+            .value;
+
+        // Volume clamping: negative clamps to 0, >= 128 clamps to 127 (never wraps to 0).
+        engine.handle_request(RequestHeader::new(Op::SetVolume, pl).with_a(-10), "");
+        if let Some(SoundSlot::Playlist(p)) = engine.sounds.get(&pl) {
+            assert_eq!(p.volume, 0);
+        } else {
+            panic!("expected playlist slot");
+        }
+        engine.handle_request(RequestHeader::new(Op::SetVolume, pl).with_a(128), "");
+        if let Some(SoundSlot::Playlist(p)) = engine.sounds.get(&pl) {
+            assert_eq!(p.volume, 127);
+        } else {
+            panic!("expected playlist slot");
+        }
+
+        // Queue and play track on playlist.
+        let q = engine.handle_request(
+            RequestHeader::new(Op::PlaylistQueueTrack, pl),
+            track.to_str().unwrap(),
+        );
+        assert_eq!(q.snderr, SNDERR_OK);
+        assert_eq!(engine.handle_request(RequestHeader::new(Op::Play, pl), "").snderr, SNDERR_OK);
+        assert_ne!(
+            engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value & STATE_LOADED,
+            0
+        );
+        assert_ne!(
+            engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value & STATE_PLAYING,
+            0
+        );
+
+        // Fade out via PlaylistFade(dir=0, ms=20) and render 40 ms -> track stops AND p.current clears.
+        engine.handle_request(RequestHeader::new(Op::PlaylistFade, pl).with_a(0).with_c(20), "");
+        let mut buf = vec![0i16; 1_764 * 2]; // 40 ms
+        engine.render_frames(&mut buf);
+
+        let st = engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value;
+        assert_eq!(st & STATE_PLAYING, 0, "playlist must stop after fade-out");
+        assert_eq!(st & STATE_LOADED, 0, "playlist current track must clear after fade-out");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

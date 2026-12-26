@@ -11,7 +11,7 @@ use civ3_audio::wire::{
     STATE_PLAYLIST_HAS_QUEUED,
 };
 
-use crate::client::{self, cp1252_to_utf8, read_cstr};
+use crate::client::{self, read_cstr};
 use crate::layout::*;
 
 const SNDERR_OK: u32 = 0;
@@ -442,15 +442,11 @@ pub static WAVE_IN_DEVICE_VT: VTable<WAVE_IN_DEVICE_SLOTS> = VTable([
 // ============================================================================
 
 fn wave_set_deferred_path(obj: &mut WaveSoundObj, path: &str) {
-    let bytes = path.as_bytes();
-    let n = bytes.len().min(obj.deferred_path.len());
-    obj.deferred_path[..n].copy_from_slice(&bytes[..n]);
-    obj.deferred_path_len = n as u32;
+    obj.set_deferred_path(path);
 }
 
 fn wave_deferred_path(obj: &WaveSoundObj) -> String {
-    let n = (obj.deferred_path_len as usize).min(obj.deferred_path.len());
-    cp1252_to_utf8(&obj.deferred_path[..n])
+    obj.deferred_path()
 }
 
 fn wave_load_path(obj: &mut WaveSoundObj, path: &str) -> u32 {
@@ -1199,7 +1195,7 @@ unsafe extern "thiscall" fn pl_fade(
 unsafe extern "thiscall" fn pl_set_volume(this: *mut c_void, vol: i32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
-        let v = vol & 0x7F;
+        let v = vol.clamp(0, 127);
         obj.volume = v;
         fire(RequestHeader::new(Op::SetVolume, obj.handle).with_a(v), "")
     })

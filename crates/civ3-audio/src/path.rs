@@ -3,6 +3,71 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+mod unix_cache {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, LazyLock, RwLock};
+
+    const MAX_CACHED_DIRS: usize = 2048;
+
+    static DIR_CACHE: LazyLock<RwLock<HashMap<PathBuf, Arc<HashMap<String, PathBuf>>>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+
+    fn read_listing(dir: &Path) -> Arc<HashMap<String, PathBuf>> {
+        let mut map = HashMap::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                map.entry(lower).or_insert_with(|| entry.path());
+            }
+        }
+        Arc::new(map)
+    }
+
+    pub(super) fn lookup_ci(dir: &Path, lower: &str) -> Option<PathBuf> {
+        let cached = DIR_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .cloned();
+        if let Some(listing) = cached {
+            if let Some(found) = listing.get(lower) {
+                if found.exists() {
+                    return Some(found.clone());
+                }
+            } else {
+                return None;
+            }
+        }
+        let listing = read_listing(dir);
+        let found = listing.get(lower).cloned();
+        let mut guard = DIR_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHED_DIRS && !guard.contains_key(dir) {
+            if let Some(first) = guard.keys().next().cloned() {
+                guard.remove(&first);
+            }
+        }
+        guard.insert(dir.to_path_buf(), listing);
+        found
+    }
+
+    pub(super) fn wine_prefix_from_env(
+        wineprefix: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) -> PathBuf {
+        wineprefix
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.filter(|v| !v.is_empty()).map(|h| Path::new(&h).join(".wine")))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn wine_prefix() -> PathBuf {
+        wine_prefix_from_env(std::env::var_os("WINEPREFIX"), std::env::var_os("HOME"))
+    }
+}
+
 /// Resolves a game-supplied path (possibly Windows-formatted with `\`, drive
 /// letter `C:\...`, or mixed case) to a real host [`PathBuf`].
 pub fn resolve_game_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
@@ -30,10 +95,7 @@ pub fn resolve_game_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> 
         // Handle Windows drive letter paths (`C:/Games/...`).
         let (root, rest) = if let Some((drive, tail)) = normalized.split_once(':') {
             if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
-                let prefix = std::env::var_os("WINEPREFIX")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".wine")))
-                    .unwrap_or_default();
+                let prefix = unix_cache::wine_prefix();
                 let drive_root = prefix
                     .join("dosdevices")
                     .join(format!("{}:", drive.to_ascii_lowercase()));
@@ -61,7 +123,7 @@ pub fn resolve_game_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> 
             return Some(direct);
         }
 
-        // Case-insensitive walk component by component.
+        // Case-insensitive walk component by component using cached dir listings.
         let mut cur = root;
         for part in rest.split('/').filter(|s| !s.is_empty()) {
             if part == "." {
@@ -77,16 +139,7 @@ pub fn resolve_game_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> 
                 continue;
             }
             let lower = part.to_ascii_lowercase();
-            let mut found = None;
-            if let Ok(rd) = std::fs::read_dir(&cur) {
-                for entry in rd.flatten() {
-                    if entry.file_name().to_string_lossy().to_ascii_lowercase() == lower {
-                        found = Some(entry.path());
-                        break;
-                    }
-                }
-            }
-            cur = found?;
+            cur = unix_cache::lookup_ci(&cur, &lower)?;
         }
         cur.is_file().then_some(cur)
     }
@@ -118,10 +171,7 @@ pub fn resolve_output_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf
         let normalized = trimmed.replace('\\', "/");
         if let Some((drive, tail)) = normalized.split_once(':') {
             if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() {
-                let prefix = std::env::var_os("WINEPREFIX")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".wine")))
-                    .unwrap_or_default();
+                let prefix = unix_cache::wine_prefix();
                 let drive_root = prefix
                     .join("dosdevices")
                     .join(format!("{}:", drive.to_ascii_lowercase()));
@@ -157,4 +207,39 @@ pub fn resolve_amb_wav(amb_path: &Path, wav_name: &str, relative_to_amb: bool) -
             .parent()
             .and_then(|parent| resolve_game_path(wav_name, Some(parent)))
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn empty_wineprefix_falls_back_to_home_wine() {
+        let p = unix_cache::wine_prefix_from_env(
+            Some(OsString::from("")),
+            Some(OsString::from("/tmp/fakehome")),
+        );
+        assert_eq!(p, PathBuf::from("/tmp/fakehome/.wine"));
+
+        let explicit = unix_cache::wine_prefix_from_env(
+            Some(OsString::from("/custom/prefix")),
+            Some(OsString::from("/tmp/fakehome")),
+        );
+        assert_eq!(explicit, PathBuf::from("/custom/prefix"));
+    }
+
+    #[test]
+    fn resolves_case_insensitively_using_cached_dir_listings() {
+        let dir = std::env::temp_dir().join(format!("civ3-audio-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sounds/Build")).unwrap();
+        let wav = dir.join("Sounds/Build/Button.WAV");
+        std::fs::write(&wav, b"RIFF").unwrap();
+        let resolved1 = resolve_game_path(r"sounds\build\button.wav", Some(&dir)).unwrap();
+        let resolved2 = resolve_game_path(r"SOUNDS/BUILD/BUTTON.wav", Some(&dir)).unwrap();
+        assert_eq!(resolved1, wav);
+        assert_eq!(resolved2, wav);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

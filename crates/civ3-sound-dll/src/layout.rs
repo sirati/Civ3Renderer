@@ -70,8 +70,27 @@ pub struct WaveSoundObj {
     pub duration_ms: u32,
     /// `+0x70`: deferred path length (for `create_sound(..., path, ...)` lazy load & `slot 34 configure`).
     pub deferred_path_len: u32,
-    /// `+0x74`: deferred path bytes (Windows-1252 / UTF-8).
+    /// `+0x74`: deferred path bytes (UTF-8 decoded once from Windows-1252).
     pub deferred_path: [u8; 512],
+}
+
+impl WaveSoundObj {
+    /// Stores a UTF-8 path into `deferred_path`, truncating cleanly on a UTF-8
+    /// character boundary if longer than the fixed 512-byte buffer.
+    pub fn set_deferred_path(&mut self, path: &str) {
+        let mut n = path.len().min(self.deferred_path.len());
+        while n > 0 && !path.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.deferred_path[..n].copy_from_slice(&path.as_bytes()[..n]);
+        self.deferred_path_len = n as u32;
+    }
+
+    /// Reads the stored UTF-8 deferred path without double-decoding CP1252.
+    pub fn deferred_path(&self) -> String {
+        let n = (self.deferred_path_len as usize).min(self.deferred_path.len());
+        String::from_utf8_lossy(&self.deferred_path[..n]).into_owned()
+    }
 }
 
 /// Type 5 `AmbSound` object (vtable has 78 slots, `0x00..0x134`).
@@ -219,6 +238,46 @@ mod tests {
         assert_eq!(offset_of!(PlaylistObj, queued_marker), 0xFC);
         assert_eq!(offset_of!(PlaylistObj, flag_104), 0x104);
         assert_eq!(offset_of!(PlaylistObj, scaled_volume), 0x108);
+        assert_eq!(offset_of!(PlaylistObj, handle), 0x10C);
         assert!(size_of::<PlaylistObj>() >= 0x10C);
+    }
+
+    #[test]
+    fn deferred_path_roundtrips_cp1252_decoded_utf8_without_double_decode() {
+        let mut obj = WaveSoundObj {
+            vtable: 0,
+            volume: 127,
+            pan: 0,
+            pad_0c: [0; 9],
+            looping: 0,
+            pad_34: 0,
+            fade_ms: 1000,
+            channel: 16,
+            child_ptr: 0,
+            flags: 0,
+            pad_48: [0; 3],
+            sound_type: 1,
+            handle: 1,
+            fade_in_ms: 1000,
+            pitch_cents: 0,
+            is_loaded: 0,
+            is_ds_buffer: 0,
+            duration_ms: 0,
+            deferred_path_len: 0,
+            deferred_path: [0; 512],
+        };
+        // Simulate read_cstr decoding Windows-1252 ANSI bytes once to UTF-8.
+        let decoded = crate::client::cp1252_to_utf8(&[
+            b'C', b':', b'\\', b'c', b'a', b'f', 0xE9, b'\\', 0xFC, 0x80, b'.', b'w', b'a', b'v',
+        ]);
+        assert_eq!(decoded, "C:\\café\\ü€.wav");
+        obj.set_deferred_path(&decoded);
+        assert_eq!(obj.deferred_path(), "C:\\café\\ü€.wav");
+
+        // Long multi-byte UTF-8 string truncates safely on a character boundary.
+        let long = "é".repeat(300); // 600 bytes > 512
+        obj.set_deferred_path(&long);
+        assert_eq!(obj.deferred_path_len, 512);
+        assert_eq!(obj.deferred_path().chars().count(), 256);
     }
 }

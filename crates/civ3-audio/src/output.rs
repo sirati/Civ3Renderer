@@ -290,21 +290,125 @@ fn choose_output_buffer_size(sample_rate: u32, supported: SupportedBufferSize) -
     }
 }
 
+/// Lock-free stream liveness counters shared between the CPAL audio callbacks
+/// and the audio mixer thread so device disconnects or sleep/wake stalls are
+/// detected and recovered without freezing the mixer clock.
+struct StreamHealth {
+    /// Incremented by the CPAL data callback on every buffer invocation.
+    callbacks: AtomicU64,
+    /// Set by the CPAL error callback when the backend reports a stream error.
+    errored: AtomicBool,
+}
+
+impl StreamHealth {
+    fn new() -> Self {
+        Self { callbacks: AtomicU64::new(0), errored: AtomicBool::new(false) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryAction {
+    Healthy,
+    Reopen,
+}
+
+/// Deterministic state machine tracking CPAL output stream health and
+/// exponential reopen backoff after disconnect or sleep/wake stalls.
+struct OutputRecovery {
+    last_callbacks: u64,
+    stalled_since_ms: Option<u64>,
+    last_attempt_ms: Option<u64>,
+    backoff_ms: u64,
+}
+
+impl OutputRecovery {
+    const STALL_TIMEOUT_MS: u64 = 500;
+    const INITIAL_BACKOFF_MS: u64 = 250;
+    const MAX_BACKOFF_MS: u64 = 4_000;
+
+    fn new() -> Self {
+        Self {
+            last_callbacks: 0,
+            stalled_since_ms: None,
+            last_attempt_ms: None,
+            backoff_ms: Self::INITIAL_BACKOFF_MS,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last_callbacks = 0;
+        self.stalled_since_ms = None;
+        self.last_attempt_ms = None;
+        self.backoff_ms = Self::INITIAL_BACKOFF_MS;
+    }
+
+    fn observe_live(
+        &mut self,
+        now_ms: u64,
+        errored: bool,
+        callbacks: u64,
+        ring_full: bool,
+    ) -> RecoveryAction {
+        if errored {
+            self.stalled_since_ms = None;
+            return RecoveryAction::Reopen;
+        }
+        if callbacks != self.last_callbacks {
+            self.last_callbacks = callbacks;
+            self.stalled_since_ms = None;
+            self.backoff_ms = Self::INITIAL_BACKOFF_MS;
+            return RecoveryAction::Healthy;
+        }
+        if ring_full {
+            let since = *self.stalled_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= Self::STALL_TIMEOUT_MS {
+                self.stalled_since_ms = None;
+                return RecoveryAction::Reopen;
+            }
+        } else {
+            self.stalled_since_ms = None;
+        }
+        RecoveryAction::Healthy
+    }
+
+    fn should_retry_open(&self, now_ms: u64) -> bool {
+        self.last_attempt_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= self.backoff_ms)
+    }
+
+    fn record_attempt(&mut self, now_ms: u64, succeeded: bool) {
+        self.last_attempt_ms = Some(now_ms);
+        self.stalled_since_ms = None;
+        self.last_callbacks = 0;
+        if succeeded {
+            self.backoff_ms = Self::INITIAL_BACKOFF_MS;
+        } else {
+            self.backoff_ms = self.backoff_ms.saturating_mul(2).min(Self::MAX_BACKOFF_MS);
+        }
+    }
+}
+
 fn build_cpal_stream(
     device: &cpal::Device,
     cfg: StreamConfig,
     sample_format: SampleFormat,
     ring: Arc<SpscRing>,
     err_limiter: Arc<StreamErrorLimiter>,
+    health: Arc<StreamHealth>,
 ) -> Option<Stream> {
     let channels = cfg.channels as usize;
-    let err_fn = move |err| err_limiter.log_error(err);
+    let err_health = Arc::clone(&health);
+    let err_fn = move |err| {
+        err_limiter.log_error(err);
+        err_health.errored.store(true, Ordering::Release);
+    };
     match sample_format {
         SampleFormat::F32 => {
             let r = ring;
             device.build_output_stream(
                 cfg,
                 move |data: &mut [f32], _| {
+                    health.callbacks.fetch_add(1, Ordering::Relaxed);
                     for frame in data.chunks_exact_mut(channels) {
                         let (l, ri) = r.pop_stereo().unwrap_or((0.0, 0.0));
                         if channels == 1 {
@@ -327,6 +431,7 @@ fn build_cpal_stream(
             device.build_output_stream(
                 cfg,
                 move |data: &mut [i16], _| {
+                    health.callbacks.fetch_add(1, Ordering::Relaxed);
                     for frame in data.chunks_exact_mut(channels) {
                         let (l, ri) = r.pop_stereo().unwrap_or((0.0, 0.0));
                         let li = (l.clamp(-1.0, 1.0) * 32_767.0) as i16;
@@ -351,6 +456,7 @@ fn build_cpal_stream(
             device.build_output_stream(
                 cfg,
                 move |data: &mut [u16], _| {
+                    health.callbacks.fetch_add(1, Ordering::Relaxed);
                     for frame in data.chunks_exact_mut(channels) {
                         let (l, ri) = r.pop_stereo().unwrap_or((0.0, 0.0));
                         let lu = ((l.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65_535.0) as u16;
@@ -381,6 +487,7 @@ fn build_cpal_stream(
 struct LiveOutput {
     _stream: Stream,
     sample_rate: u32,
+    health: Arc<StreamHealth>,
 }
 
 fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
@@ -403,6 +510,7 @@ fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
     let preferred_buf = choose_output_buffer_size(sample_rate, supported_buf);
     cfg.buffer_size = preferred_buf;
     let err_limiter = Arc::new(StreamErrorLimiter::new());
+    let health = Arc::new(StreamHealth::new());
 
     let (stream, used_buf) = match build_cpal_stream(
         &device,
@@ -410,6 +518,7 @@ fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
         sample_format,
         ring.clone(),
         err_limiter.clone(),
+        Arc::clone(&health),
     ) {
         Some(s) => (s, preferred_buf),
         None if preferred_buf != BufferSize::Default => {
@@ -417,7 +526,14 @@ fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
                 "civ3-audio: build_output_stream with {preferred_buf:?} failed; retrying BufferSize::Default"
             );
             cfg.buffer_size = BufferSize::Default;
-            let s = build_cpal_stream(&device, cfg, sample_format, ring, err_limiter)?;
+            let s = build_cpal_stream(
+                &device,
+                cfg,
+                sample_format,
+                ring,
+                err_limiter,
+                Arc::clone(&health),
+            )?;
             (s, BufferSize::Default)
         }
         None => return None,
@@ -430,7 +546,7 @@ fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
     log::info!(
         "civ3-audio: opened cpal output ({sample_rate} Hz, {channels} ch, {sample_format:?}, buffer {used_buf:?})"
     );
-    Some(LiveOutput { _stream: stream, sample_rate })
+    Some(LiveOutput { _stream: stream, sample_rate, health })
 }
 
 // ============================================================================
@@ -1201,7 +1317,7 @@ impl AudioRuntime {
                             op: PendingOp::FadeOut { at_us: now_us },
                         });
                     }
-                    Op::Fade if hdr.a == 0 => {
+                    Op::Fade | Op::PlaylistFade if hdr.a == 0 => {
                         self.push_pending(PendingEntry {
                             seq,
                             handle: hdr.handle,
@@ -1297,6 +1413,14 @@ impl AudioRuntime {
                 log::warn!("civ3-audio: invalid audio header for {}: {msg}", host_path.display());
                 return Response { snderr: SNDERR_INVALID_FORMAT, ..Default::default() };
             }
+        };
+
+        // Canonicalize preloaded WAV paths on the caller thread so the real-time
+        // mixer thread never executes blocking `std::fs::canonicalize`.
+        let host_path = if !want_stream {
+            std::fs::canonicalize(&host_path).unwrap_or(host_path)
+        } else {
+            host_path
         };
 
         let seq = self.next_seq();
@@ -1434,12 +1558,15 @@ fn process_job(
     job: Job,
     engine: &mut AudioEngine,
     decode_tx: &mpsc::UnboundedSender<DecodeJob>,
-    ring: &Arc<SpscRing>,
+    ring: &mut Arc<SpscRing>,
     output: &mut Option<LiveOutput>,
     resampler: &mut Option<HostResampler>,
+    recovery: &mut OutputRecovery,
     wave_active: &mut bool,
+    null_output: bool,
     shared: &SharedRuntimeState,
     headless_clock: &mut Instant,
+    headless_frac_frames: &mut f64,
     refill_timer: &mut tokio::time::Interval,
     snapshot_buf: &mut StatusDoubleBuffer,
     last_seq: &mut u64,
@@ -1459,7 +1586,8 @@ fn process_job(
                 Some(Op::WaveOpen) => {
                     let was_active = *wave_active;
                     *wave_active = true;
-                    if !shared.headless && output.is_none() {
+                    if !null_output && output.is_none() {
+                        *ring = Arc::new(SpscRing::new(SPSC_RING_CAPACITY));
                         *output = open_cpal_output(Arc::clone(ring));
                         *resampler = output.as_ref().and_then(|o| {
                             if o.sample_rate != MIX_SAMPLE_RATE {
@@ -1468,8 +1596,10 @@ fn process_job(
                                 None
                             }
                         });
+                        recovery.record_attempt(shared.now_us() / 1000, output.is_some());
                     }
                     *headless_clock = Instant::now();
+                    *headless_frac_frames = 0.0;
                     if !was_active {
                         refill_timer.reset();
                     }
@@ -1478,6 +1608,7 @@ fn process_job(
                     *wave_active = false;
                     *output = None;
                     *resampler = None;
+                    recovery.reset();
                 }
                 _ => {}
             }
@@ -1538,10 +1669,12 @@ async fn audio_async_loop(
         }
     }
 
-    let ring = Arc::new(SpscRing::new(SPSC_RING_CAPACITY));
+    let mut ring = Arc::new(SpscRing::new(SPSC_RING_CAPACITY));
     let mut output: Option<LiveOutput> = None;
     let mut resampler: Option<HostResampler> = None;
+    let mut recovery = OutputRecovery::new();
     let mut wave_active = false;
+    let null_output = shared.headless || std::env::var_os("CIV3R_AUDIO_NULL").is_some();
 
     let mut mix_f32 = vec![0.0_f32; 512 * 2];
     let mut scratch_i16 = Vec::with_capacity(512 * 2);
@@ -1587,12 +1720,15 @@ async fn audio_async_loop(
                     job,
                     &mut engine,
                     &decode_tx,
-                    &ring,
+                    &mut ring,
                     &mut output,
                     &mut resampler,
+                    &mut recovery,
                     &mut wave_active,
+                    null_output,
                     &shared,
                     &mut headless_clock,
+                    &mut headless_frac_frames,
                     &mut refill_timer,
                     &mut snapshot_buf,
                     &mut last_seq,
@@ -1612,12 +1748,15 @@ async fn audio_async_loop(
                 job,
                 &mut engine,
                 &decode_tx,
-                &ring,
+                &mut ring,
                 &mut output,
                 &mut resampler,
+                &mut recovery,
                 &mut wave_active,
+                null_output,
                 &shared,
                 &mut headless_clock,
+                &mut headless_frac_frames,
                 &mut refill_timer,
                 &mut snapshot_buf,
                 &mut last_seq,
@@ -1625,6 +1764,49 @@ async fn audio_async_loop(
         }
         while let Ok(res) = decoded_rx.try_recv() {
             engine.finish_async_decode(res);
+        }
+
+        // Monitor CPAL stream health and recover cleanly on disconnect or
+        // sleep/wake stalls so the mixer clock never freezes permanently.
+        if wave_active && !null_output {
+            let now_ms = shared.now_us() / 1000;
+            let need_reopen = if let Some(live) = &output {
+                let target_samples =
+                    (target_buffered_frames(live.sample_rate) * 2).min(SPSC_RING_CAPACITY / 2);
+                let errored = live.health.errored.load(Ordering::Acquire);
+                let callbacks = live.health.callbacks.load(Ordering::Relaxed);
+                recovery.observe_live(now_ms, errored, callbacks, ring.len() >= target_samples)
+                    == RecoveryAction::Reopen
+            } else {
+                recovery.should_retry_open(now_ms)
+            };
+            if need_reopen {
+                let was_live = output.is_some();
+                if was_live {
+                    log::warn!("civ3-audio: output stream errored or stalled; recreating CPAL stream");
+                }
+                drop(output.take());
+                drop(resampler.take());
+                ring = Arc::new(SpscRing::new(SPSC_RING_CAPACITY));
+                output = open_cpal_output(Arc::clone(&ring));
+                resampler = output.as_ref().and_then(|o| {
+                    if o.sample_rate != MIX_SAMPLE_RATE {
+                        HostResampler::new(o.sample_rate)
+                    } else {
+                        None
+                    }
+                });
+                let ok = output.is_some();
+                recovery.record_attempt(now_ms, ok);
+                if ok && !was_live {
+                    log::info!("civ3-audio: recovered live CPAL output stream");
+                } else if !ok && was_live {
+                    // Seamless fallback to real-time headless clock while no
+                    // output device is available.
+                    headless_clock = Instant::now();
+                    headless_frac_frames = 0.0;
+                }
+            }
         }
 
         // Refill SPSC ring (or advance headless real-time clock) while active.
@@ -2283,6 +2465,72 @@ mod tests {
             pcm[tail_start..].iter().all(|&s| s == 0),
             "audio tail after one-shot completion must remain strictly silent during stall"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_recovery_detects_errors_and_stalled_clock_with_backoff() {
+        let mut rec = OutputRecovery::new();
+        // Healthy callbacks reset stall timer and keep backoff at initial value.
+        assert_eq!(rec.observe_live(100, false, 1, true), RecoveryAction::Healthy);
+        assert_eq!(rec.observe_live(200, false, 2, true), RecoveryAction::Healthy);
+
+        // Ring full with no callback progress triggers Reopen after STALL_TIMEOUT_MS (500 ms).
+        assert_eq!(rec.observe_live(300, false, 2, true), RecoveryAction::Healthy);
+        assert_eq!(rec.observe_live(799, false, 2, true), RecoveryAction::Healthy);
+        assert_eq!(rec.observe_live(800, false, 2, true), RecoveryAction::Reopen);
+
+        // Failed reopen doubles backoff: 250 -> 500 -> 1000 -> 2000 -> 4000 (capped).
+        rec.record_attempt(800, false);
+        assert!(!rec.should_retry_open(1_299));
+        assert!(rec.should_retry_open(1_300));
+        rec.record_attempt(1_300, false);
+        assert!(!rec.should_retry_open(2_299));
+        assert!(rec.should_retry_open(2_300));
+        rec.record_attempt(2_300, false);
+        rec.record_attempt(4_300, false);
+        rec.record_attempt(8_300, false);
+        assert_eq!(rec.backoff_ms, OutputRecovery::MAX_BACKOFF_MS);
+
+        // Successful reopen resets backoff; CPAL error callback triggers immediate Reopen.
+        rec.record_attempt(12_300, true);
+        assert_eq!(rec.backoff_ms, OutputRecovery::INITIAL_BACKOFF_MS);
+        assert_eq!(rec.observe_live(12_310, true, 0, false), RecoveryAction::Reopen);
+    }
+
+    #[test]
+    fn playlist_fade_dir_zero_queues_fade_to_zero_and_clears_state() {
+        let dir = unique_tmp_dir("pl-fade-zero");
+        let wav = dir.join("theme.wav");
+        write_test_wav(&wav, 44_100, &vec![8_000i16; 44_100]);
+
+        let rt = start_test_runtime();
+        assert_eq!(rt.dispatch(RequestHeader::new(Op::WaveOpen, 0), "").snderr, SNDERR_OK);
+        let pl = rt
+            .dispatch(
+                RequestHeader::new(Op::CreateSound, 0).with_a(SoundKind::Playlist as i32),
+                "",
+            )
+            .value;
+        assert_eq!(
+            rt.dispatch(RequestHeader::new(Op::PlaylistQueueTrack, pl), wav.to_str().unwrap())
+                .snderr,
+            SNDERR_OK
+        );
+        wait_ms(40);
+        assert_eq!(rt.dispatch(RequestHeader::new(Op::Play, pl), "").snderr, SNDERR_OK);
+        assert_ne!(
+            rt.dispatch(RequestHeader::new(Op::QueryState, pl), "").value & STATE_PLAYING,
+            0
+        );
+
+        // PlaylistFade with dir == 0 must schedule FadeToZero and stop within ~40ms.
+        rt.dispatch(RequestHeader::new(Op::PlaylistFade, pl).with_a(0).with_c(25), "");
+        wait_ms(120);
+        let q = rt.dispatch(RequestHeader::new(Op::QueryState, pl), "").value;
+        assert_eq!(q & STATE_PLAYING, 0, "PlaylistFade(dir=0) must stop playlist");
+        assert_eq!(q & STATE_LOADED, 0, "PlaylistFade(dir=0) must clear loaded track");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

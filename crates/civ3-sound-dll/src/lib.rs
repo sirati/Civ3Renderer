@@ -130,10 +130,7 @@ mod exports {
                         deferred_path: [0; 512],
                     });
                     if let Some(p) = &path {
-                        let b = p.as_bytes();
-                        let n = b.len().min(obj.deferred_path.len());
-                        obj.deferred_path[..n].copy_from_slice(&b[..n]);
-                        obj.deferred_path_len = n as u32;
+                        obj.set_deferred_path(p);
                     }
                     Box::into_raw(obj) as *mut c_void
                 }

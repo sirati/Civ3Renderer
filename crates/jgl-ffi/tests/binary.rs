@@ -336,9 +336,16 @@ fn copy_group_slot_bodies_are_the_ones_taken_over() {
 /// game's exe (`CIV3_EXE`, or the dataset copy next to `jgl.dll`).
 #[test]
 fn the_exe_wrappers_call_the_taken_over_slots() {
-    let path = std::env::var("CIV3_EXE").unwrap_or_else(|_| DATASET.replace("jgl.dll", "Civ3Conquests.exe"));
-    let Ok(exe) = std::fs::read(&path) else {
+    let Some(path) = std::env::var("CIV3_EXE")
+        .ok()
+        .or_else(|| std::env::var("CIV3_INSTALL").ok().map(|r| format!("{r}/Conquests/Civ3Conquests.exe")))
+        .or_else(|| std::env::var("CIV3_JGL_DLL").ok().map(|p| p.replace("jgl.dll", "Civ3Conquests.exe")))
+    else {
         eprintln!("Civ3Conquests.exe not found (CIV3_EXE): skipped");
+        return;
+    };
+    let Ok(exe) = std::fs::read(&path) else {
+        eprintln!("Civ3Conquests.exe not found ({path}): skipped");
         return;
     };
     let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap());

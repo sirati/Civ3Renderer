@@ -381,7 +381,11 @@ fn open_symphonia(
         Some(CodecParameters::Audio(p)) => p.clone(),
         _ => return Err(DecodeError("track has no audio codec parameters".into())),
     };
-    let sample_rate = audio_params.sample_rate.unwrap_or(22_050);
+    let sample_rate = match audio_params.sample_rate {
+        Some(0) => return Err(DecodeError("invalid audio sample rate 0".into())),
+        Some(r) => r,
+        None => 22_050,
+    };
     let channels = audio_params
         .channels
         .as_ref()
@@ -438,7 +442,11 @@ pub fn decode_wav_bytes(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<Decode
         match decoder.decode(&packet) {
             Ok(decoded) => {
                 let spec = decoded.spec();
-                sample_rate = spec.rate();
+                let rate = spec.rate();
+                if rate == 0 {
+                    return Err(DecodeError("decoded packet has sample rate 0".into()));
+                }
+                sample_rate = rate;
                 channels = (spec.channels().count() as u16).max(1);
                 tmp.clear();
                 decoded.copy_to_vec_interleaved(&mut tmp);
@@ -450,6 +458,9 @@ pub fn decode_wav_bytes(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<Decode
         }
     }
 
+    if sample_rate == 0 {
+        return Err(DecodeError("invalid audio sample rate 0".into()));
+    }
     let total_frames = if channels == 0 { 0 } else { samples.len() / usize::from(channels) };
     let loop_range = meta.loop_range.and_then(|(s, e)| {
         let e = e.min(total_frames);
@@ -487,8 +498,20 @@ impl StreamDecoder {
         let file = File::open(path)
             .map_err(|e| DecodeError(format!("opening {}: {e}", path.display())))?;
         let ext = path.extension().and_then(|e| e.to_str());
-        let (format, decoder, track_id, sample_rate, channels, total_frames) =
-            open_symphonia(Box::new(file), ext)?;
+        let opened = open_symphonia(Box::new(file), ext).or_else(|first_err| {
+            // Fallback for format 0x55 (MP3 wrapped in RIFF WAVE, e.g. CCM2):
+            // inspect RIFF metadata and stream the raw `data` chunk as MP3.
+            let bytes = std::fs::read(path).map_err(|_| first_err.clone())?;
+            let meta = inspect_riff_metadata(&bytes);
+            if meta.format_tag == 0x55 {
+                if let Some((start, end)) = meta.data_range {
+                    let mp3_bytes = bytes[start..end].to_vec();
+                    return open_symphonia(Box::new(Cursor::new(mp3_bytes)), Some("mp3"));
+                }
+            }
+            Err(first_err)
+        });
+        let (format, decoder, track_id, sample_rate, channels, total_frames) = opened?;
         Ok(Self {
             format,
             decoder,
@@ -504,8 +527,19 @@ impl StreamDecoder {
     }
 
     pub fn from_bytes(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<Self, DecodeError> {
-        let (format, decoder, track_id, sample_rate, channels, total_frames) =
-            open_symphonia(Box::new(Cursor::new(bytes)), ext_hint)?;
+        let meta = inspect_riff_metadata(&bytes);
+        let opened = open_symphonia(Box::new(Cursor::new(bytes.clone())), ext_hint).or_else(
+            |first_err| {
+                if meta.format_tag == 0x55 {
+                    if let Some((start, end)) = meta.data_range {
+                        let mp3_bytes = bytes[start..end].to_vec();
+                        return open_symphonia(Box::new(Cursor::new(mp3_bytes)), Some("mp3"));
+                    }
+                }
+                Err(first_err)
+            },
+        );
+        let (format, decoder, track_id, sample_rate, channels, total_frames) = opened?;
         Ok(Self {
             format,
             decoder,
@@ -602,7 +636,10 @@ impl StreamDecoder {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     let spec = decoded.spec();
-                    self.sample_rate = spec.rate();
+                    let rate = spec.rate();
+                    if rate > 0 {
+                        self.sample_rate = rate;
+                    }
                     let ch = spec.channels().count().max(1);
                     self.channels = ch as u16;
                     self.scratch.clear();
@@ -736,6 +773,64 @@ mod tests {
             }
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_zero_sample_rate_wav_in_preload_and_stream_decoders() {
+        let mut wav = crate::mixer::make_wav_header(0, 1, 8).to_vec();
+        wav.extend_from_slice(&[0u8; 8]);
+        assert!(decode_wav_bytes(wav.clone(), Some("wav")).is_err());
+        assert!(StreamDecoder::from_bytes(wav, Some("wav")).is_err());
+    }
+
+    #[test]
+    fn stream_decoder_supports_format_0x55_mp3_in_wav_fallback() {
+        // Minimal valid MPEG-1 Layer III frame (128 kbps, 44100 Hz, mono, 417 bytes).
+        let mut mp3 = vec![0u8; 417 * 2];
+        for frame_idx in 0..2 {
+            let off = frame_idx * 417;
+            // Sync 0xFFE + MPEG1 (11) + Layer III (01) + no CRC (1) = 0xFF 0xFB
+            // Bitrate index 9 (128 kbps) + 44100 Hz (00) + padding 0 + private 0 = 0x90
+            // Mono (11) + mode_ext 0 + copy 0 + orig 0 + emph 0 = 0xC0
+            mp3[off] = 0xFF;
+            mp3[off + 1] = 0xFB;
+            mp3[off + 2] = 0x90;
+            mp3[off + 3] = 0xC0;
+        }
+        // Wrap raw MP3 payload inside a RIFF WAVE container with format tag 0x55.
+        let mut wav = Vec::new();
+        let data_len = mp3.len() as u32;
+        let riff_len = 4 + (8 + 16) + (8 + data_len);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_len.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&0x0055u16.to_le_bytes()); // WAVE_FORMAT_MPEGLAYER3
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&0u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&mp3);
+
+        let mut st = StreamDecoder::from_bytes(wav.clone(), Some("wav"))
+            .expect("StreamDecoder::from_bytes should fall back to MP3 for format 0x55");
+        assert_eq!(st.sample_rate(), 44_100);
+        assert!(st.next_frame().is_some());
+
+        let dir = std::env::temp_dir().join(format!("civ3-mp3wav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("elvis.wav");
+        std::fs::write(&p, &wav).unwrap();
+        let mut st_file = StreamDecoder::open(&p)
+            .expect("StreamDecoder::open should fall back to MP3 for format 0x55");
+        assert_eq!(st_file.sample_rate(), 44_100);
+        assert!(st_file.next_frame().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
