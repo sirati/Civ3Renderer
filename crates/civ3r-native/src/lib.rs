@@ -151,9 +151,13 @@ pub type SteamCall = AudioCall;
 
 #[cfg(not(target_arch = "x86"))]
 mod unix_side {
+    use std::collections::BTreeSet;
+    #[cfg(unix)]
+    use std::ffi::OsStr;
     #[cfg(unix)]
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Arc, LazyLock, OnceLock};
 
     use civ3_assets::GameFiles;
@@ -165,6 +169,58 @@ mod unix_side {
     use super::art_queue::ArtQueue;
     use super::*;
 
+    const ATLAS_CACHE_MAX_FILES: usize = 8;
+    const MAX_STEAM_RESP_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Lock-free retryable one-time initializer (unlike `std::sync::Once`,
+    /// a transient `Err` resets to unstarted so a later call can retry, and
+    /// concurrent callers serialize on the state byte instead of racing).
+    struct InitLatch(AtomicU8);
+
+    impl InitLatch {
+        const UNSTARTED: u8 = 0;
+        const STARTING: u8 = 1;
+        const READY: u8 = 2;
+
+        const fn new() -> Self {
+            Self(AtomicU8::new(Self::UNSTARTED))
+        }
+
+        fn ensure<E>(&self, init: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+            let mut init = Some(init);
+            loop {
+                match self.0.load(Ordering::Acquire) {
+                    Self::READY => return Ok(()),
+                    Self::UNSTARTED => {
+                        if self
+                            .0
+                            .compare_exchange(
+                                Self::UNSTARTED,
+                                Self::STARTING,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            let f = init.take().expect("init runs at most once per call");
+                            match f() {
+                                Ok(()) => {
+                                    self.0.store(Self::READY, Ordering::Release);
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    self.0.store(Self::UNSTARTED, Ordering::Release);
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    _ => std::thread::yield_now(),
+                }
+            }
+        }
+    }
+
     struct Viewer {
         driver: Driver,
         assets: tile_viewer::Assets,
@@ -173,6 +229,7 @@ mod unix_side {
     /// Set once the viewer runs. Everything in it is shared without locks
     /// (the driver's channels and counters, the art's hand-off).
     static VIEWER: OnceLock<Viewer> = OnceLock::new();
+    static VIEWER_INIT: InitLatch = InitLatch::new();
 
     /// Input taken but not yet delivered (the caller's buffer was too
     /// small); each call takes it whole (see [`take_all`]).
@@ -258,22 +315,71 @@ mod unix_side {
         });
     }
 
-    /// A Windows path of the Wine prefix as a Unix path (`C:\x` →
-    /// `$WINEPREFIX/dosdevices/c:/x`).
+    /// Resolves `tail` (slash-separated components) under `base`, matching
+    /// each component case-insensitively on case-sensitive Unix filesystems
+    /// when the exact component name does not exist.
     #[cfg(unix)]
-    fn unix_path(windows: &str) -> PathBuf {
-        let prefix = std::env::var_os("WINEPREFIX")
+    fn resolve_ci_path(base: &Path, tail: &str) -> PathBuf {
+        let mut cur = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+        for part in tail.split('/').filter(|p| !p.is_empty()) {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                cur.push("..");
+                continue;
+            }
+            let exact = cur.join(part);
+            if exact.exists() {
+                cur = exact;
+                continue;
+            }
+            let mut matched = None;
+            if let Ok(entries) = std::fs::read_dir(&cur) {
+                let lower = part.to_lowercase();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if let Some(s) = name.to_str() {
+                        if s.eq_ignore_ascii_case(part) || s.to_lowercase() == lower {
+                            matched = Some(entry.path());
+                            break;
+                        }
+                    }
+                }
+            }
+            cur = matched.unwrap_or(exact);
+        }
+        std::fs::canonicalize(&cur).unwrap_or(cur)
+    }
+
+    /// A Windows path of the Wine prefix as a Unix path (`C:\x` →
+    /// `$WINEPREFIX/dosdevices/c:/x`), ignoring empty `WINEPREFIX=""` and
+    /// matching components case-insensitively on Linux.
+    #[cfg(unix)]
+    fn unix_path_with(windows: &str, wineprefix: Option<&OsStr>, home: Option<&OsStr>) -> PathBuf {
+        let prefix = wineprefix
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".wine")))
+            .or_else(|| home.filter(|v| !v.is_empty()).map(|h| Path::new(h).join(".wine")))
             .unwrap_or_default();
         let w = windows.replace('\\', "/");
         match w.split_once(':') {
-            Some((drive, rest)) if drive.len() == 1 => {
-                let p = prefix.join("dosdevices").join(format!("{}:", drive.to_ascii_lowercase())).join(rest.trim_start_matches('/'));
-                std::fs::canonicalize(&p).unwrap_or(p)
+            Some((drive, rest)) if drive.len() == 1 && drive.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                let drive_root = prefix.join("dosdevices").join(format!("{}:", drive.to_ascii_lowercase()));
+                resolve_ci_path(&drive_root, rest.trim_start_matches('/'))
             }
+            _ if w.starts_with('/') => resolve_ci_path(Path::new("/"), w.trim_start_matches('/')),
             _ => PathBuf::from(w),
         }
+    }
+
+    #[cfg(unix)]
+    fn unix_path(windows: &str) -> PathBuf {
+        unix_path_with(
+            windows,
+            std::env::var_os("WINEPREFIX").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
     }
 
     /// On a Windows host the game's paths are the host's.
@@ -284,9 +390,8 @@ mod unix_side {
 
     /// The art compiled so far, to be grown (`render_desc::Growing`): its
     /// tables (the pixels go to the viewer) and how it grows. Owned by the
-    /// art thread; the first, compiled before it starts, is handed over here.
+    /// art thread.
     type Art = (render_desc::Compiled, render_desc::Growing);
-    static FIRST_ART: LazyLock<Mailbox<Art>> = LazyLock::new(Mailbox::new);
 
     /// An art compile that failed: its message, and the render error it is
     /// (`render_desc::DescError::render_error`: kind, class of what failed).
@@ -311,25 +416,143 @@ mod unix_side {
         format!("{}; {class}", if a.context.is_empty() { "art" } else { &a.context })
     }
 
-    /// The art of `a` (a whole description) compiled, kept to be grown.
-    fn compile(a: &scene::wire::Assets, stop: &dyn Fn() -> bool) -> Result<(render_desc::Compiled, render_desc::Growing), Failed> {
-        let files = GameFiles::with_roots(a.roots.iter().map(|r| unix_path(r)).collect());
+    fn is_generated_source(source: &str) -> bool {
+        [
+            "solid:",
+            "rects:",
+            "line:",
+            "glyphs:",
+            "arrow:",
+            "gilded_arrow:",
+            "hourglass:",
+            "crosshair:",
+            "system-cursor:",
+            "font:",
+            "font-sheet:",
+        ]
+        .iter()
+        .any(|prefix| source.starts_with(prefix))
+    }
+
+    /// Resolves every external asset, palette, mask, and font file referenced
+    /// by `desc` so [`civ3_ui::viewer::atlas_cache_key`] invalidates cleanly on
+    /// any file change.
+    fn collect_description_files(desc: &render_desc::Description, files: &GameFiles) -> Vec<PathBuf> {
+        let mut resolved = BTreeSet::new();
+        let mut push_rel = |rel: &str| {
+            if is_generated_source(rel) {
+                return;
+            }
+            if let Ok(path) = files.resolve(rel) {
+                resolved.insert(path);
+            }
+        };
+        for img in desc.images.values() {
+            push_rel(&img.source);
+            for key in ["palette", "palette2", "alpha_image"] {
+                if let Some(rel) = img.options.get(key).and_then(|v| v.as_str()) {
+                    push_rel(rel);
+                }
+            }
+            if let Some(rel) = img
+                .options
+                .get("palette_alpha")
+                .and_then(|v| v.get("source"))
+                .and_then(|v| v.as_str())
+            {
+                push_rel(rel);
+            }
+        }
+        for pal in desc.palettes.values() {
+            if let Some(rel) = &pal.source {
+                push_rel(rel);
+            }
+        }
+        for font in desc.fonts.values() {
+            if let Ok(path) = files
+                .resolve(&font.source)
+                .or_else(|_| files.resolve(&format!("../{}", font.source)))
+            {
+                resolved.insert(path);
+            }
+        }
+        resolved.into_iter().collect()
+    }
+
+    fn compile_with_cache_dir(
+        a: &scene::wire::Assets,
+        roots: Vec<PathBuf>,
+        max_page: u32,
+        cache_dir: Option<PathBuf>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(render_desc::Compiled, render_desc::Growing, bool), Failed> {
+        let files = GameFiles::with_roots(roots.clone());
         let desc = render_desc::Description::parse(&a.description)?;
+        let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
+        let cache_target = if desc
+            .images
+            .values()
+            .any(|i| i.source.starts_with("font:") || i.source.starts_with("font-sheet:"))
+        {
+            None
+        } else {
+            cache_dir.map(|dir| {
+                let extra = collect_description_files(&desc, &files);
+                let key_hex = civ3_ui::viewer::atlas_cache_key(&a.description, &roots, max_page, &extra);
+                let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
+                let path = dir.join(format!("{key_hex}.rdcache"));
+                (dir, path, key_u64)
+            })
+        };
+
+        if let Some((_, ref cache_path, key_u64)) = cache_target {
+            if let Some((compiled, growing)) = render_desc::cache::read_cache(cache_path, key_u64, &loader) {
+                if stop() {
+                    return Err(Failed(
+                        render_desc::CANCELLED.to_owned(),
+                        render_errors::Kind::ArtHandOver,
+                        "cancelled".into(),
+                    ));
+                }
+                return Ok((compiled, growing, true));
+            }
+        }
+
+        let (compiled, growing) = desc.compile_growing_parallel(&loader, max_page, true)?;
+        if let Some((dir, cache_path, key_u64)) = cache_target {
+            if !stop() {
+                if let Err(e) = render_desc::cache::write_cache(&cache_path, key_u64, &compiled, &growing) {
+                    log::warn!("civ3r-native: writing atlas cache {}: {e}", cache_path.display());
+                } else {
+                    civ3_ui::viewer::prune_atlas_cache(&dir, ATLAS_CACHE_MAX_FILES);
+                }
+            }
+        }
+        Ok((compiled, growing, false))
+    }
+
+    /// The art of `a` (a whole description) compiled, kept to be grown.
+    fn compile(a: &scene::wire::Assets, stop: &(dyn Fn() -> bool + Sync)) -> Result<(render_desc::Compiled, render_desc::Growing), Failed> {
+        let roots: Vec<PathBuf> = a.roots.iter().map(|r| unix_path(r)).collect();
         // Pages for this GPU, the same the driver's compile of the tables
         // checks against (`CALL_LIMITS`), as large as the description's
         // largest sprite (or what it may grow by) needs: both sides agree on
         // nothing but names and values (the atlas itself never crosses).
         let max_page = max_page();
         let started = std::time::Instant::now();
-        let (compiled, growing) = desc.compile_growing(&render_desc::StopWhen::new(Civ3Loader::new(files), stop), max_page, true)?;
-        if compiled.atlas.page_size > render_desc::DEFAULT_PAGE {
-            log::info!("civ3r-native: art {}: atlas pages of {1}×{1} for a sprite of {2}", a.generation, compiled.atlas.page_size, desc.largest_sprite());
-        }
+        let (compiled, growing, from_cache) = compile_with_cache_dir(
+            a,
+            roots,
+            max_page,
+            civ3_ui::viewer::atlas_cache_dir(),
+            stop,
+        )?;
         let (rgba, index) = compiled.atlas.page_bytes();
         log::info!(
-            "civ3r-native: art {}: {} sprites compiled in {} ms; atlas {} colour pages ({} MiB), {} index pages ({} MiB)",
+            "civ3r-native: art {}: {} sprites {} in {} ms; atlas {} colour pages ({} MiB), {} index pages ({} MiB)",
             a.generation,
             compiled.sprite_names.len(),
+            if from_cache { "loaded from cache" } else { "compiled" },
             started.elapsed().as_millis(),
             compiled.atlas.pages.len(),
             rgba >> 20,
@@ -341,11 +564,11 @@ mod unix_side {
 
     /// The growth of the art by `a` (an addition), applied to the tables
     /// kept.
-    fn grow(a: &scene::wire::Assets, stop: &dyn Fn() -> bool, art: &mut Option<Art>) -> Result<render_desc::Growth, Failed> {
+    fn grow(a: &scene::wire::Assets, stop: &(dyn Fn() -> bool + Sync), art: &mut Option<Art>) -> Result<render_desc::Growth, Failed> {
         let files = GameFiles::with_roots(a.roots.iter().map(|r| unix_path(r)).collect());
         let Some((compiled, growing)) = art.as_mut() else { return Err(Failed("no art to grow".into(), render_errors::Kind::ArtHandOver, "a growth without its art".into())) };
         let started = std::time::Instant::now();
-        let growth = growing.grow(compiled, &a.description, &render_desc::StopWhen::new(Civ3Loader::new(files), stop))?;
+        let growth = growing.grow_parallel(compiled, &a.description, &render_desc::StopWhen::new(Civ3Loader::new(files), stop))?;
         compiled.apply(&growth);
         let (rgba, index) = growing.pages();
         log::info!(
@@ -358,17 +581,24 @@ mod unix_side {
         Ok(growth)
     }
 
-    /// The largest atlas page the viewer's GPU takes (probed once, on a
-    /// native thread: GPU drivers start threads of their own, which must not
-    /// inherit a Wine thread's signal handling).
+    /// The largest atlas page the viewer's GPU takes. Uses the running
+    /// viewer's adapter limit via [`tile_viewer::Assets::wait_max_texture_dimension`]
+    /// when the viewer has already started, avoiding a duplicate `wgpu::Instance`
+    /// probe; falls back to a one-time native probe only if queried before the
+    /// viewer starts.
     fn max_page() -> u32 {
         static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         *MAX.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let probed = wine_unixlib::unix::spawn_native("civ3r-native-limits", move || {
-                let _ = tx.send(tile_render::gpu::max_texture_dimension());
+            let from_viewer = VIEWER
+                .get()
+                .and_then(|v| v.assets.wait_max_texture_dimension(std::time::Duration::from_secs(10)));
+            let max = from_viewer.or_else(|| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let probed = wine_unixlib::unix::spawn_native("civ3r-native-limits", move || {
+                    let _ = tx.send(tile_render::gpu::max_texture_dimension());
+                });
+                probed.ok().and_then(|_| rx.recv().ok()).flatten()
             });
-            let max = probed.ok().and_then(|_| rx.recv().ok()).flatten();
             max.unwrap_or_else(|| {
                 log::warn!("civ3r-native: the GPU's texture limit is unknown, atlas pages of at most {}", render_desc::ANY_DEVICE_PAGE);
                 render_errors::report(render_errors::Kind::Gpu, "texture limit unknown", format_args!("atlas pages of at most {}", render_desc::ANY_DEVICE_PAGE));
@@ -389,21 +619,16 @@ mod unix_side {
     /// Art waiting for the art thread, in order (a whole description makes
     /// what waits before it obsolete).
     static NEXT: ArtQueue = ArtQueue::new();
+    static ART_THREAD_INIT: InitLatch = InitLatch::new();
 
     /// Compiles new art off the caller's thread (the game's publisher goes
     /// on meanwhile; the viewer draws the last scene of its old art until a
     /// new whole description is there and a scene refers to it, growths
     /// at once).
     fn compile_later(a: scene::wire::Assets) -> Result<(), std::io::Error> {
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        let mut result = Ok(());
-        STARTED.call_once(|| {
-            result = wine_unixlib::unix::spawn_native("civ3r-native-art", || { let mut art: Option<Art> = None; loop {
+        ART_THREAD_INIT.ensure(|| {
+            wine_unixlib::unix::spawn_native("civ3r-native-art", || { let mut art: Option<Art> = None; loop {
                 let a = NEXT.pop();
-                // Sent before the viewer was set, so before any job.
-                for first in FIRST_ART.drain() {
-                    art = Some(first);
-                }
                 let stop = || NEXT.superseded(a.generation);
                 let viewer = || VIEWER.get().map(|v| v.assets.clone());
                 // (Art made ahead in the background, `art_priority`.)
@@ -456,9 +681,8 @@ mod unix_side {
                 // for no more.)
                 PROCESSED.fetch_max(a.generation, std::sync::atomic::Ordering::Release);
             }})
-            .map(drop);
-        });
-        result?;
+            .map(drop)
+        })?;
         NEXT.push(a);
         Ok(())
     }
@@ -490,70 +714,65 @@ mod unix_side {
                 return STATUS_INVALID_PARAMETER;
             }
         };
-        // A running viewer gets new art when it is compiled.
-        if VIEWER.get().is_some() {
-            return match compile_later(a) {
-                Ok(()) => STATUS_SUCCESS,
-                Err(e) => {
-                    log::error!("civ3r-native: starting the art thread: {e}");
-                    render_errors::report(render_errors::Kind::ArtHandOver, "the art thread", format_args!("starting it: {e}"));
-                    STATUS_UNSUCCESSFUL
-                }
-            };
-        }
-        // The first, before the viewer starts.
-        if a.append {
-            log::error!("civ3r-native: art {}: an addition before any art", a.generation);
-            render_errors::report(render_errors::Kind::ArtHandOver, "an addition before any art", format_args!("art {}", a.generation));
-            return STATUS_INVALID_PARAMETER;
-        }
+        let fullscreen = args.flags & 1 != 0;
+        let is_append = a.append;
         let generation = a.generation;
-        let compiled = match compile(&a, &|| false) {
-            Ok((c, growing)) => {
-                FIRST_ART.send((c.without_pixels(), growing));
-                Arc::new(c)
+        if let Err(status) = VIEWER_INIT.ensure(|| -> Result<(), Status> {
+            if is_append {
+                log::error!("civ3r-native: art {generation}: an addition before any art");
+                render_errors::report(
+                    render_errors::Kind::ArtHandOver,
+                    "an addition before any art",
+                    format_args!("art {generation}"),
+                );
+                return Err(STATUS_INVALID_PARAMETER);
             }
+            let (driver, display) = scene::connect();
+            let quit = display.input_sender();
+            // Start the viewer immediately with pending (gen-0) assets so GPU
+            // instance/device/shader init overlaps with first atlas load/compile.
+            let assets = tile_viewer::Assets::pending();
+            let config = tile_viewer::ViewerConfig {
+                shaders: civ3_ui::viewer::SHADERS,
+                extensions: civ3_ui::viewer::extensions(),
+                settings_path: civ3_ui::viewer::settings_path(),
+                default_settings: Some(civ3_ui::viewer::default_settings()),
+                pipeline_cache_path: civ3_ui::viewer::pipeline_cache_path(),
+                initial_atlas_reserve: civ3_ui::viewer::INITIAL_ATLAS_RESERVE,
+                startup_transfer_budget: civ3_ui::viewer::STARTUP_TRANSFER_BUDGET,
+                startup_ready_file: civ3_ui::viewer::startup_ready_file(),
+                launcher_scale: civ3_ui::viewer::launcher_scale(),
+                title: "Civ III (native renderer)".into(),
+                native_thread_init: Some(wine_unixlib::unix::block_native_signals),
+                size: (1024, 768),
+                fullscreen,
+                // (As `civ3_bridge::scene_map::OVERHANG`: tall art above and
+                // below, units' frames and an army's banner to the sides.)
+                overhang: (128, 128, 128, 128),
+                // (The game's folder, where civ3-bridge.log is: the launcher
+                // starts the game there.)
+                recording_dir: civ3_ui::viewer::recording_dir(std::env::current_dir().ok()),
+                ..Default::default()
+            };
+            if let Err(e) = start_viewer(config, assets.clone(), display, QuitWhenStopped(quit)) {
+                log::error!("civ3r-native: starting the viewer: {e}");
+                render_errors::report(render_errors::Kind::Viewer, "starting it", format_args!("{e}"));
+                return Err(STATUS_UNSUCCESSFUL);
+            }
+            let _ = VIEWER.set(Viewer { driver, assets });
+            log::info!("civ3r-native: viewer started (overlapped startup)");
+            Ok(())
+        }) {
+            return status;
+        }
+        match compile_later(a) {
+            Ok(()) => STATUS_SUCCESS,
             Err(e) => {
-                log::error!("civ3r-native: assets: {e}");
-                render_errors::report(e.1, &art_context(&a, &e.2), format_args!("the first art ({generation}): {e}"));
-                return STATUS_UNSUCCESSFUL;
+                log::error!("civ3r-native: starting the art thread: {e}");
+                render_errors::report(render_errors::Kind::ArtHandOver, "the art thread", format_args!("starting it: {e}"));
+                STATUS_UNSUCCESSFUL
             }
-        };
-        let (driver, display) = scene::connect();
-        let quit = display.input_sender();
-        let assets = tile_viewer::Assets::new(compiled.clone());
-        assets.set(compiled, generation);
-        let config = tile_viewer::ViewerConfig {
-            shaders: civ3_ui::viewer::SHADERS,
-            extensions: civ3_ui::viewer::extensions(),
-            settings_path: civ3_ui::viewer::settings_path(),
-            startup_ready_file: civ3_ui::viewer::startup_ready_file(),
-            launcher_scale: civ3_ui::viewer::launcher_scale(),
-            title: "Civ III (native renderer)".into(),
-            native_thread_init: Some(wine_unixlib::unix::block_native_signals),
-            size: (1024, 768),
-            fullscreen: args.flags & 1 != 0,
-            // (As `civ3_bridge::scene_map::OVERHANG`: tall art above and
-            // below, units' frames and an army's banner to the sides.)
-            overhang: (128, 128, 128, 128),
-            // (The game's folder, where civ3-bridge.log is: the launcher
-            // starts the game there.)
-            recording_dir: civ3_ui::viewer::recording_dir(std::env::current_dir().ok()),
-            ..Default::default()
-        };
-        let a = assets.clone();
-        let started = start_viewer(config, a, display, QuitWhenStopped(quit));
-        if let Err(e) = started {
-            log::error!("civ3r-native: starting the viewer: {e}");
-            render_errors::report(render_errors::Kind::Viewer, "starting it", format_args!("{e}"));
-            return STATUS_UNSUCCESSFUL;
         }
-        log::info!("civ3r-native: viewer started");
-        if VIEWER.set(Viewer { driver, assets }).is_err() {
-            // (Only with concurrent first calls; the first viewer stays.)
-            log::warn!("civ3r-native: a second viewer was started");
-        }
-        STATUS_SUCCESS
     }
 
     /// Tells the driver the viewer is gone when dropped, however it ends,
@@ -773,23 +992,22 @@ mod unix_side {
     }
 
     static AUDIO: OnceLock<civ3_audio::output::AudioRuntime> = OnceLock::new();
+    static AUDIO_INIT: InitLatch = InitLatch::new();
 
     fn audio_runtime() -> Option<&'static civ3_audio::output::AudioRuntime> {
-        if let Some(rt) = AUDIO.get() {
-            return Some(rt);
-        }
-        match civ3_audio::output::AudioRuntime::start(|name, f| {
-            wine_unixlib::unix::spawn_native(name, f).map(drop)
-        }) {
-            Ok(rt) => {
+        AUDIO_INIT
+            .ensure(|| -> Result<(), ()> {
+                let rt = civ3_audio::output::AudioRuntime::start(|name, f| {
+                    wine_unixlib::unix::spawn_native(name, f).map(drop)
+                })
+                .map_err(|e| {
+                    log::error!("civ3r-native: starting native audio thread: {e}");
+                })?;
                 let _ = AUDIO.set(rt);
-                AUDIO.get()
-            }
-            Err(e) => {
-                log::error!("civ3r-native: starting native audio thread: {e}");
-                None
-            }
-        }
+                Ok(())
+            })
+            .ok()?;
+        AUDIO.get()
     }
 
     pub fn audio(args: &mut AudioCall) -> Status {
@@ -815,40 +1033,282 @@ mod unix_side {
         STATUS_SUCCESS
     }
 
-    static STEAM_PENDING: LazyLock<std::sync::Mutex<Option<Vec<u8>>>> =
-        LazyLock::new(|| std::sync::Mutex::new(None));
+    #[derive(Clone)]
+    struct SteamPending {
+        req: Vec<u8>,
+        resp: Vec<u8>,
+    }
 
-    pub fn steam(args: &mut SteamCall) -> Status {
-        log_init();
-        let resp_bytes = {
-            let mut guard = STEAM_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending) = guard.take() {
-                pending
-            } else {
-                drop(guard);
-                let Ok(bytes) = wine_unixlib::unix::read(args.req) else {
-                    return STATUS_INVALID_PARAMETER;
-                };
-                let Some(resp) = civ3_steam::native::dispatch_wire(&bytes) else {
-                    return STATUS_INVALID_PARAMETER;
-                };
-                resp
-            }
+    static STEAM_PENDING: Latest<SteamPending> = Latest::new();
+
+    fn handle_steam_call(
+        pending_slot: &Latest<SteamPending>,
+        req_bytes: Vec<u8>,
+        resp_cap: usize,
+        resp_len_out: &mut u32,
+        dispatch: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+        write_resp: impl FnOnce(&[u8]) -> Result<(), ()>,
+    ) -> Status {
+        let resp_bytes = match pending_slot.take() {
+            Some(pending) if pending.req == req_bytes => Arc::unwrap_or_clone(pending).resp,
+            _ => match dispatch(&req_bytes) {
+                Some(resp) => resp,
+                None => return STATUS_INVALID_PARAMETER,
+            },
         };
-        args.resp_len = resp_bytes.len() as u32;
-        if resp_bytes.len() > args.resp.len as usize {
-            if let Ok(mut guard) = STEAM_PENDING.lock() {
-                *guard = Some(resp_bytes);
-            }
+        *resp_len_out = resp_bytes.len() as u32;
+        if resp_bytes.len() > MAX_STEAM_RESP_BYTES {
+            log::warn!(
+                "civ3r-native: dropping oversize Steam response ({} bytes > {} limit)",
+                resp_bytes.len(),
+                MAX_STEAM_RESP_BYTES
+            );
+            return STATUS_UNSUCCESSFUL;
+        }
+        if resp_bytes.len() > resp_cap {
+            pending_slot.publish(SteamPending { req: req_bytes, resp: resp_bytes });
             return STATUS_BUFFER_TOO_SMALL;
         }
-        if wine_unixlib::unix::write(args.resp, &resp_bytes).is_err() {
-            if let Ok(mut guard) = STEAM_PENDING.lock() {
-                *guard = Some(resp_bytes);
-            }
+        if write_resp(&resp_bytes).is_err() {
+            // Never retain failed writes in `STEAM_PENDING`: the caller aborts
+            // immediately on `STATUS_INVALID_PARAMETER`, so keeping bytes would
+            // poison subsequent Steam calls.
             return STATUS_INVALID_PARAMETER;
         }
         STATUS_SUCCESS
+    }
+
+    pub fn steam(args: &mut SteamCall) -> Status {
+        log_init();
+        let Ok(req_bytes) = wine_unixlib::unix::read(args.req) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let resp_cap = args.resp.len as usize;
+        let resp_buf = args.resp;
+        handle_steam_call(
+            &STEAM_PENDING,
+            req_bytes,
+            resp_cap,
+            &mut args.resp_len,
+            civ3_steam::native::dispatch_wire,
+            |bytes| wine_unixlib::unix::write(resp_buf, bytes).map_err(|_| ()),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn steam_pending_clears_on_write_failure_oversize_and_request_mismatch() {
+            let slot = Latest::new();
+            let mut resp_len = 0u32;
+            let mut calls = 0u32;
+
+            // 1. Buffer too small caches response; matching retry avoids re-dispatch.
+            let st = handle_steam_call(
+                &slot,
+                b"req-a".to_vec(),
+                2,
+                &mut resp_len,
+                |_| {
+                    calls += 1;
+                    Some(b"hello".to_vec())
+                },
+                |_| Ok(()),
+            );
+            assert_eq!(st, STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(resp_len, 5);
+            assert_eq!(calls, 1);
+
+            let mut received = Vec::new();
+            let st = handle_steam_call(
+                &slot,
+                b"req-a".to_vec(),
+                16,
+                &mut resp_len,
+                |_| {
+                    calls += 1;
+                    Some(b"should-not-run".to_vec())
+                },
+                |b| {
+                    received = b.to_vec();
+                    Ok(())
+                },
+            );
+            assert_eq!(st, STATUS_SUCCESS);
+            assert_eq!(calls, 1);
+            assert_eq!(received, b"hello");
+
+            // 2. Write failure must NOT retain stale bytes in `slot`.
+            let st = handle_steam_call(
+                &slot,
+                b"req-b".to_vec(),
+                16,
+                &mut resp_len,
+                |_| {
+                    calls += 1;
+                    Some(b"stale".to_vec())
+                },
+                |_| Err(()),
+            );
+            assert_eq!(st, STATUS_INVALID_PARAMETER);
+            assert!(slot.load().is_none());
+
+            let st = handle_steam_call(
+                &slot,
+                b"req-c".to_vec(),
+                16,
+                &mut resp_len,
+                |_| {
+                    calls += 1;
+                    Some(b"fresh".to_vec())
+                },
+                |b| {
+                    received = b.to_vec();
+                    Ok(())
+                },
+            );
+            assert_eq!(st, STATUS_SUCCESS);
+            assert_eq!(received, b"fresh");
+
+            // 3. Response > 4 MiB must NOT poison `slot`.
+            let st = handle_steam_call(
+                &slot,
+                b"req-big".to_vec(),
+                16,
+                &mut resp_len,
+                |_| Some(vec![0u8; MAX_STEAM_RESP_BYTES + 1]),
+                |_| Ok(()),
+            );
+            assert_eq!(st, STATUS_UNSUCCESSFUL);
+            assert!(slot.load().is_none());
+
+            // 4. Abandoned retry followed by a different request discards stale entry.
+            let st = handle_steam_call(
+                &slot,
+                b"req-old".to_vec(),
+                2,
+                &mut resp_len,
+                |_| Some(b"old-resp".to_vec()),
+                |_| Ok(()),
+            );
+            assert_eq!(st, STATUS_BUFFER_TOO_SMALL);
+            let st = handle_steam_call(
+                &slot,
+                b"req-new".to_vec(),
+                16,
+                &mut resp_len,
+                |_| Some(b"new-resp".to_vec()),
+                |b| {
+                    received = b.to_vec();
+                    Ok(())
+                },
+            );
+            assert_eq!(st, STATUS_SUCCESS);
+            assert_eq!(received, b"new-resp");
+        }
+
+        #[test]
+        fn init_latch_retries_after_failure_and_runs_once_after_success() {
+            let latch = InitLatch::new();
+            let mut attempts = 0;
+            assert!(latch
+                .ensure(|| {
+                    attempts += 1;
+                    Err::<(), &str>("transient")
+                })
+                .is_err());
+            assert_eq!(attempts, 1);
+            assert!(latch
+                .ensure(|| {
+                    attempts += 1;
+                    Ok::<(), &str>(())
+                })
+                .is_ok());
+            assert_eq!(attempts, 2);
+            assert!(latch
+                .ensure(|| {
+                    attempts += 1;
+                    Ok::<(), &str>(())
+                })
+                .is_ok());
+            assert_eq!(attempts, 2);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn unix_path_ignores_empty_wineprefix_and_resolves_case_insensitively() {
+            let dir = std::env::temp_dir().join(format!("civ3r-native-paths-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let real_conquests = dir.join("MyGame").join("Conquests");
+            std::fs::create_dir_all(&real_conquests).unwrap();
+
+            // Empty WINEPREFIX="" falls back to HOME/.wine instead of relative dosdevices/.
+            let p = unix_path_with(
+                r"C:\Games\Civ3",
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/tester")),
+            );
+            assert_eq!(p, PathBuf::from("/home/tester/.wine/dosdevices/c:/Games/Civ3"));
+
+            // Case-insensitive Wine Z: drive resolution on Linux.
+            let prefix = dir.join("prefix");
+            std::fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+            std::os::unix::fs::symlink("/", prefix.join("dosdevices/z:")).unwrap();
+            let upper_target = format!(
+                "Z:{}\\MYGAME\\conquests",
+                dir.to_string_lossy().replace('/', "\\")
+            );
+            let resolved = unix_path_with(&upper_target, Some(prefix.as_os_str()), None);
+            assert_eq!(resolved, std::fs::canonicalize(&real_conquests).unwrap());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn atlas_cache_roundtrips_and_invalidates_on_description_change() {
+            let dir = std::env::temp_dir().join(format!("civ3r-native-cache-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let desc1 = r#"
+[grid]
+layout = "orthogonal"
+step = [8, 8]
+[images.dot]
+source = "solid:255,0,0,255:8x8"
+[sheets.dot]
+image = "dot"
+cell = [8, 8]
+"#;
+            let a1 = scene::wire::Assets {
+                generation: 1,
+                description: desc1.into(),
+                ..Default::default()
+            };
+            let (c1, _, hit1) = compile_with_cache_dir(&a1, vec![], 256, Some(dir.clone()), &|| false)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(!hit1);
+            let (c2, _, hit2) = compile_with_cache_dir(&a1, vec![], 256, Some(dir.clone()), &|| false)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(hit2);
+            assert_eq!(c1.sprite_names, c2.sprite_names);
+            assert_eq!(c1.atlas.sprites, c2.atlas.sprites);
+
+            // Changed description produces a cache miss and compiles the new pixels.
+            let desc2 = desc1.replace("255,0,0,255", "0,255,0,255");
+            let a2 = scene::wire::Assets {
+                generation: 2,
+                description: desc2,
+                ..Default::default()
+            };
+            let (_, _, hit3) = compile_with_cache_dir(&a2, vec![], 256, Some(dir.clone()), &|| false)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert!(!hit3);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use civ3_assets::GameFiles;
-use civ3_assets::fonts::{FontStyle, GlyphFont};
+use civ3_assets::fonts::{FontMetrics, FontStyle};
 use civ3_sys::city_label::NEVER;
 
 use crate::text::TextRun;
@@ -156,7 +156,7 @@ pub trait Env {
 /// for drawing), palettes and icons. `F`: the files, owned (`Box`) or borrowed.
 pub struct FileEnv<F: std::ops::Deref<Target = GameFiles>> {
     files: F,
-    fonts: HashMap<FontStyle, Option<GlyphFont>>,
+    fonts: HashMap<FontStyle, Option<FontMetrics>>,
     colors: HashMap<i32, [u8; 3]>,
     widths: HashMap<(String, [i32; 4]), i32>,
 }
@@ -170,7 +170,7 @@ impl<F: std::ops::Deref<Target = GameFiles>> FileEnv<F> {
 impl<F: std::ops::Deref<Target = GameFiles>> Env for FileEnv<F> {
     fn text_width(&mut self, font: &FontStyle, text: &str) -> i32 {
         let files = &*self.files;
-        let loaded = self.fonts.entry(font.clone()).or_insert_with(|| civ3_assets::fonts::load(files, font, WHITE).inspect_err(|e| {
+        let loaded = self.fonts.entry(font.clone()).or_insert_with(|| civ3_assets::fonts::load_metrics(files, font).inspect_err(|e| {
             log::warn!("font {font:?}: {e}");
             render_errors::report(render_errors::Kind::MissingFont, "city label font", format_args!("{font:?}: {e}"));
         }).ok());
@@ -182,9 +182,13 @@ impl<F: std::ops::Deref<Target = GameFiles>> Env for FileEnv<F> {
     fn table_color(&mut self, table: i32) -> [u8; 3] {
         let files = &*self.files;
         *self.colors.entry(table).or_insert_with(|| {
-            let image = files.read(&format!("Art/Units/Palettes/ntp{table:02}.pcx")).ok().and_then(|b| civ3_assets::pcx::decode(&b).ok());
-            image.map_or([0; 3], |i| {
-                let c = i.palette.get(68);
+            let palette = files
+                .resolve(&format!("Art/Units/Palettes/ntp{table:02}.pcx"))
+                .ok()
+                .and_then(|p| std::fs::File::open(p).ok())
+                .and_then(|mut f| civ3_assets::pcx::read_palette_reader(&mut f).ok());
+            palette.map_or([0; 3], |p| {
+                let c = p.get(68);
                 [c.0, c.1, c.2]
             })
         })

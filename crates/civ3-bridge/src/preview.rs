@@ -336,6 +336,7 @@ pub struct Selected {
 static SELECTED: handoff::Latest<Selected> = handoff::Latest::new();
 
 /// The next selection after the latest, of `file`, loaded now.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn select(file: Option<String>) -> Selected {
     let number = SELECTED.load().map_or(0, |s| s.number) + 1;
     let s = Selected { number, file, at: Some(std::time::Instant::now()) };

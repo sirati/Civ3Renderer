@@ -50,10 +50,14 @@ impl Rec<'_> {
         self.0.get(at).copied().unwrap_or(0)
     }
     fn i16(self, at: usize) -> i16 {
-        self.0.get(at..at + 2).map_or(0, |b| i16::from_le_bytes([b[0], b[1]]))
+        at.checked_add(2)
+            .and_then(|end| self.0.get(at..end))
+            .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]))
     }
     fn i32(self, at: usize) -> i32 {
-        self.0.get(at..at + 4).map_or(0, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        at.checked_add(4)
+            .and_then(|end| self.0.get(at..end))
+            .map_or(0, |b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     fn u32(self, at: usize) -> u32 {
         self.i32(at) as u32
@@ -61,7 +65,8 @@ impl Rec<'_> {
     /// A zero-terminated string in a field of `len` bytes (Windows-1252,
     /// read as Latin-1).
     fn text(self, at: usize, len: usize) -> String {
-        let bytes = self.0.get(at..(at + len).min(self.0.len())).unwrap_or_default();
+        let end = at.saturating_add(len).min(self.0.len());
+        let bytes = self.0.get(at..end).unwrap_or_default();
         bytes.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect()
     }
 }
@@ -206,7 +211,8 @@ impl Map {
         if x < 0 || y < 0 || x >= self.width || y >= self.height || (x + y) % 2 != 0 {
             return None;
         }
-        self.tiles.get(((y * self.width + x) / 2) as usize)
+        let idx = y.checked_mul(self.width)?.checked_add(x)? / 2;
+        self.tiles.get(usize::try_from(idx).ok()?)
     }
 }
 
@@ -302,9 +308,13 @@ impl Biq {
             return Err(BiqError::NotBiq(data.iter().take(8).copied().collect()));
         }
         let mut sections = Vec::new();
-        let mut at = 4;
-        let int = |at: usize| data.get(at..at + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        while at + 8 <= data.len() {
+        let mut at = 4usize;
+        let int = |at: usize| {
+            at.checked_add(4)
+                .and_then(|end| data.get(at..end))
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        while at.checked_add(8).is_some_and(|end| end <= data.len()) {
             let name: [u8; 4] = data[at..at + 4].try_into().expect("4 bytes");
             let section = String::from_utf8_lossy(&name).into_owned();
             let bad = |at: usize, what| BiqError::Bad { section: section.clone(), at, what };
@@ -319,22 +329,37 @@ impl Biq {
                 // 256-byte name and its relations to the others.
                 for _ in 0..count {
                     let n = int(at).ok_or_else(|| bad(at, "truncated"))?;
+                    if n < 0 {
+                        return Err(bad(at, "bad flavour count"));
+                    }
                     at += 4;
-                    for _ in 0..n.clamp(0, 1024) {
-                        let relations = int(at + 260).ok_or_else(|| bad(at, "truncated"))?;
-                        let len = 264 + 4 * relations.clamp(0, 1024) as usize;
-                        records.push(at..at + len);
-                        at += len;
+                    for _ in 0..n.min(1024) {
+                        let rel_at = at.checked_add(260).ok_or_else(|| bad(at, "truncated"))?;
+                        let relations = int(rel_at).ok_or_else(|| bad(at, "truncated"))?;
+                        if relations < 0 {
+                            return Err(bad(at, "bad flavour relations"));
+                        }
+                        let len = 264usize
+                            .checked_add(4usize.saturating_mul(relations.min(1024) as usize))
+                            .ok_or_else(|| bad(at, "record past the end"))?;
+                        let end = at.checked_add(len).ok_or_else(|| bad(at, "record past the end"))?;
+                        if end > data.len() {
+                            return Err(bad(at, "record past the end"));
+                        }
+                        records.push(at..end);
+                        at = end;
                     }
                 }
             } else {
                 for _ in 0..count {
                     let len = int(at).filter(|&l| l >= 0).ok_or_else(|| bad(at, "bad record length"))? as usize;
-                    if at + 4 + len > data.len() {
+                    let start = at.checked_add(4).ok_or_else(|| bad(at, "record past the end"))?;
+                    let end = start.checked_add(len).ok_or_else(|| bad(at, "record past the end"))?;
+                    if end > data.len() {
                         return Err(bad(at, "record past the end"));
                     }
-                    records.push(at + 4..at + 4 + len);
-                    at += 4 + len;
+                    records.push(start..end);
+                    at = end;
                 }
             }
             sections.push(Section { name, records });
@@ -402,7 +427,8 @@ impl Biq {
         let (height, width) = (wmap.i32(at + 4), wmap.i32(at + 24));
         let (seed, flags) = (wmap.i32(at + 156), wmap.u32(at + 160));
         let tiles: Vec<Tile> = self.recs("TILE").into_iter().map(Tile::read).collect();
-        if width <= 0 || height <= 0 || tiles.len() != (width * height / 2) as usize {
+        let expected_tiles = width.checked_mul(height).and_then(|wh| usize::try_from(wh / 2).ok());
+        if width <= 0 || height <= 0 || expected_tiles != Some(tiles.len()) {
             return None;
         }
         let cities = self
@@ -562,5 +588,25 @@ mod tests {
         let mut cut = file(&[("TILE", vec![vec![0; 45]])]);
         cut.truncate(cut.len() - 1);
         assert!(matches!(Biq::read(&cut), Err(BiqError::Bad { .. })));
+    }
+
+    #[test]
+    fn rejects_truncated_flav_section_without_panicking() {
+        // FLAV section with 1 group, 1 flavour, claiming 10 relations (40 bytes)
+        // but ending immediately after the relations count (no relation data).
+        let mut data = b"BICX".to_vec();
+        data.extend_from_slice(b"FLAV");
+        data.extend_from_slice(&1i32.to_le_bytes()); // 1 group
+        data.extend_from_slice(&1i32.to_le_bytes()); // 1 flavour in group
+        data.extend_from_slice(&vec![0u8; 260]); // 4-byte unknown + 256-byte name
+        data.extend_from_slice(&10i32.to_le_bytes()); // 10 relations -> needs 40 more bytes
+        assert!(matches!(Biq::read(&data), Err(BiqError::Bad { ref section, .. }) if section == "FLAV"));
+
+        // Complete the 40 relation bytes -> now parses and records("FLAV") succeeds cleanly.
+        data.extend_from_slice(&vec![0u8; 40]);
+        let biq = Biq::read(&data).unwrap();
+        let recs = biq.records("FLAV").unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].len(), 264 + 40);
     }
 }

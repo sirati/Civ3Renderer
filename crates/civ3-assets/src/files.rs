@@ -6,13 +6,53 @@
 //! a case-sensitive file system every component is matched case-insensitively.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use handoff::Latest;
 
-/// A directory's entries: lowercased name and path.
-type Listing = Arc<Vec<(String, PathBuf)>>;
+/// A directory's entries indexed by lowercased name for O(1) lookup, plus an
+/// exact-name table populated only when two entries in the same directory
+/// collide case-insensitively.
+#[derive(Default)]
+struct DirListing {
+    by_lower: HashMap<String, PathBuf>,
+    exact_collisions: HashMap<OsString, PathBuf>,
+}
+
+impl DirListing {
+    fn from_entries(entries: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut by_lower: HashMap<String, PathBuf> = HashMap::new();
+        let mut exact_collisions: HashMap<OsString, PathBuf> = HashMap::new();
+        for path in entries {
+            let Some(name) = path.file_name() else { continue };
+            let lower = name.to_string_lossy().to_lowercase();
+            if let Some(prev) = by_lower.get(&lower) {
+                if let Some(prev_name) = prev.file_name() {
+                    exact_collisions.entry(prev_name.to_os_string()).or_insert_with(|| prev.clone());
+                }
+                exact_collisions.entry(name.to_os_string()).or_insert_with(|| path.clone());
+            } else {
+                by_lower.insert(lower, path);
+            }
+        }
+        Self { by_lower, exact_collisions }
+    }
+
+    fn get(&self, name: &str) -> Option<PathBuf> {
+        if !self.exact_collisions.is_empty() {
+            if let Some(path) = self.exact_collisions.get(OsStr::new(name)) {
+                return Some(path.clone());
+            }
+        }
+        let lower = name.to_lowercase();
+        self.by_lower.get(&lower).cloned()
+    }
+}
+
+/// A directory's cached entries.
+type Listing = Arc<DirListing>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
@@ -60,6 +100,9 @@ impl GameFiles {
     /// Resolves a game-relative path (`/` or `\` separated, any case).
     pub fn resolve(&self, rel: &str) -> Result<PathBuf, FileError> {
         let parts: Vec<&str> = rel.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            return Err(FileError::NotFound(rel.to_owned()));
+        }
         'roots: for root in &self.roots {
             let mut dir = root.clone();
             for part in &parts {
@@ -87,13 +130,7 @@ impl GameFiles {
         if name == "." || name == ".." {
             return Some(dir.join(name));
         }
-        let entries = self.listing(dir);
-        let exact = std::ffi::OsStr::new(name);
-        if let Some((_, path)) = entries.iter().find(|(_, p)| p.file_name() == Some(exact)) {
-            return Some(path.clone());
-        }
-        let lower = name.to_lowercase();
-        entries.iter().find(|(n, _)| *n == lower).map(|(_, p)| p.clone())
+        self.listing(dir).get(name)
     }
 
     fn listing(&self, dir: &Path) -> Listing {
@@ -101,14 +138,9 @@ impl GameFiles {
         cached.unwrap_or_else(|| {
             // Two threads missing at once both list the directory; the
             // first listing stored is kept.
-            let listing: Listing = Arc::new(
-                std::fs::read_dir(dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| (e.file_name().to_string_lossy().to_lowercase(), e.path()))
-                    .collect(),
-            );
+            let listing: Listing = Arc::new(DirListing::from_entries(
+                std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()),
+            ));
             self.dir_cache.update(|old| {
                 let mut map = old.cloned().unwrap_or_default();
                 map.entry(dir.to_owned()).or_insert_with(|| listing.clone());
@@ -119,13 +151,21 @@ impl GameFiles {
     }
 }
 
-/// The whole file at `path`, like `std::fs::read` but without its
-/// `metadata()` size hint (under Wine, a volume query through mountmgr).
+/// The whole file at `path`. Uses `std::fs::read` on native Unix; under
+/// Windows/Wine avoids the `metadata()` size hint (a volume query through
+/// mountmgr).
 pub fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(u64::MAX).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    #[cfg(not(windows))]
+    {
+        std::fs::read(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(u64::MAX).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
@@ -153,7 +193,10 @@ mod tests {
         assert_eq!(files.roots(), &[PathBuf::from("base")]);
         assert_eq!(scenario.roots(), &[PathBuf::from("scenario"), PathBuf::from("base")]);
         assert!(Arc::ptr_eq(&files.dir_cache, &scenario.dir_cache));
-        files.dir_cache.publish(HashMap::from([(PathBuf::from("base"), Arc::new(vec![("art".into(), PathBuf::from("base/Art"))]))]));
+        files.dir_cache.publish(HashMap::from([(
+            PathBuf::from("base"),
+            Arc::new(DirListing::from_entries([PathBuf::from("base/Art")])),
+        )]));
         assert_eq!(scenario.child(Path::new("base"), "ART"), Some(PathBuf::from("base/Art")));
     }
 
@@ -170,6 +213,9 @@ mod tests {
         assert_eq!(files.read(r"art\terrain\xtgc.PCX").unwrap(), b"conquests");
         assert_eq!(files.read("Art/Terrain/Only_Base.pcx").unwrap(), b"only");
         assert!(files.read("Art/nope.pcx").is_err());
+        assert!(matches!(files.resolve(""), Err(FileError::NotFound(_))));
+        assert!(matches!(files.resolve("/"), Err(FileError::NotFound(_))));
+        assert!(matches!(files.resolve(r"\\"), Err(FileError::NotFound(_))));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

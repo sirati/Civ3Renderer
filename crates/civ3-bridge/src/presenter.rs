@@ -86,9 +86,26 @@ pub fn push(updates: Vec<Update>) -> bool {
 }
 
 impl Presenter {
+    /// A viewer window on a thread of this process, starting immediately with
+    /// an empty placeholder atlas so GPU device and shader init overlap with
+    /// initial asset compilation.
+    pub fn in_process_pending(config: tile_viewer::ViewerConfig) -> std::io::Result<Presenter> {
+        let assets = tile_viewer::Assets::pending();
+        Self::spawn_in_process(config, assets, 0, Tables::default())
+    }
+
     /// A viewer window on a thread of this process.
     pub fn in_process(config: tile_viewer::ViewerConfig, compiled: Arc<Compiled>) -> std::io::Result<Presenter> {
         let assets = tile_viewer::Assets::new(compiled);
+        Self::spawn_in_process(config, assets, 1, Tables::adopted(1))
+    }
+
+    fn spawn_in_process(
+        config: tile_viewer::ViewerConfig,
+        assets: tile_viewer::Assets,
+        generation: u64,
+        tables: Tables,
+    ) -> std::io::Result<Presenter> {
         let (driver, display) = scene::connect();
         let _ = PUSH.set(Push::InProcess(driver.pusher()));
         let a = assets.clone();
@@ -113,7 +130,17 @@ impl Presenter {
             // The drop guard also covers initialization errors and unwinding
             // before the viewer's normal close handler exists.
         })?;
-        Ok(Presenter { sink: Sink::InProcess { assets, driver }, sent: Scene::default(), generation: 1, prepared: 1, announced: 1, tables: Tables::adopted(1), sent_patches: Default::default(), reserve: 0, stats: PublishStats::default() })
+        Ok(Presenter { sink: Sink::InProcess { assets, driver }, sent: Scene::default(), generation, prepared: generation, announced: generation, tables, sent_patches: Default::default(), reserve: 0, stats: PublishStats::default() })
+    }
+
+    /// Waits up to `timeout` for the in-process viewer's GPU adapter to report
+    /// `max_texture_dimension_2d`, avoiding a duplicate `wgpu::Instance` probe.
+    pub fn wait_max_texture(&self, timeout: std::time::Duration) -> Option<u32> {
+        match &self.sink {
+            Sink::InProcess { assets, .. } => assets.wait_max_texture_dimension(timeout),
+            Sink::Native(n) => n.max_texture(),
+            Sink::External(client) => client.max_texture(),
+        }
     }
 
     /// The native Linux viewer (only in a Wine process with
@@ -271,17 +298,26 @@ impl Presenter {
     }
 
     /// Whether every art request sent so far has reached the drawable GPU
-    /// atlas. Background preload starts only then, bounding its backlog to
-    /// one chunk even when compilation is much faster than uploading.
+    /// atlas.
     pub fn preload_ready(&mut self) -> bool {
+        self.preload_pipeline_ready(0)
+    }
+
+    /// Whether at most `max_in_flight` art generations are still ahead of the
+    /// GPU upload watermark (allowing 1-chunk CPU/GPU pipelining during
+    /// background preload once the initial atlas has uploaded).
+    pub fn preload_pipeline_ready(&mut self, max_in_flight: u64) -> bool {
         let uploaded = match &mut self.sink {
             Sink::InProcess { assets, .. } => assets.uploaded_generation(),
             Sink::Native(n) => n.uploaded_generation(),
             Sink::External(client) => client.uploaded_generation(),
         };
+        if uploaded == 0 && max_in_flight > 0 {
+            return false;
+        }
         // Suppressed additions to abandoned tables never reach the renderer.
         // An in-process renderer receives art only when it is adopted.
-        uploaded >= self.announced.max(self.generation)
+        self.announced.max(self.generation).saturating_sub(uploaded) <= max_in_flight
     }
 
     /// Makes the renderer's scene `scene`, sending only what changed.

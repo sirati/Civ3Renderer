@@ -103,7 +103,7 @@ impl ArtJob {
         let built = match &self.work {
             Work::Whole(text) => {
                 let stop = self.stop.clone();
-                let built = crate::assets::compile_growing(text, self.files, self.pixels, self.max_page, &|| stop.as_ref().is_some_and(ArtStop::superseded));
+                let built = crate::assets::compile_growing_cached(text, self.files, self.pixels, self.max_page, &|| stop.as_ref().is_some_and(ArtStop::superseded));
                 // The last load or atlas packing may finish after the art
                 // folders changed, without another loader call to stop it.
                 let built = if self.stop.as_ref().is_some_and(ArtStop::superseded) {
@@ -165,7 +165,10 @@ impl ArtThread {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                if done_tx.send(job.run(&mut state)).is_err() {
+                let done = job.run(&mut state);
+                let sent = done_tx.send(done).is_ok();
+                crate::presenter::WAKE.ring();
+                if !sent {
                     break;
                 }
             }

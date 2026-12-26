@@ -2,13 +2,16 @@
 //! game's `jgl.dll` (ClearType: each colour channel with its own coverage),
 //! measured per channel (`gdi_text::Glyph`).
 //!
-//! In a Windows process the glyphs are measured on the spot with
-//! `gdi-text`. Elsewhere, and wherever `$CIV3R_FONT_CACHE` is set (Wine,
-//! whose GDI draws text its own way), they come from sheets `font-sheet`
+//! In a Windows process (including `WineWoW64onWindows` when no explicit
+//! `$CIV3R_FONT_CACHE` is set) the glyphs are measured on the spot with
+//! `gdi-text`. Elsewhere, and wherever `$CIV3R_FONT_CACHE` is set (Linux/macOS
+//! Wine, whose GDI draws text its own way), they come from sheets `font-sheet`
 //! made on Windows beforehand (`tools/gen-civ3-fonts`), in
 //! `$CIV3R_FONT_CACHE` (default `~/.cache/civ3r/fonts`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use tile_render::RgbaImage;
 
@@ -37,6 +40,29 @@ pub struct GlyphFont {
     pub glyphs: BTreeMap<char, Glyph>,
 }
 
+/// Per-glyph layout metrics without decoded pixel data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphMetrics {
+    pub left: i32,
+    pub advance: i32,
+    pub extent: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Top-left cell origin in the single-frame `font-sheet:` image.
+    pub sheet_x: u32,
+    pub sheet_y: u32,
+}
+
+/// Font layout metrics without decoded pixel data (see [`load_metrics`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontMetrics {
+    pub ascent: i32,
+    pub underline: (i32, i32),
+    /// Dimensions of the single-frame `font-sheet:` image.
+    pub sheet_size: (u32, u32),
+    pub glyphs: BTreeMap<char, GlyphMetrics>,
+}
+
 /// The game's byte-valued glyph keys. Windows-1252 bytes retain their
 /// numeric values in the trace, cache metrics and atlas names, including
 /// the punctuation in 0x80..=0x9f. The original 191-frame order stays a
@@ -49,6 +75,7 @@ pub fn charset() -> impl Iterator<Item = char> {
 pub use gdi_text::windows_1252_char as outline_char;
 
 /// A `w × h` glyph from its pixels (row-major RGBA).
+#[cfg(any(windows, test))]
 fn image(pixels: Vec<[u8; 4]>, w: u32, h: u32) -> RgbaImage {
     RgbaImage::from_fn(w.max(1), h.max(1), |x, y| if x < w { pixels[(y * w + x) as usize] } else { [0; 4] })
 }
@@ -79,18 +106,73 @@ pub fn nearest_height(available: &[i32], height: i32) -> Option<i32> {
     available.iter().copied().min_by_key(|&h| ((h - height).abs(), -h))
 }
 
+#[cfg(windows)]
+fn on_wine_wow64_windows() -> bool {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(module: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *const c_void;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && !GetProcAddress(ntdll, c"__wine_windows_exit_process".as_ptr().cast()).is_null()
+    })
+}
+
+/// Pure policy deciding whether glyphs come from pre-rendered sheets or live GDI.
+///
+/// - On non-Windows hosts (Linux/macOS): always sheets.
+/// - When `$CIV3R_FONT_CACHE` is set and non-empty: always sheets.
+/// - On native Windows or `WineWoW64onWindows` (bundled WoW64 Wine on Windows
+///   where real Windows GDI is active on both 32-bit guest and 64-bit host and
+///   no Unix sheet directory is configured): use native GDI, avoiding 40
+///   spurious `MissingFont` errors per run.
+/// - Under Linux/macOS Wine: use sheets when a cache directory is configured.
+fn should_use_sheets(
+    is_windows: bool,
+    has_font_cache_env: bool,
+    under_wine: bool,
+    on_wine_wow64_windows: bool,
+    has_cache_dir: bool,
+) -> bool {
+    if !is_windows {
+        return true;
+    }
+    if has_font_cache_env {
+        return true;
+    }
+    if !under_wine || on_wine_wow64_windows {
+        return false;
+    }
+    has_cache_dir
+}
+
 /// Whether glyphs come from sheets (see [`load`]) rather than this
 /// system's GDI.
-fn from_sheets() -> bool {
+pub(crate) fn from_sheets() -> bool {
     #[cfg(windows)]
-    return std::env::var_os("CIV3R_FONT_CACHE").is_some() || gdi_text::under_wine();
+    {
+        let has_env = std::env::var_os("CIV3R_FONT_CACHE").is_some_and(|v| !v.is_empty());
+        should_use_sheets(
+            true,
+            has_env,
+            gdi_text::under_wine(),
+            on_wine_wow64_windows(),
+            cache_dir().is_some(),
+        )
+    }
     #[cfg(not(windows))]
-    true
+    {
+        should_use_sheets(false, false, false, false, true)
+    }
 }
 
 /// The heights there are sheets for in the font cache `dir` of `font`'s
 /// face and style (any height), ascending.
-fn sheet_heights(dir: Option<std::path::PathBuf>, font: &FontStyle) -> Vec<i32> {
+fn sheet_heights(dir: Option<PathBuf>, font: &FontStyle) -> Vec<i32> {
     let probe = FontStyle { height: 0, ..font.clone() };
     let stem = cache_stem(&probe);
     let (head, tail) = stem.split_once("-0").unwrap_or((&stem, ""));
@@ -112,22 +194,23 @@ fn sheet_heights(dir: Option<std::path::PathBuf>, font: &FontStyle) -> Vec<i32> 
 /// drawn from the face's outlines, so only the game's own sizes are needed.
 pub fn available_height(font: &FontStyle) -> i32 {
     use handoff::Latest;
-    use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::collections::HashSet;
     let wanted = font.height.abs().max(1);
     if !from_sheets() {
         return wanted;
     }
     // The sheets per face and style, listed once; the sizes reported. Both
     // grow copy-on-write: a race lists a style twice, the first kept.
-    static SHEETS: Latest<HashMap<String, Arc<Vec<i32>>>> = Latest::new();
+    static SHEETS: Latest<HashMap<(Option<PathBuf>, String), Arc<Vec<i32>>>> = Latest::new();
     static NOTED: Latest<HashSet<String>> = Latest::new();
+    let dir = cache_dir();
     let style = cache_stem(&FontStyle { height: 0, ..font.clone() });
-    let heights = SHEETS.load().and_then(|m| m.get(&style).cloned()).unwrap_or_else(|| {
-        let heights = Arc::new(sheet_heights(cache_dir(), font));
+    let cache_key = (dir.clone(), style);
+    let heights = SHEETS.load().and_then(|m| m.get(&cache_key).cloned()).unwrap_or_else(|| {
+        let heights = Arc::new(sheet_heights(dir, font));
         SHEETS.update(|old| {
             let mut map = old.cloned().unwrap_or_default();
-            map.entry(style.clone()).or_insert_with(|| heights.clone());
+            map.entry(cache_key.clone()).or_insert_with(|| heights.clone());
             Some(map)
         });
         heights
@@ -163,8 +246,7 @@ pub fn available_height(font: &FontStyle) -> i32 {
 pub fn load(files: &GameFiles, font: &FontStyle, color: [u8; 3]) -> Result<GlyphFont, String> {
     #[cfg(windows)]
     {
-        // Wine's GDI is not Windows': there the sheets measured on Windows.
-        if std::env::var_os("CIV3R_FONT_CACHE").is_some() || gdi_text::under_wine() {
+        if from_sheets() {
             return from_cache(font, color);
         }
         // The game installs its font from LSANS.TTF; make sure we have it.
@@ -203,24 +285,49 @@ pub fn cache_stem(font: &FontStyle) -> String {
     s
 }
 
-/// A font's sheet (see [`from_cache`]): its file stem, its metrics
-/// (`*.toml`), and the cell size.
-struct SheetMeta {
-    stem: std::path::PathBuf,
-    meta: toml::Table,
-    cell: (u32, u32),
+#[derive(Clone, Copy, Debug)]
+struct SheetGlyphEntry {
+    code: u32,
+    left: i32,
+    advance: i32,
+    extent: i32,
+    raw_width: u32,
 }
+
+/// Parsed `<stem>.toml` metadata cached once per font style (zero PNG decode).
+struct ParsedSheetMeta {
+    stem: PathBuf,
+    stem_name: String,
+    cell: (u32, u32),
+    first: u32,
+    ascent: i32,
+    underline: (i32, i32),
+    glyphs: BTreeMap<char, SheetGlyphEntry>,
+}
+
+/// Decoded dark & light sheet PNGs plus parsed TOML metadata, cached once per
+/// font style so painting multiple colours decodes PNGs only once.
+struct DecodedSheet {
+    meta: Arc<ParsedSheetMeta>,
+    dark: image::RgbaImage,
+    light: image::RgbaImage,
+}
+
+const MAX_SHEET_CACHE_STYLES: usize = 64;
+
+static META_CACHE: LazyLock<RwLock<HashMap<PathBuf, Arc<ParsedSheetMeta>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+static SHEET_CACHE: LazyLock<RwLock<HashMap<PathBuf, Arc<DecodedSheet>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 fn int(v: Option<&toml::Value>) -> i64 {
     v.and_then(|v| v.as_integer()).unwrap_or(0)
 }
 
-fn sheet_meta(font: &FontStyle) -> Result<SheetMeta, String> {
-    let dir = cache_dir().ok_or("no font cache directory")?;
-    let stem = dir.join(cache_stem(font));
+fn parse_sheet_meta(stem: PathBuf, stem_name: String) -> Result<ParsedSheetMeta, String> {
     let missing = |e: &dyn std::fmt::Display| format!("{}: {e} (run tools/gen-civ3-fonts)", stem.display());
     // (`read_file`: no `metadata()` size hint, a volume query under Wine.)
-    let meta = crate::files::read_file(&stem.with_extension("toml")).map_err(|e| missing(&e))?;
+    let meta = crate::files::read_file(stem.with_extension("toml")).map_err(|e| missing(&e))?;
     let meta: toml::Table = String::from_utf8(meta)
         .map_err(|e| missing(&e))?
         .parse()
@@ -230,56 +337,6 @@ fn sheet_meta(font: &FontStyle) -> Result<SheetMeta, String> {
     if meta.get("coverage").and_then(|c| c.as_str()) != Some("rgb") {
         return Err(missing(&"old sheet format"));
     }
-    Ok(SheetMeta { stem, meta, cell })
-}
-
-/// The size of each glyph image [`load`] makes of `font` (in any colour),
-/// by character; from the sheet's metrics alone where glyphs come from
-/// sheets.
-pub fn glyph_sizes(files: &GameFiles, font: &FontStyle) -> Result<BTreeMap<char, (u32, u32)>, String> {
-    if !from_sheets() {
-        // (Rasterising them is slow, and the same in every colour: once a
-        // style.)
-        // Grown copy-on-write; a race rasterises a style twice.
-        type Sizes = std::collections::HashMap<(Vec<std::path::PathBuf>, FontStyle), std::sync::Arc<BTreeMap<char, (u32, u32)>>>;
-        static MADE: handoff::Latest<Sizes> = handoff::Latest::new();
-        let key = (files.roots().to_vec(), font.clone());
-        if let Some(sizes) = MADE.load().as_ref().and_then(|m| m.get(&key)) {
-            return Ok((**sizes).clone());
-        }
-        let sizes: BTreeMap<char, (u32, u32)> = load(files, font, [0; 3])?.glyphs.into_iter().map(|(c, g)| (c, (g.image.width, g.image.height))).collect();
-        let shared = std::sync::Arc::new(sizes.clone());
-        MADE.update(|old| {
-            let mut made = old.cloned().unwrap_or_default();
-            made.insert(key.clone(), shared.clone());
-            Some(made)
-        });
-        return Ok(sizes);
-    }
-    let font = &FontStyle { height: available_height(font), ..font.clone() };
-    let SheetMeta { meta, cell: (_, ch), .. } = sheet_meta(font)?;
-    let table = meta.get("glyphs").and_then(|g| g.as_table()).ok_or("no glyphs")?;
-    Ok(table
-        .iter()
-        .filter_map(|(code, m)| {
-            let c = char::from_u32(code.parse().ok()?)?;
-            // (As `image` makes them: at least 1 × 1.)
-            Some((c, ((int(m.get("width")) as u32).max(1), ch.max(1))))
-        })
-        .collect())
-}
-
-fn from_cache(font: &FontStyle, color: [u8; 3]) -> Result<GlyphFont, String> {
-    // A size without a sheet: the nearest there is.
-    let font = &FontStyle { height: available_height(font), ..font.clone() };
-    let SheetMeta { stem, meta, cell: (cw, ch) } = sheet_meta(font)?;
-    let missing = |e: &dyn std::fmt::Display| format!("{}: {e} (run tools/gen-civ3-fonts)", stem.display());
-    let png = |path: std::path::PathBuf| -> Result<image::RgbaImage, String> {
-        let bytes = crate::files::read_file(&path).map_err(|e| missing(&e))?;
-        Ok(image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).map_err(|e| missing(&e))?.to_rgba8())
-    };
-    let sheet = png(stem.with_extension("png"))?;
-    let light_sheet = png(stem.with_file_name(format!("{}-light.png", cache_stem(font))))?;
     let first = int(meta.get("first")) as u32;
     let ascent = int(meta.get("ascent")) as i32;
     let underline = match meta.get("underline").and_then(|u| u.as_array()) {
@@ -288,32 +345,401 @@ fn from_cache(font: &FontStyle, color: [u8; 3]) -> Result<GlyphFont, String> {
     };
     let table = meta.get("glyphs").and_then(|g| g.as_table()).ok_or_else(|| missing(&"no glyphs"))?;
     let mut glyphs = BTreeMap::new();
-    for (code, m) in table {
-        let Ok(code) = code.parse::<u32>() else { continue };
+    for (code_str, m) in table {
+        let Ok(code) = code_str.parse::<u32>() else { continue };
         let Some(c) = char::from_u32(code) else { continue };
-        let i = code - first;
-        let (ox, oy) = ((i % 16) * cw, (i / 16) * ch);
-        let w = int(m.get("width")) as u32;
-        let rgb = |s: &image::RgbaImage, (x, y): (u32, u32)| { let p = s.get_pixel(ox + x, oy + y); [p[0], p[1], p[2]] };
-        let cells: Vec<(u32, u32)> = (0..ch).flat_map(|y| (0..w).map(move |x| (x, y))).collect();
-        let dark: Vec<[u8; 3]> = cells.iter().map(|&p| rgb(&sheet, p)).collect();
-        let light: Vec<[u8; 3]> = cells.iter().map(|&p| rgb(&light_sheet, p)).collect();
-        let image = image(gdi_text::paint(&dark, &light, color), w, ch);
-        // Sheets from before the text measure have no extent: the advance.
         let advance = int(m.get("advance")) as i32;
         let extent = m.get("extent").and_then(|e| e.as_integer()).map_or(advance, |e| e as i32);
-        glyphs.insert(c, Glyph { left: int(m.get("left")) as i32, advance, extent, image });
+        glyphs.insert(
+            c,
+            SheetGlyphEntry {
+                code,
+                left: int(m.get("left")) as i32,
+                advance,
+                extent,
+                raw_width: int(m.get("width")).max(0) as u32,
+            },
+        );
     }
-    Ok(GlyphFont { ascent, underline, glyphs })
+    Ok(ParsedSheetMeta { stem, stem_name, cell, first, ascent, underline, glyphs })
+}
+
+fn cached_sheet_meta(font: &FontStyle) -> Result<Arc<ParsedSheetMeta>, String> {
+    let dir = cache_dir().ok_or("no font cache directory")?;
+    let stem_name = cache_stem(font);
+    let stem = dir.join(&stem_name);
+    if let Some(hit) = META_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&stem) {
+        return Ok(Arc::clone(hit));
+    }
+    let parsed = Arc::new(parse_sheet_meta(stem.clone(), stem_name)?);
+    let mut guard = META_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    Ok(Arc::clone(guard.entry(stem).or_insert(parsed)))
+}
+
+fn cached_decoded_sheet(font: &FontStyle) -> Result<Arc<DecodedSheet>, String> {
+    let meta = cached_sheet_meta(font)?;
+    if let Some(hit) = SHEET_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(&meta.stem) {
+        return Ok(Arc::clone(hit));
+    }
+    let missing = |e: &dyn std::fmt::Display| format!("{}: {e} (run tools/gen-civ3-fonts)", meta.stem.display());
+    let png = |path: PathBuf| -> Result<image::RgbaImage, String> {
+        let bytes = crate::files::read_file(&path).map_err(|e| missing(&e))?;
+        Ok(image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).map_err(|e| missing(&e))?.to_rgba8())
+    };
+    let dark = png(meta.stem.with_extension("png"))?;
+    let light = png(meta.stem.with_file_name(format!("{}-light.png", meta.stem_name)))?;
+    let sheet = Arc::new(DecodedSheet { meta: Arc::clone(&meta), dark, light });
+    let mut guard = SHEET_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_SHEET_CACHE_STYLES && !guard.contains_key(&meta.stem) {
+        if let Some(first) = guard.keys().next().cloned() {
+            guard.remove(&first);
+        }
+    }
+    Ok(Arc::clone(guard.entry(meta.stem.clone()).or_insert(sheet)))
+}
+
+/// Paints one glyph directly from `dark` and `light` sheet PNGs into a single
+/// `RgbaImage` pixel buffer using the exact formula of [`gdi_text::paint`],
+/// avoiding per-glyph temporary `Vec` allocations.
+fn paint_glyph_direct(
+    dark: &image::RgbaImage,
+    light: &image::RgbaImage,
+    ox: u32,
+    oy: u32,
+    w: u32,
+    ch: u32,
+    color: [u8; 3],
+) -> RgbaImage {
+    let img_w = w.max(1);
+    let img_h = ch.max(1);
+    let mut pixels = vec![[0u8; 4]; (img_w * img_h) as usize];
+    if w == 0 || ch == 0 {
+        return RgbaImage { width: img_w, height: img_h, pixels };
+    }
+    let (cr, cg, cb) = (color[0] as u32, color[1] as u32, color[2] as u32);
+    let (ir, ig, ib) = (255 - cr, 255 - cg, 255 - cb);
+    let dark_w = dark.width();
+    let light_w = light.width();
+    if ox.saturating_add(w) <= dark_w
+        && oy.saturating_add(ch) <= dark.height()
+        && ox.saturating_add(w) <= light_w
+        && oy.saturating_add(ch) <= light.height()
+    {
+        let dark_raw = dark.as_raw();
+        let light_raw = light.as_raw();
+        let dark_stride = dark_w as usize * 4;
+        let light_stride = light_w as usize * 4;
+        let ox_bytes = ox as usize * 4;
+        let w_usize = w as usize;
+        let img_w_usize = img_w as usize;
+        for y in 0..ch as usize {
+            let d_row = &dark_raw[(oy as usize + y) * dark_stride + ox_bytes..];
+            let l_row = &light_raw[(oy as usize + y) * light_stride + ox_bytes..];
+            let dst_row = &mut pixels[y * img_w_usize..y * img_w_usize + w_usize];
+            for x in 0..w_usize {
+                let p = x * 4;
+                let r = ((ir * d_row[p] as u32 + cr * l_row[p] as u32 + 127) / 255) as u8;
+                let g = ((ig * d_row[p + 1] as u32 + cg * l_row[p + 1] as u32 + 127) / 255) as u8;
+                let b = ((ib * d_row[p + 2] as u32 + cb * l_row[p + 2] as u32 + 127) / 255) as u8;
+                dst_row[x] = [r, g, b, r.max(g).max(b)];
+            }
+        }
+    } else {
+        for y in 0..ch {
+            for x in 0..w {
+                let d = dark.get_pixel(ox + x, oy + y);
+                let l = light.get_pixel(ox + x, oy + y);
+                let r = ((ir * d[0] as u32 + cr * l[0] as u32 + 127) / 255) as u8;
+                let g = ((ig * d[1] as u32 + cg * l[1] as u32 + 127) / 255) as u8;
+                let b = ((ib * d[2] as u32 + cb * l[2] as u32 + 127) / 255) as u8;
+                pixels[(y * img_w + x) as usize] = [r, g, b, r.max(g).max(b)];
+            }
+        }
+    }
+    RgbaImage { width: img_w, height: img_h, pixels }
+}
+
+/// Computes the tight non-transparent pixel bounding box `[l, t, r, b]`
+/// (exclusive `r`, `b`) for one glyph directly from `dark` and `light` sheet
+/// PNGs without allocating an [`RgbaImage`].
+fn glyph_ink_from_sheets(
+    sheet: &DecodedSheet,
+    entry: &SheetGlyphEntry,
+    color: [u8; 3],
+) -> Option<[i32; 4]> {
+    let (cw, ch) = sheet.meta.cell;
+    let w = entry.raw_width;
+    if w == 0 || ch == 0 {
+        return None;
+    }
+    let i = entry.code.checked_sub(sheet.meta.first)?;
+    let (ox, oy) = ((i % 16) * cw, (i / 16) * ch);
+    let (cr, cg, cb) = (color[0] as u32, color[1] as u32, color[2] as u32);
+    let (ir, ig, ib) = (255 - cr, 255 - cg, 255 - cb);
+    let mut ink: Option<[i32; 4]> = None;
+    let dark_w = sheet.dark.width();
+    let light_w = sheet.light.width();
+    if ox.saturating_add(w) <= dark_w
+        && oy.saturating_add(ch) <= sheet.dark.height()
+        && ox.saturating_add(w) <= light_w
+        && oy.saturating_add(ch) <= sheet.light.height()
+    {
+        let dark_raw = sheet.dark.as_raw();
+        let light_raw = sheet.light.as_raw();
+        let dark_stride = dark_w as usize * 4;
+        let light_stride = light_w as usize * 4;
+        let ox_bytes = ox as usize * 4;
+        for y in 0..ch as usize {
+            let d_row = &dark_raw[(oy as usize + y) * dark_stride + ox_bytes..];
+            let l_row = &light_raw[(oy as usize + y) * light_stride + ox_bytes..];
+            for x in 0..w as usize {
+                let p = x * 4;
+                let r = ((ir * d_row[p] as u32 + cr * l_row[p] as u32 + 127) / 255) as u8;
+                let g = ((ig * d_row[p + 1] as u32 + cg * l_row[p + 1] as u32 + 127) / 255) as u8;
+                let b = ((ib * d_row[p + 2] as u32 + cb * l_row[p + 2] as u32 + 127) / 255) as u8;
+                if (r | g | b) != 0 {
+                    let (xi, yi) = (x as i32, y as i32);
+                    ink = Some(match ink {
+                        Some([l, t, r, b]) => [l.min(xi), t.min(yi), r.max(xi + 1), b.max(yi + 1)],
+                        None => [xi, yi, xi + 1, yi + 1],
+                    });
+                }
+            }
+        }
+    }
+    ink
+}
+
+/// Loads layout metrics for `font` without decoding PNG pixels when glyphs
+/// come from sheets (reads only `<stem>.toml` and caches parsed metadata per
+/// style).
+pub fn load_metrics(files: &GameFiles, font: &FontStyle) -> Result<FontMetrics, String> {
+    if !from_sheets() {
+        type NativeMetrics = HashMap<(Vec<PathBuf>, FontStyle), Arc<FontMetrics>>;
+        static MADE: handoff::Latest<NativeMetrics> = handoff::Latest::new();
+        let key = (files.roots().to_vec(), font.clone());
+        if let Some(metrics) = MADE.load().as_ref().and_then(|m| m.get(&key)) {
+            return Ok((**metrics).clone());
+        }
+        let loaded = load(files, font, [0; 3])?;
+        let cw = loaded.glyphs.values().map(|g| g.image.width).max().unwrap_or(1).max(1);
+        let ch = loaded.glyphs.values().map(|g| g.image.height).max().unwrap_or(1).max(1);
+        let mut glyphs = BTreeMap::new();
+        let mut max_row = 0u32;
+        for (k, c) in charset().enumerate() {
+            let Some(g) = loaded.glyphs.get(&c) else { continue };
+            let col = (k as u32) % 16;
+            let row = (k as u32) / 16;
+            max_row = max_row.max(row);
+            glyphs.insert(
+                c,
+                GlyphMetrics {
+                    left: g.left,
+                    advance: g.advance,
+                    extent: g.extent,
+                    width: g.image.width.max(1),
+                    height: g.image.height.max(1),
+                    sheet_x: col * cw,
+                    sheet_y: row * ch,
+                },
+            );
+        }
+        let metrics = FontMetrics {
+            ascent: loaded.ascent,
+            underline: loaded.underline,
+            sheet_size: (16 * cw, (max_row + 1) * ch),
+            glyphs,
+        };
+        let shared = Arc::new(metrics.clone());
+        MADE.update(|old| {
+            let mut made = old.cloned().unwrap_or_default();
+            made.insert(key.clone(), shared.clone());
+            Some(made)
+        });
+        return Ok(metrics);
+    }
+    let resolved = FontStyle { height: available_height(font), ..font.clone() };
+    let meta = cached_sheet_meta(&resolved)?;
+    let cw = meta.cell.0.max(1);
+    let ch = meta.cell.1.max(1);
+    let mut max_row = 0u32;
+    let mut glyphs = BTreeMap::new();
+    for (&c, e) in &meta.glyphs {
+        let Some(i) = e.code.checked_sub(meta.first) else { continue };
+        let col = i % 16;
+        let row = i / 16;
+        max_row = max_row.max(row);
+        glyphs.insert(
+            c,
+            GlyphMetrics {
+                left: e.left,
+                advance: e.advance,
+                extent: e.extent,
+                width: e.raw_width.max(1),
+                height: ch,
+                sheet_x: col * cw,
+                sheet_y: row * ch,
+            },
+        );
+    }
+    Ok(FontMetrics {
+        ascent: meta.ascent,
+        underline: meta.underline,
+        sheet_size: (16 * cw, (max_row + 1) * ch),
+        glyphs,
+    })
+}
+
+/// Paints all glyphs of `font` in `color` into one single-frame sheet image
+/// matching the coordinates in [`load_metrics`] (`GlyphMetrics::{sheet_x, sheet_y}`).
+pub fn load_sheet(files: &GameFiles, font: &FontStyle, color: [u8; 3]) -> Result<RgbaImage, String> {
+    if !from_sheets() {
+        let loaded = load(files, font, color)?;
+        let cw = loaded.glyphs.values().map(|g| g.image.width).max().unwrap_or(1).max(1);
+        let ch = loaded.glyphs.values().map(|g| g.image.height).max().unwrap_or(1).max(1);
+        let mut max_row = 0u32;
+        for (k, c) in charset().enumerate() {
+            if loaded.glyphs.contains_key(&c) {
+                max_row = max_row.max((k as u32) / 16);
+            }
+        }
+        let sheet_w = 16 * cw;
+        let sheet_h = (max_row + 1) * ch;
+        let mut out = RgbaImage::new(sheet_w, sheet_h);
+        for (k, c) in charset().enumerate() {
+            let Some(g) = loaded.glyphs.get(&c) else { continue };
+            let ox = ((k as u32) % 16) * cw;
+            let oy = ((k as u32) / 16) * ch;
+            for y in 0..g.image.height {
+                let dst = ((oy + y) * sheet_w + ox) as usize;
+                let src = (y * g.image.width) as usize;
+                out.pixels[dst..dst + g.image.width as usize]
+                    .copy_from_slice(&g.image.pixels[src..src + g.image.width as usize]);
+            }
+        }
+        return Ok(out);
+    }
+    let resolved = FontStyle { height: available_height(font), ..font.clone() };
+    let sheet = cached_decoded_sheet(&resolved)?;
+    let cw = sheet.meta.cell.0.max(1);
+    let ch = sheet.meta.cell.1.max(1);
+    let first = sheet.meta.first;
+    let max_row = sheet
+        .meta
+        .glyphs
+        .values()
+        .filter_map(|e| e.code.checked_sub(first))
+        .map(|i| i / 16)
+        .max()
+        .unwrap_or(0);
+    let sheet_w = 16 * cw;
+    let sheet_h = (max_row + 1) * ch;
+    let mut pixels = vec![[0u8; 4]; (sheet_w * sheet_h) as usize];
+    let (cr, cg, cb) = (color[0] as u32, color[1] as u32, color[2] as u32);
+    let (ir, ig, ib) = (255 - cr, 255 - cg, 255 - cb);
+    let dark_w = sheet.dark.width();
+    let light_w = sheet.light.width();
+    let dark_h = sheet.dark.height();
+    let light_h = sheet.light.height();
+    let dark_raw = sheet.dark.as_raw();
+    let light_raw = sheet.light.as_raw();
+    let dark_stride = dark_w as usize * 4;
+    let light_stride = light_w as usize * 4;
+    let dst_stride = sheet_w as usize;
+    for e in sheet.meta.glyphs.values() {
+        let w = e.raw_width;
+        if w == 0 || ch == 0 {
+            continue;
+        }
+        let Some(i) = e.code.checked_sub(first) else { continue };
+        let ox = (i % 16) * cw;
+        let oy = (i / 16) * ch;
+        if ox.saturating_add(w) <= dark_w
+            && oy.saturating_add(ch) <= dark_h
+            && ox.saturating_add(w) <= light_w
+            && oy.saturating_add(ch) <= light_h
+            && ox.saturating_add(w) <= sheet_w
+            && oy.saturating_add(ch) <= sheet_h
+        {
+            let ox_bytes = ox as usize * 4;
+            let w_usize = w as usize;
+            for y in 0..ch as usize {
+                let sy = oy as usize + y;
+                let d_row = &dark_raw[sy * dark_stride + ox_bytes..];
+                let l_row = &light_raw[sy * light_stride + ox_bytes..];
+                let dst_row = &mut pixels[sy * dst_stride + ox as usize..sy * dst_stride + ox as usize + w_usize];
+                for x in 0..w_usize {
+                    let p = x * 4;
+                    let r = ((ir * d_row[p] as u32 + cr * l_row[p] as u32 + 127) / 255) as u8;
+                    let g = ((ig * d_row[p + 1] as u32 + cg * l_row[p + 1] as u32 + 127) / 255) as u8;
+                    let b = ((ib * d_row[p + 2] as u32 + cb * l_row[p + 2] as u32 + 127) / 255) as u8;
+                    dst_row[x] = [r, g, b, r.max(g).max(b)];
+                }
+            }
+        }
+    }
+    Ok(RgbaImage { width: sheet_w, height: sheet_h, pixels })
+}
+
+/// Lazily computes the tight non-transparent pixel bounding box `[l, t, r, b]`
+/// (exclusive `r`, `b`) of one character `ch` in `font` and `color`.
+///
+/// When glyphs come from sheets, reads directly from the cached [`DecodedSheet`]
+/// without constructing an [`RgbaImage`].
+pub fn glyph_ink(files: &GameFiles, font: &FontStyle, color: [u8; 3], ch: char) -> Option<[i32; 4]> {
+    if from_sheets() {
+        let resolved = FontStyle { height: available_height(font), ..font.clone() };
+        let sheet = cached_decoded_sheet(&resolved).ok()?;
+        let entry = sheet.meta.glyphs.get(&ch)?;
+        return glyph_ink_from_sheets(&sheet, entry, color);
+    }
+    let loaded = load(files, font, color).ok()?;
+    let glyph = loaded.glyphs.get(&ch)?;
+    let mut ink: Option<[i32; 4]> = None;
+    for (k, _) in glyph.image.pixels.iter().enumerate().filter(|(_, p)| p[3] != 0) {
+        let x = (k as u32 % glyph.image.width) as i32;
+        let y = (k as u32 / glyph.image.width) as i32;
+        ink = Some(match ink {
+            Some([l, t, r, b]) => [l.min(x), t.min(y), r.max(x + 1), b.max(y + 1)],
+            None => [x, y, x + 1, y + 1],
+        });
+    }
+    ink
+}
+
+/// The size of each glyph image [`load`] makes of `font` (in any colour),
+/// by character; from the sheet's metrics alone where glyphs come from
+/// sheets.
+pub fn glyph_sizes(files: &GameFiles, font: &FontStyle) -> Result<BTreeMap<char, (u32, u32)>, String> {
+    let metrics = load_metrics(files, font)?;
+    Ok(metrics.glyphs.into_iter().map(|(c, m)| (c, (m.width, m.height))).collect())
+}
+
+fn from_cache(font: &FontStyle, color: [u8; 3]) -> Result<GlyphFont, String> {
+    // A size without a sheet: the nearest there is.
+    let font = &FontStyle { height: available_height(font), ..font.clone() };
+    let sheet = cached_decoded_sheet(font)?;
+    let (cw, ch) = sheet.meta.cell;
+    let first = sheet.meta.first;
+    let mut glyphs = BTreeMap::new();
+    for (&c, e) in &sheet.meta.glyphs {
+        let Some(i) = e.code.checked_sub(first) else { continue };
+        let (ox, oy) = ((i % 16) * cw, (i / 16) * ch);
+        let image = paint_glyph_direct(&sheet.dark, &sheet.light, ox, oy, e.raw_width, ch, color);
+        glyphs.insert(
+            c,
+            Glyph { left: e.left, advance: e.advance, extent: e.extent, image },
+        );
+    }
+    Ok(GlyphFont { ascent: sheet.meta.ascent, underline: sheet.meta.underline, glyphs })
 }
 
 /// `$CIV3R_FONT_CACHE`, else `~/.cache/civ3r/fonts`. A Windows path to the
 /// Unix side's `Z:` drive also works on Linux, and in Wine the home folder
 /// is the Unix one (`WINEHOMEDIR`), so both sides of a Wine process find
 /// the same sheets.
-fn cache_dir() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
-    if let Some(dir) = std::env::var_os("CIV3R_FONT_CACHE") {
+fn cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CIV3R_FONT_CACHE").filter(|v| !v.is_empty()) {
         let s = dir.to_string_lossy();
         if !cfg!(windows) {
             if let Some(rest) = s.strip_prefix("Z:").or_else(|| s.strip_prefix("z:")) {
@@ -323,12 +749,14 @@ fn cache_dir() -> Option<std::path::PathBuf> {
         return Some(PathBuf::from(dir));
     }
     if cfg!(windows) {
-        if let Some(home) = std::env::var_os("WINEHOMEDIR") {
+        if let Some(home) = std::env::var_os("WINEHOMEDIR").filter(|v| !v.is_empty()) {
             let home = home.to_string_lossy().trim_start_matches(r"\??\").to_owned();
             return Some(PathBuf::from(home).join(r".cache\civ3r\fonts"));
         }
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/civ3r/fonts"))
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/civ3r/fonts"))
 }
 
 #[cfg(test)]
@@ -372,5 +800,153 @@ mod tests {
         assert_eq!(heights(0, true), vec![14]);
         assert_eq!(heights(700, true), Vec::<i32>::new());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn from_sheets_policy_uses_native_gdi_under_wine_wow64_on_windows() {
+        // Non-Windows always uses sheets.
+        assert!(should_use_sheets(false, false, false, false, false));
+        // Explicit CIV3R_FONT_CACHE always uses sheets even on native Windows or WineWoW64.
+        assert!(should_use_sheets(true, true, false, false, true));
+        assert!(should_use_sheets(true, true, true, true, true));
+        // Native Windows without CIV3R_FONT_CACHE uses GDI.
+        assert!(!should_use_sheets(true, false, false, false, false));
+        // WineWoW64onWindows without CIV3R_FONT_CACHE uses native GDI (zero MissingFont errors).
+        assert!(!should_use_sheets(true, false, true, true, false));
+        assert!(!should_use_sheets(true, false, true, true, true));
+        // Linux/macOS Wine (not WineWoW64onWindows) with cache dir uses sheets.
+        assert!(should_use_sheets(true, false, true, false, true));
+        // Wine with no cache dir at all falls back to GDI instead of failing with no font cache directory.
+        assert!(!should_use_sheets(true, false, true, false, false));
+    }
+
+    #[test]
+    fn zero_alloc_paint_matches_gdi_text_paint_bit_for_bit_and_computes_ink() {
+        let mut dark = image::RgbaImage::new(32, 16);
+        let mut light = image::RgbaImage::new(32, 16);
+        for y in 0..16 {
+            for x in 0..32 {
+                let dr = ((x * 37 + y * 13) % 256) as u8;
+                let dg = ((x * 19 + y * 53) % 256) as u8;
+                let db = ((x * 7 + y * 97) % 256) as u8;
+                let lr = ((x * 61 + y * 29) % 256) as u8;
+                let lg = ((x * 43 + y * 11) % 256) as u8;
+                let lb = ((x * 89 + y * 3) % 256) as u8;
+                dark.put_pixel(x, y, image::Rgba([dr, dg, db, 255]));
+                light.put_pixel(x, y, image::Rgba([lr, lg, lb, 255]));
+            }
+        }
+        // Clear a 1-pixel border around cell (16, 0, w=6, ch=8) to verify ink bounds.
+        for y in 0..8 {
+            for x in 0..6 {
+                if x == 0 || x == 5 || y == 0 || y == 7 {
+                    dark.put_pixel(16 + x, y, image::Rgba([0, 0, 0, 255]));
+                    light.put_pixel(16 + x, y, image::Rgba([0, 0, 0, 255]));
+                }
+            }
+        }
+
+        for color in [[0, 0, 0], [255, 255, 255], [13, 128, 241], [255, 0, 127]] {
+            for (ox, oy, w, ch) in [(0, 0, 0, 8), (0, 0, 1, 8), (5, 3, 11, 9), (16, 0, 6, 8)] {
+                let cells: Vec<(u32, u32)> = (0..ch).flat_map(|y| (0..w).map(move |x| (x, y))).collect();
+                let d_vec: Vec<[u8; 3]> = cells
+                    .iter()
+                    .map(|&(x, y)| {
+                        let p = dark.get_pixel(ox + x, oy + y);
+                        [p[0], p[1], p[2]]
+                    })
+                    .collect();
+                let l_vec: Vec<[u8; 3]> = cells
+                    .iter()
+                    .map(|&(x, y)| {
+                        let p = light.get_pixel(ox + x, oy + y);
+                        [p[0], p[1], p[2]]
+                    })
+                    .collect();
+                let reference = image(gdi_text::paint(&d_vec, &l_vec, color), w, ch);
+                let direct = paint_glyph_direct(&dark, &light, ox, oy, w, ch, color);
+                assert_eq!(direct.width, reference.width);
+                assert_eq!(direct.height, reference.height);
+                assert_eq!(direct.pixels, reference.pixels, "mismatch for color={color:?} rect=({ox},{oy},{w},{ch})");
+            }
+        }
+
+        // Verify glyph_ink_from_sheets matches pixel scan on the bordered cell (code = 33, first = 32 -> ox = 16, oy = 0).
+        let entry = SheetGlyphEntry { code: 33, left: -1, advance: 7, extent: 6, raw_width: 6 };
+        let meta = Arc::new(ParsedSheetMeta {
+            stem: PathBuf::from("test"),
+            stem_name: "test".into(),
+            cell: (16, 8),
+            first: 32,
+            ascent: 7,
+            underline: (1, 1),
+            glyphs: BTreeMap::from([('!', entry)]),
+        });
+        let sheet = DecodedSheet { meta, dark: dark.clone(), light: light.clone() };
+        let ink = glyph_ink_from_sheets(&sheet, &entry, [100, 150, 200]);
+        assert_eq!(ink, Some([1, 1, 5, 7]));
+    }
+
+    #[test]
+    fn parse_sheet_meta_reads_metrics_without_needing_pngs() {
+        let dir = std::env::temp_dir().join(format!("civ3r-font-meta-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = dir.join("TestFace-12");
+        std::fs::write(
+            stem.with_extension("toml"),
+            r#"
+coverage = "rgb"
+cell = [16, 14]
+first = 32
+ascent = 11
+underline = [2, 1]
+
+[glyphs."65"]
+left = -1
+advance = 9
+extent = 8
+width = 10
+
+[glyphs."32"]
+left = 0
+advance = 4
+width = 0
+"#,
+        )
+        .unwrap();
+        // Deliberately write NO .png files: parse_sheet_meta must still succeed.
+        let meta = parse_sheet_meta(stem, "TestFace-12".into()).unwrap();
+        assert_eq!(meta.ascent, 11);
+        assert_eq!(meta.underline, (2, 1));
+        assert_eq!(meta.cell, (16, 14));
+        let a = meta.glyphs.get(&'A').unwrap();
+        assert_eq!((a.left, a.advance, a.extent, a.raw_width), (-1, 9, 8, 10));
+        let space = meta.glyphs.get(&' ').unwrap();
+        assert_eq!((space.left, space.advance, space.extent, space.raw_width), (0, 4, 4, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_sheet_matches_individual_glyph_images_bit_for_bit() {
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
+        let files = GameFiles::complete(&install);
+        let style = FontStyle { face: "Lucida Sans".into(), height: 12, weight: 0, italic: false };
+        let color = [248, 224, 192];
+        let Ok(full) = load(&files, &style, color) else { return };
+        let metrics = load_metrics(&files, &style).unwrap();
+        let sheet = load_sheet(&files, &style, color).unwrap();
+        assert_eq!((sheet.width, sheet.height), metrics.sheet_size);
+        assert_eq!(metrics.ascent, full.ascent);
+        assert_eq!(metrics.underline, full.underline);
+        for (&ch, glyph) in &full.glyphs {
+            let gm = &metrics.glyphs[&ch];
+            assert_eq!((gm.left, gm.advance, gm.extent, gm.width, gm.height), (glyph.left, glyph.advance, glyph.extent, glyph.image.width, glyph.image.height));
+            for y in 0..gm.height {
+                for x in 0..gm.width {
+                    assert_eq!(sheet.get(gm.sheet_x + x, gm.sheet_y + y), glyph.image.get(x, y), "glyph {ch:?} ({x},{y})");
+                }
+            }
+        }
     }
 }

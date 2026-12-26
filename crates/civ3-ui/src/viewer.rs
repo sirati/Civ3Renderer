@@ -12,9 +12,24 @@ pub const ORACLE: tile_render::reference::Oracle<'static> = tile_render::referen
     effect: Some(&glass::ORACLE), painter: Some(&marker::PAINTER),
 };
 
+/// Initial `(rgba_pages, index_pages)` reserved on startup so early atlas
+/// growths do not trigger repeated `PageArray` resizes.
+pub const INITIAL_ATLAS_RESERVE: (u32, u32) = (2, 16);
+
+/// Startup GPU transfer batch budget in bytes (32 MiB) so initial art uploads
+/// complete in one to two submissions instead of stalling on 4 MiB frames.
+pub const STARTUP_TRANSFER_BUDGET: u64 = 32 << 20;
+
 /// Defaults for a viewer hosted by this application, including its effect.
 pub fn config() -> tile_viewer::ViewerConfig {
-    tile_viewer::ViewerConfig { shaders: SHADERS, ..Default::default() }
+    tile_viewer::ViewerConfig {
+        shaders: SHADERS,
+        default_settings: Some(default_settings()),
+        pipeline_cache_path: pipeline_cache_path(),
+        initial_atlas_reserve: INITIAL_ATLAS_RESERVE,
+        startup_transfer_budget: STARTUP_TRANSFER_BUDGET,
+        ..Default::default()
+    }
 }
 
 /// The extensions the viewer runs with.
@@ -121,10 +136,255 @@ pub fn default_settings() -> viewer_settings::Settings {
 /// Loads saved settings from `path`, or [`default_settings`] when the file
 /// does not exist yet.
 pub fn load_settings(path: &std::path::Path) -> Result<viewer_settings::Settings, viewer_settings::SettingsError> {
-    match std::fs::metadata(path) {
-        Ok(_) => viewer_settings::Settings::load(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_settings()),
-        Err(e) => Err(viewer_settings::SettingsError::Io(path.into(), e)),
+    viewer_settings::Settings::load_or(path, default_settings)
+}
+
+fn non_empty_os(val: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    val.filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+}
+
+fn cache_root_from(
+    civ3r_cache_dir: Option<std::ffi::OsString>,
+    xdg_cache_home: Option<std::ffi::OsString>,
+    local_appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = non_empty_os(civ3r_cache_dir) {
+        return Some(dir);
+    }
+    if let Some(xdg) = non_empty_os(xdg_cache_home) {
+        return Some(xdg.join("civ3r"));
+    }
+    if let Some(local) = non_empty_os(local_appdata) {
+        return Some(local.join("civ3r"));
+    }
+    non_empty_os(home).map(|h| h.join(".cache").join("civ3r"))
+}
+
+fn cache_root() -> Option<std::path::PathBuf> {
+    cache_root_from(
+        std::env::var_os("CIV3R_CACHE_DIR"),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn atlas_cache_enabled_from(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(s) = val.and_then(|v| v.to_str()) else {
+        return true;
+    };
+    let trimmed = s.trim();
+    !trimmed.eq_ignore_ascii_case("off")
+        && !trimmed.eq_ignore_ascii_case("0")
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+}
+
+/// Persistent GPU pipeline cache path (`<cache_dir>/civ3r/pipeline-cache.bin`,
+/// or `<CIV3R_CACHE_DIR>/pipeline-cache.bin`).
+pub fn pipeline_cache_path() -> Option<std::path::PathBuf> {
+    cache_root().map(|dir| dir.join("pipeline-cache.bin"))
+}
+
+/// Directory for compiled binary atlas caches (`<cache_dir>/civ3r/atlas-cache`,
+/// or `<CIV3R_CACHE_DIR>/atlas-cache`). Returns `None` when
+/// `CIV3R_ATLAS_CACHE=off` (or `0`/`false`/`no`).
+pub fn atlas_cache_dir() -> Option<std::path::PathBuf> {
+    if !atlas_cache_enabled_from(std::env::var_os("CIV3R_ATLAS_CACHE").as_deref()) {
+        return None;
+    }
+    cache_root().map(|dir| dir.join("atlas-cache"))
+}
+
+/// Minimal FIPS 180-4 SHA-256 hasher for deterministic, collision-free cache keys.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+
+    fn new() -> Self {
+        Self { state: Self::INIT, buf: [0; 64], buf_len: 0, total_bits: 0 }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn update_len_prefixed(&mut self, data: &[u8]) {
+        self.update(&(data.len() as u64).to_le_bytes());
+        self.update(data);
+    }
+
+    fn finish_hex(mut self) -> String {
+        let total_bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+/// Computes a deterministic SHA-256 hex cache key over the `render_desc::cache`
+/// format tag, `max_page`, full description text, search `roots`, and
+/// `(path, len, mtime)` metadata of every resolved file in `extra_files`.
+pub fn atlas_cache_key(
+    description: &str,
+    roots: &[std::path::PathBuf],
+    max_page: u32,
+    extra_files: &[std::path::PathBuf],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"civ3r-rdcache-v1\0");
+    h.update(&max_page.to_le_bytes());
+    h.update_len_prefixed(description.as_bytes());
+    h.update(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        h.update_len_prefixed(root.to_string_lossy().as_bytes());
+    }
+    h.update(&(extra_files.len() as u64).to_le_bytes());
+    for file in extra_files {
+        h.update_len_prefixed(file.to_string_lossy().as_bytes());
+        match std::fs::metadata(file) {
+            Ok(meta) => {
+                h.update(&[1]);
+                h.update(&meta.len().to_le_bytes());
+                let (secs, nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+                h.update(&secs.to_le_bytes());
+                h.update(&nanos.to_le_bytes());
+            }
+            Err(_) => {
+                h.update(&[0]);
+            }
+        }
+    }
+    h.finish_hex()
+}
+
+/// Converts the leading 16 hex digits of [`atlas_cache_key`] into the `u64`
+/// header tag expected by `render_desc::cache::{read_cache, write_cache}`.
+pub fn atlas_cache_u64(key_hex: &str) -> u64 {
+    key_hex
+        .get(..16)
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+        .unwrap_or(0)
+}
+
+/// Keeps at most `keep` newest `.rdcache` files in `dir`, deleting older cache
+/// entries so the atlas cache directory stays bounded.
+pub fn prune_atlas_cache(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("rdcache") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -176,6 +436,112 @@ mod tests {
         assert_eq!(s.accessibility.arrow_size, 1);
         assert_eq!(s.accessibility.ring_width, 6);
         assert!(!s.first_run.preferences_shown);
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_test_vectors() {
+        let h_empty = super::Sha256::new().finish_hex();
+        assert_eq!(
+            h_empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = super::Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finish_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn cache_paths_respect_env_precedence_and_disable_flag() {
+        use std::ffi::{OsStr, OsString};
+        use std::path::PathBuf;
+
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(
+            super::cache_root_from(os("/custom"), os("/xdg"), os("/local"), os("/home")),
+            Some(PathBuf::from("/custom"))
+        );
+        assert_eq!(
+            super::cache_root_from(os(""), os("/xdg"), os("/local"), os("/home")),
+            Some(PathBuf::from("/xdg/civ3r"))
+        );
+        assert_eq!(
+            super::cache_root_from(None, os(""), os("/local"), os("/home")),
+            Some(PathBuf::from("/local/civ3r"))
+        );
+        assert_eq!(
+            super::cache_root_from(None, None, None, os("/home")),
+            Some(PathBuf::from("/home/.cache/civ3r"))
+        );
+        assert_eq!(super::cache_root_from(None, None, None, None), None);
+
+        assert!(super::atlas_cache_enabled_from(None));
+        assert!(super::atlas_cache_enabled_from(Some(OsStr::new("1"))));
+        assert!(super::atlas_cache_enabled_from(Some(OsStr::new("on"))));
+        assert!(!super::atlas_cache_enabled_from(Some(OsStr::new("off"))));
+        assert!(!super::atlas_cache_enabled_from(Some(OsStr::new("OFF"))));
+        assert!(!super::atlas_cache_enabled_from(Some(OsStr::new("0"))));
+        assert!(!super::atlas_cache_enabled_from(Some(OsStr::new("false"))));
+    }
+
+    #[test]
+    fn atlas_cache_key_invalidates_on_description_page_roots_or_file_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "civ3-ui-atlas-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("art.pcx");
+        std::fs::write(&file, b"v1-data").unwrap();
+
+        let roots = vec![dir.clone()];
+        let extra = vec![file.clone()];
+        let k1 = super::atlas_cache_key("desc-a", &roots, 2048, &extra);
+        let k1_again = super::atlas_cache_key("desc-a", &roots, 2048, &extra);
+        assert_eq!(k1, k1_again);
+        assert_eq!(k1.len(), 64);
+        assert_ne!(super::atlas_cache_u64(&k1), 0);
+
+        let k_desc = super::atlas_cache_key("desc-b", &roots, 2048, &extra);
+        let k_page = super::atlas_cache_key("desc-a", &roots, 4096, &extra);
+        let k_root = super::atlas_cache_key("desc-a", &[dir.join("other")], 2048, &extra);
+        assert_ne!(k1, k_desc);
+        assert_ne!(k1, k_page);
+        assert_ne!(k1, k_root);
+
+        // Changing file size invalidates the key immediately.
+        std::fs::write(&file, b"v2-longer-data").unwrap();
+        let k_modified = super::atlas_cache_key("desc-a", &roots, 2048, &extra);
+        assert_ne!(k1, k_modified);
+
+        // Pruning keeps only the newest N `.rdcache` files and leaves unrelated files.
+        std::fs::write(dir.join("keep-me.txt"), b"note").unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("entry-{i:02}.rdcache")), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        super::prune_atlas_cache(&dir, 2);
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".rdcache"))
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(dir.join("keep-me.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_includes_default_settings_reserve_and_startup_budget() {
+        let cfg = super::config();
+        assert_eq!(cfg.default_settings, Some(super::default_settings()));
+        assert_eq!(cfg.initial_atlas_reserve, super::INITIAL_ATLAS_RESERVE);
+        assert_eq!(cfg.startup_transfer_budget, super::STARTUP_TRANSFER_BUDGET);
     }
 
     #[test]

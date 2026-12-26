@@ -68,8 +68,8 @@ impl AnimFile {
     /// From the file's headers alone (its frames are not decoded: the art
     /// thread does that when it builds the art).
     fn read(files: &GameFiles, path: &str) -> Option<AnimFile> {
-        let mut file = std::fs::File::open(files.resolve(path).ok()?).ok()?;
-        let anim = flc::layout_reader(&mut file).ok()?;
+        let resolved = files.resolve(path).ok()?;
+        let anim = flc::layout_file(&resolved).ok()?;
         let h = &anim.header;
         let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]) as i32;
         let (left, top, w, hgt) = (u16_at(0x64), u16_at(0x66), u16_at(0x68), u16_at(0x6A));
@@ -167,10 +167,11 @@ impl UnitArt {
         if self.smoke.is_none() && self.reading {
             let entries = self
                 .files
-                .read(EXPLOSION_PALETTE)
+                .resolve(EXPLOSION_PALETTE)
                 .ok()
-                .and_then(|b| civ3_assets::pcx::decode(&b).ok())
-                .map(|p| smoke_entries(&p.palette))
+                .and_then(|p| std::fs::File::open(p).ok())
+                .and_then(|mut f| civ3_assets::pcx::read_palette_reader(&mut f).ok())
+                .map(|pal| smoke_entries(&pal))
                 .unwrap_or_default();
             self.smoke = Some(entries);
         }
@@ -216,8 +217,9 @@ impl UnitArt {
 
     /// Entry `index` of colour table `table` (`ntpNN.pcx`).
     pub fn table_color(&self, table: i32, index: usize) -> Option<[u8; 3]> {
-        let bytes = self.files.read(&format!("Art/Units/Palettes/ntp{table:02}.pcx")).ok()?;
-        let c = civ3_assets::pcx::decode(&bytes).ok()?.palette.0[index.min(255)];
+        let path = self.files.resolve(&format!("Art/Units/Palettes/ntp{table:02}.pcx")).ok()?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let c = civ3_assets::pcx::read_palette_reader(&mut file).ok()?.0[index.min(255)];
         Some([c.0, c.1, c.2])
     }
 

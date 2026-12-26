@@ -7,14 +7,123 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use civ3_assets::GameFiles;
-use civ3_assets::fonts::{FontStyle, Glyph, GlyphFont, charset, outline_char};
+use civ3_assets::fonts::{FontMetrics, FontStyle, Glyph, GlyphFont, charset, outline_char};
 use render_desc::Compiled;
 
 pub use civ3_ui::text::TextRun;
 
 type FontKey = (FontStyle, [u8; 3], Option<[u8; 3]>);
+
+/// Font metrics stored on the bridge: lightweight TOML-only [`FontMetrics`] in
+/// production (zero PNG decoding on the bridge), or a full [`GlyphFont`] in
+/// synthetic unit-test fixtures.
+#[derive(Clone, Debug)]
+enum LoadedFont {
+    Metrics(FontMetrics),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Full(GlyphFont),
+}
+
+impl From<FontMetrics> for LoadedFont {
+    fn from(m: FontMetrics) -> Self {
+        Self::Metrics(m)
+    }
+}
+
+impl From<GlyphFont> for LoadedFont {
+    fn from(f: GlyphFont) -> Self {
+        Self::Full(f)
+    }
+}
+
+impl LoadedFont {
+    fn ascent(&self) -> i32 {
+        match self {
+            Self::Metrics(m) => m.ascent,
+            Self::Full(f) => f.ascent,
+        }
+    }
+
+    fn underline(&self) -> (i32, i32) {
+        match self {
+            Self::Metrics(m) => m.underline,
+            Self::Full(f) => f.underline,
+        }
+    }
+
+    fn contains(&self, c: char) -> bool {
+        match self {
+            Self::Metrics(m) => m.glyphs.contains_key(&c),
+            Self::Full(f) => f.glyphs.contains_key(&c),
+        }
+    }
+
+    fn advance(&self, c: char) -> Option<i32> {
+        match self {
+            Self::Metrics(m) => m.glyphs.get(&c).map(|g| g.advance),
+            Self::Full(f) => f.glyphs.get(&c).map(|g| g.advance),
+        }
+    }
+
+    fn max_cell_height(&self) -> i32 {
+        match self {
+            Self::Metrics(m) => m.glyphs.values().map(|g| g.height as i32).max().unwrap_or(m.ascent),
+            Self::Full(f) => f.glyphs.values().map(|g| g.image.height as i32).max().unwrap_or(f.ascent),
+        }
+    }
+
+    fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::Metrics(m) => m.glyphs.values().map(|g| g.width as u64 * g.height as u64 * 4).sum(),
+            Self::Full(f) => f.glyphs.values().map(|g| g.image.width as u64 * g.image.height as u64 * 4).sum(),
+        }
+    }
+
+    fn is_legacy_c1(&self, c: char, style: &FontStyle, color: [u8; 3], roots: &[PathBuf]) -> bool {
+        if outline_char(c) == c {
+            return false;
+        }
+        match self {
+            Self::Full(f) => f.glyphs.get(&c).is_some_and(|g| legacy_c1(c, g)),
+            Self::Metrics(m) => m.glyphs.get(&c).is_some_and(|g| {
+                g.advance <= 0 && civ3_assets::fonts::glyph_ink(&GameFiles::with_roots(roots.to_vec()), style, color, c).is_none()
+            }),
+        }
+    }
+
+    fn left_and_ink(&self, c: char, style: &FontStyle, color: [u8; 3], roots: &[PathBuf]) -> Option<(i32, Option<[i32; 4]>)> {
+        match self {
+            Self::Full(f) => {
+                let glyph = f.glyphs.get(&c)?;
+                let mut ink: Option<[i32; 4]> = None;
+                for (k, _) in glyph.image.pixels.iter().enumerate().filter(|(_, p)| p[3] != 0) {
+                    let x = k as i32 % glyph.image.width as i32;
+                    let y = k as i32 / glyph.image.width as i32;
+                    ink = Some(match ink {
+                        Some([l, t, r, b]) => [l.min(x), t.min(y), r.max(x + 1), b.max(y + 1)],
+                        None => [x, y, x + 1, y + 1],
+                    });
+                }
+                Some((glyph.left, ink))
+            }
+            Self::Metrics(m) => {
+                let glyph = m.glyphs.get(&c)?;
+                let ink = civ3_assets::fonts::glyph_ink(&GameFiles::with_roots(roots.to_vec()), style, color, c);
+                Some((glyph.left, ink))
+            }
+        }
+    }
+
+    fn unique_advances(&self) -> BTreeSet<i32> {
+        match self {
+            Self::Metrics(m) => m.glyphs.values().map(|g| g.advance).filter(|&a| a > 0).collect(),
+            Self::Full(f) => f.glyphs.values().map(|g| g.advance).filter(|&a| a > 0).collect(),
+        }
+    }
+}
 
 /// The font `r` is drawn with at 1:1: its style at the nearest size there
 /// are glyphs for (see `civ3_assets::fonts::available_height`).
@@ -30,8 +139,8 @@ fn legacy_c1(c: char, glyph: &Glyph) -> bool {
     outline_char(c) != c && glyph.advance <= 0 && glyph.image.pixels.iter().all(|pixel| pixel[3] == 0)
 }
 
-fn legacy_run(run: &TextRun, font: &GlyphFont) -> bool {
-    run.text.chars().any(|c| font.glyphs.get(&c).is_some_and(|glyph| legacy_c1(c, glyph)))
+fn legacy_run(run: &TextRun, font: &LoadedFont, style: &FontStyle, color: [u8; 3], roots: &[PathBuf]) -> bool {
+    run.text.chars().any(|c| font.is_legacy_c1(c, style, color, roots))
 }
 
 /// Only a legacy empty glyph needs a replacement advance. Adjacent glyphs
@@ -46,7 +155,10 @@ fn legacy_advance(c: char, face: &tile_render::gpu_text::Face, height: i32) -> O
 /// The fonts (face, size, colour) text runs need, loaded.
 #[derive(Default)]
 pub struct Fonts {
-    fonts: BTreeMap<FontKey, Option<GlyphFont>>,
+    fonts: BTreeMap<FontKey, Option<LoadedFont>>,
+    /// Game asset roots last supplied to [`Fonts::add`], used for lazy ink
+    /// lookup when metrics-only fonts are active.
+    roots: Vec<PathBuf>,
     /// Changes whenever loaded font metrics change, including a reload
     /// whose glyphs are already in the atlas.
     revision: u64,
@@ -70,11 +182,10 @@ pub struct Fonts {
     loader: Option<Loader>,
 }
 
-/// A thread loading fonts (rasterising their glyphs: CPU work no one
-/// waits for).
+/// A thread loading font metrics (TOML metadata only when sheets are active).
 struct Loader {
     requests: std::sync::mpsc::Sender<(Vec<std::path::PathBuf>, FontKey)>,
-    loaded: std::sync::mpsc::Receiver<(FontKey, Result<GlyphFont, String>)>,
+    loaded: std::sync::mpsc::Receiver<(FontKey, Result<LoadedFont, String>)>,
     pending: BTreeSet<FontKey>,
 }
 
@@ -94,8 +205,10 @@ impl Fonts {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                let font = civ3_assets::fonts::load(&GameFiles::with_roots(roots), &key.0, key.1);
-                if tx.send((key, font)).is_err() {
+                let font = civ3_assets::fonts::load_metrics(&GameFiles::with_roots(roots), &key.0).map(LoadedFont::Metrics);
+                let sent = tx.send((key, font)).is_ok();
+                crate::presenter::WAKE.ring();
+                if !sent {
                     break;
                 }
             }
@@ -106,6 +219,9 @@ impl Fonts {
     /// Loads the fonts `runs` use that are not loaded yet (in the
     /// background: asks for them); true if any was loaded now.
     pub fn add(&mut self, files: &GameFiles, runs: &[TextRun]) -> bool {
+        if !files.roots().is_empty() && self.roots.as_slice() != files.roots() {
+            self.roots = files.roots().to_vec();
+        }
         let mut added = false;
         for r in runs {
             let key = key(r);
@@ -119,7 +235,7 @@ impl Fonts {
                 }
                 continue;
             }
-            let font = civ3_assets::fonts::load(files, &key.0, key.1);
+            let font = civ3_assets::fonts::load_metrics(files, &key.0).map(LoadedFont::Metrics);
             self.insert(key, font);
             added = true;
         }
@@ -143,7 +259,7 @@ impl Fonts {
         any
     }
 
-    fn insert(&mut self, key: FontKey, font: Result<GlyphFont, String>) {
+    fn insert(&mut self, key: FontKey, font: Result<LoadedFont, String>) {
         let font = font
             .inspect_err(|e| {
                 if self.failed.insert(key.0.clone()) {
@@ -198,7 +314,7 @@ impl Fonts {
     /// have yet, as an addition to it (see [`Fonts::description`]); from now
     /// on the art has them.
     pub fn addition(&mut self) -> String {
-        let new: BTreeMap<FontKey, Option<GlyphFont>> =
+        let new: BTreeMap<FontKey, Option<LoadedFont>> =
             self.fonts.iter().filter(|(k, f)| f.is_some() && !self.described.contains(*k)).map(|(k, f)| (k.clone(), f.clone())).collect();
         self.described.extend(new.keys().cloned());
         Self::entries(&new, false)
@@ -210,7 +326,7 @@ impl Fonts {
             .iter()
             .filter(|(k, _)| !self.described.contains(*k))
             .filter_map(|(_, f)| f.as_ref())
-            .map(|f| f.glyphs.values().map(|g| g.image.width as u64 * g.image.height as u64 * 4).sum::<u64>())
+            .map(LoadedFont::estimated_bytes)
             .sum()
     }
 
@@ -265,32 +381,32 @@ impl Fonts {
         let want = key(run);
         let exact = self.fonts.get(&want).and_then(Option::as_ref);
         let tag = Self::tag(&want);
-        let first = exact.and_then(|font| run.text.chars().find(|c| font.glyphs.contains_key(c)));
-        let atlas = exact.is_some_and(|font| !legacy_run(run, font)) && first.is_none_or(|c| compiled.set(&format!("Text@{tag}/{}", c as u32)).is_some());
+        let first = exact.and_then(|font| run.text.chars().find(|&c| font.contains(c)));
+        let atlas = exact.is_some_and(|font| !legacy_run(run, font, &want.0, want.1, &self.roots)) && first.is_none_or(|c| compiled.set(&format!("Text@{tag}/{}", c as u32)).is_some());
         let present = |name: &str| compiled.set_available(name);
         if atlas {
             let font = exact.unwrap();
             let face = compiled.font(&run.face).map(|(_, face)| face);
             return run.text.chars().all(|c| {
-                let Some(glyph) = font.glyphs.get(&c) else { return outline_char(c).is_whitespace() && !run.underline };
+                let Some(advance) = font.advance(c) else { return outline_char(c).is_whitespace() && !run.underline };
                 // A loaded outline face makes ui_screen draw this path at
                 // scaled zooms too. Missing cmap entries would draw glyph 0.
                 let visible = !outline_char(c).is_whitespace();
                 (!visible || present(&format!("Text@{tag}/{}", c as u32)))
                     && (!visible || face.is_none_or(|f| f.glyph(outline_char(c)).is_some()))
-                    && (!run.underline || glyph.advance <= 0 || font.underline.1 <= 0 || present(&format!("TextLine@{tag}/{}", glyph.advance)))
+                    && (!run.underline || advance <= 0 || font.underline().1 <= 0 || present(&format!("TextLine@{tag}/{advance}")))
             });
         }
         let Some((_, face)) = compiled.font(&run.face) else { return false };
-        let metrics = exact.or_else(|| {
+        let metrics = exact.map(|f| (f, &want.0, want.1)).or_else(|| {
             self.fonts.iter().filter(|((style, _, _), font)| style.face == run.face && font.is_some())
-                .min_by_key(|((style, _, _), _)| (style.height - want.0.height).abs()).and_then(|(_, font)| font.as_ref())
+                .min_by_key(|((style, _, _), _)| (style.height - want.0.height).abs()).and_then(|((style, color, _), font)| font.as_ref().map(|f| (f, style, *color)))
         });
-        let Some(font) = metrics else { return false };
+        let Some((font, style, color)) = metrics else { return false };
         run.text.chars().all(|c| {
-            let Some(glyph) = font.glyphs.get(&c) else { return outline_char(c).is_whitespace() && !run.underline };
+            if !font.contains(c) { return outline_char(c).is_whitespace() && !run.underline; }
             (outline_char(c).is_whitespace() || face.glyph(outline_char(c)).is_some())
-                && (!legacy_c1(c, glyph) || legacy_advance(c, face, want.0.height).is_some())
+                && (!font.is_legacy_c1(c, style, color, &self.roots) || legacy_advance(c, face, want.0.height).is_some())
         })
     }
 
@@ -301,10 +417,11 @@ impl Fonts {
             return Some((layout.advances.iter().sum(), layout.ascent, layout.descent));
         }
         let Some(Some(font)) = self.fonts.get(&key(run)) else { return None };
-        let width = run.text.chars().filter_map(|c| font.glyphs.get(&c)).map(|g| g.advance).sum();
-        let cell = font.glyphs.values().map(|g| g.image.height as i32).max().unwrap_or(font.ascent);
+        let width = run.text.chars().filter_map(|c| font.advance(c)).sum();
+        let cell = font.max_cell_height();
+        let ascent = font.ascent();
         let scale = |v: i32| (v * run.height.abs() + key(run).0.height/2) / key(run).0.height.max(1);
-        Some((scale(width), scale(font.ascent), scale((cell - font.ascent).max(0))))
+        Some((scale(width), scale(ascent), scale((cell - ascent).max(0))))
     }
 
     /// How wide the game measures `run`: its own text routine
@@ -443,10 +560,10 @@ impl Fonts {
     /// text-only Alt target's preferred pointer position.
     pub fn ink_bounds(&self, run: &TextRun) -> Option<[i32; 4]> {
         let want = key(run);
-        let (font, height) = self.fonts.get(&want).and_then(Option::as_ref).map(|f| (f, want.0.height)).or_else(|| {
+        let (font, style, color, height) = self.fonts.get(&want).and_then(Option::as_ref).map(|f| (f, &want.0, want.1, want.0.height)).or_else(|| {
             self.fonts.iter().filter(|((s, _, _), f)| s.face == run.face && f.is_some())
                 .min_by_key(|((s, _, _), _)| (s.height - want.0.height).abs())
-                .and_then(|((s, _, _), f)| f.as_ref().map(|f| (f, s.height)))
+                .and_then(|((s, c, _), f)| f.as_ref().map(|f| (f, s, *c, s.height)))
         })?;
         let scale = |v: i32| v * run.height.abs() / height.max(1);
         let mut cache = self.ink.borrow_mut();
@@ -456,29 +573,24 @@ impl Fonts {
             cache.1.insert(want.clone(), BTreeMap::new());
         }
         let per_font = cache.1.get_mut(&want).expect("inserted above");
-        let mut advances: Vec<i32> = run.text.chars().filter_map(|c| font.glyphs.get(&c)).map(|glyph| scale(glyph.advance)).collect();
+        let mut advances: Vec<i32> = run.text.chars().filter_map(|c| font.advance(c)).map(scale).collect();
         self.fit(run, &mut advances);
         let mut pen = run.x;
         let mut bounds: Option<[i32; 4]> = None;
-        for (c, advance) in run.text.chars().filter(|c| font.glyphs.contains_key(c)).zip(advances) {
-            let Some(glyph) = font.glyphs.get(&c) else { continue };
+        let ascent = font.ascent();
+        for (c, advance) in run.text.chars().filter(|&c| font.contains(c)).zip(advances) {
             if !c.is_whitespace() {
+                let left = match font {
+                    LoadedFont::Metrics(m) => m.glyphs.get(&c).map(|g| g.left).unwrap_or(0),
+                    LoadedFont::Full(f) => f.glyphs.get(&c).map(|g| g.left).unwrap_or(0),
+                };
                 let ink = *per_font.entry(c).or_insert_with(|| {
-                    let mut ink: Option<[i32; 4]> = None;
-                    for (k, _) in glyph.image.pixels.iter().enumerate().filter(|(_, p)| p[3] != 0) {
-                        let x = k as i32 % glyph.image.width as i32;
-                        let y = k as i32 / glyph.image.width as i32;
-                        ink = Some(match ink {
-                            Some([l,t,r,b]) => [l.min(x),t.min(y),r.max(x+1),b.max(y+1)],
-                            None => [x,y,x+1,y+1],
-                        });
-                    }
-                    ink
+                    font.left_and_ink(c, style, color, &self.roots).and_then(|(_, ink)| ink)
                 });
                 if let Some([x, y, right, bottom]) = ink {
-                    let (l, t) = (pen + scale(glyph.left + x), run.y + scale(y - font.ascent));
-                    let (r, b) = (pen + scale(glyph.left + right).max(scale(glyph.left + x) + 1),
-                        run.y + scale(bottom - font.ascent).max(scale(y - font.ascent) + 1));
+                    let (l, t) = (pen + scale(left + x), run.y + scale(y - ascent));
+                    let (r, b) = (pen + scale(left + right).max(scale(left + x) + 1),
+                        run.y + scale(bottom - ascent).max(scale(y - ascent) + 1));
                     bounds = Some(match bounds {
                         Some([bl, bt, br, bb]) => [bl.min(l), bt.min(t), br.max(r), bb.max(b)],
                         None => [l, t, r, b],
@@ -505,8 +617,9 @@ impl Fonts {
     }
 
     /// The entries of `fonts`, with the faces drawn from outlines
-    /// (`outlines`) or without.
-    fn entries(fonts: &BTreeMap<FontKey, Option<GlyphFont>>, outlines: bool) -> String {
+    /// (`outlines`) or without. Uses compact `[font_sheets.*]` tables for
+    /// metrics-loaded fonts instead of 224 individual `[sheets.*]` tables.
+    fn entries(fonts: &BTreeMap<FontKey, Option<LoadedFont>>, outlines: bool) -> String {
         let mut out = String::from("\n# Text glyphs (generated).\n");
         // The faces text is drawn with from outlines at other zooms.
         for (face, file) in OUTLINE_FACES.iter().filter(|_| outlines) {
@@ -517,27 +630,58 @@ impl Fonts {
             let tag = Self::tag(&(style.clone(), [*r, *g, *b], *backdrop));
             let FontStyle { face, height, weight, italic } = style;
             let on = backdrop.map_or(String::new(), |[r, g, b]| format!("/on={r},{g},{b}"));
-            let _ = writeln!(out, "[images.text{n}]\nsource = \"font:{face}/{height}/{r},{g},{b}/{weight}/{}{on}\"\n", *italic as u8);
-            for (k, c) in charset().enumerate() {
-                let Some(glyph) = font.glyphs.get(&c) else { continue };
-                let _ = writeln!(
-                    out,
-                    "[sheets.text{n}_{k}]\nimage = \"text{n}\"\nframe = {k}\ncell = [{}, {}]\nanchor = [{}, {}]\ngroup = \"Text@{tag}\"\nfirst_index = {}\nscaling = \"keep\"\n",
-                    glyph.image.width,
-                    glyph.image.height,
-                    glyph.left,
-                    -font.ascent,
-                    c as u32
-                );
+            match font {
+                LoadedFont::Metrics(metrics) => {
+                    let _ = writeln!(out, "[images.text{n}]\nsource = \"font-sheet:{face}/{height}/{r},{g},{b}/{weight}/{}{on}\"\n", *italic as u8);
+                    let _ = writeln!(out, "[font_sheets.text{n}]\nimage = \"text{n}\"\ngroup = \"Text@{tag}\"\nscaling = \"keep\"\nglyphs = [");
+                    for c in charset() {
+                        let Some(glyph) = metrics.glyphs.get(&c) else { continue };
+                        let _ = writeln!(
+                            out,
+                            "  [{}, {}, {}, {}, {}, {}, {}],",
+                            c as u32,
+                            glyph.sheet_x,
+                            glyph.sheet_y,
+                            glyph.width,
+                            glyph.height,
+                            glyph.left,
+                            -metrics.ascent,
+                        );
+                    }
+                    out.push_str("]\n\n");
+                }
+                LoadedFont::Full(full) => {
+                    let _ = writeln!(out, "[images.text{n}]\nsource = \"font:{face}/{height}/{r},{g},{b}/{weight}/{}{on}\"\n", *italic as u8);
+                    for (k, c) in charset().enumerate() {
+                        let Some(glyph) = full.glyphs.get(&c) else { continue };
+                        let _ = writeln!(
+                            out,
+                            "[sheets.text{n}_{k}]\nimage = \"text{n}\"\nframe = {k}\ncell = [{}, {}]\nanchor = [{}, {}]\ngroup = \"Text@{tag}\"\nfirst_index = {}\nscaling = \"keep\"\n",
+                            glyph.image.width,
+                            glyph.image.height,
+                            glyph.left,
+                            -full.ascent,
+                            c as u32
+                        );
+                    }
+                }
             }
-            // Underline segments, one per glyph advance.
-            let (top, thick) = font.underline;
-            let advances: BTreeSet<i32> = font.glyphs.values().map(|g| g.advance).filter(|&a| a > 0).collect();
-            for a in advances {
+            // Underline segments, one slice per glyph advance from a single
+            // solid bar image.
+            let (top, thick) = font.underline();
+            let advances = font.unique_advances();
+            if thick > 0
+                && let Some(&max_a) = advances.iter().max()
+            {
+                let _ = writeln!(out, "[images.text{n}_line]\nsource = \"solid:{r},{g},{b},255:{max_a}x{thick}\"\n");
                 let _ = writeln!(
                     out,
-                    "[images.text{n}_line{a}]\nsource = \"solid:{r},{g},{b},255:{a}x{thick}\"\n\n[sheets.text{n}_line{a}]\nimage = \"text{n}_line{a}\"\ncell = [{a}, {thick}]\ngrid = [1, 1]\nanchor = [0, {top}]\ngroup = \"TextLine@{tag}\"\nfirst_index = {a}\nscaling = \"keep\"\n"
+                    "[font_sheets.text{n}_line]\nimage = \"text{n}_line\"\ngroup = \"TextLine@{tag}\"\nscaling = \"keep\"\nglyphs = ["
                 );
+                for a in advances {
+                    let _ = writeln!(out, "  [{a}, 0, 0, {a}, {thick}, 0, {top}],");
+                }
+                out.push_str("]\n\n");
             }
         }
         out
@@ -583,28 +727,27 @@ impl Fonts {
             self.outline_fallback(r, clip, compiled, after_pass, out);
             return;
         };
-        if legacy_run(r, font) {
+        if legacy_run(r, font, &key.0, key.1, &self.roots) {
             self.outline_fallback(r, clip, compiled, after_pass, out);
             return;
         }
         let tag = Self::tag(&key);
         // Its glyphs not in the art yet: from the outlines meanwhile.
-        let first = r.text.chars().find(|c| font.glyphs.contains_key(c));
+        let first = r.text.chars().find(|&c| font.contains(c));
         if first.is_some_and(|c| compiled.set(&format!("Text@{tag}/{}", c as u32)).is_none()) {
             self.outline_fallback(r, clip, compiled, after_pass, out);
             return;
         }
         // (At the game's pens: the run ends where the game measured it.)
-        let mut advances: Vec<i32> = r.text.chars().filter_map(|c| font.glyphs.get(&c)).map(|g| g.advance).collect();
+        let mut advances: Vec<i32> = r.text.chars().filter_map(|c| font.advance(c)).collect();
         self.fit(r, &mut advances);
         let mut pen = r.x;
-        for (glyph, advance) in r.text.chars().filter_map(|c| font.glyphs.get(&c).map(|g| (c, g))).zip(advances) {
-            let (c, glyph) = glyph;
+        for ((c, raw_advance), advance) in r.text.chars().filter_map(|c| font.advance(c).map(|a| (c, a))).zip(advances) {
             // Glyphs hold coverage per colour channel (ClearType); the
             // underline is a plain bar.
             // Over a backdrop the glyphs are the finished pixels.
             let glyph_blend = if r.backdrop.is_some() { tile_render::Blend::Alpha } else { tile_render::Blend::Subpixel { color: r.color } };
-            let line = r.underline.then(|| (format!("TextLine@{tag}/{}", glyph.advance), tile_render::Blend::Alpha));
+            let line = r.underline.then(|| (format!("TextLine@{tag}/{raw_advance}"), tile_render::Blend::Alpha));
             for (name, blend) in [Some((format!("Text@{tag}/{}", c as u32), glyph_blend)), line].into_iter().flatten() {
                 let Some((set, _)) = compiled.set(&name) else { continue };
                 out.push(scene::FreeSprite {
@@ -654,22 +797,23 @@ impl Fonts {
         if self.measured_glyphs(r, clip, compiled, after_pass, out, 0) { return; }
         let Some((face, outline)) = compiled.font(&r.face) else { return };
         let want = key(r);
-        let metrics = self.fonts.get(&want).and_then(Option::as_ref).map(|f| (f, want.0.height)).or_else(|| {
+        let metrics = self.fonts.get(&want).and_then(Option::as_ref).map(|f| (f, &want.0, want.1, want.0.height)).or_else(|| {
             self.fonts
                 .iter()
                 .filter(|((s, _, _), f)| s.face == r.face && f.is_some())
                 .min_by_key(|((s, _, _), _)| (s.height - want.0.height).abs())
-                .and_then(|((s, _, _), f)| f.as_ref().map(|f| (f, s.height)))
+                .and_then(|((s, c, _), f)| f.as_ref().map(|f| (f, s, *c, s.height)))
         });
-        let Some((font, height)) = metrics else { return };
+        let Some((font, style, color, height)) = metrics else { return };
         let scale = |v: i32| v * want.0.height / height.max(1);
         let rgb = |[r, g, b]: [u8; 3]| (r as u32) << 16 | (g as u32) << 8 | b as u32;
-        let glyphs: Vec<(char, &Glyph)> = r.text.chars().filter_map(|c| font.glyphs.get(&c).map(|g| (c, g))).collect();
-        let mut advances: Vec<i32> = glyphs.iter().map(|&(c, glyph)| if legacy_c1(c, glyph) { legacy_advance(c, outline, want.0.height).unwrap_or(0) } else { scale(glyph.advance) }).collect();
+        let glyphs: Vec<(char, i32)> = r.text.chars().filter_map(|c| font.advance(c).map(|a| (c, a))).collect();
+        let mut advances: Vec<i32> = glyphs.iter().map(|&(c, adv)| if font.is_legacy_c1(c, style, color, &self.roots) { legacy_advance(c, outline, want.0.height).unwrap_or(0) } else { scale(adv) }).collect();
         // (At the game's pens, the glyphs as wide as there is room for.)
         self.fit(r, &mut advances);
         let em64 = Self::fitting_em(r, outline, glyphs.iter().map(|&(c, _)| c), advances.iter().sum());
         let chars: Vec<char> = glyphs.iter().map(|&(c, _)| c).collect();
+        let underline = font.underline();
         for (&c, (pen, advance)) in chars.iter().zip(self.cells(r, outline, em64, &chars, &advances)) {
             let g = scene::Glyph {
                 font: face,
@@ -683,8 +827,8 @@ impl Fonts {
             };
             out.push(scene::FreeSprite { x: pen, y: r.y, screen: true, after_pass, ticks_per_frame: 1, tint: rgb(r.color), clip, glyph: Some(g), ..Default::default() });
             if r.underline {
-                let thickness = if font.underline.1 > 0 { scale(font.underline.1).max(1) } else { scale(font.underline.1) };
-                let bar = scene::Glyph { bar: Some((scale(font.underline.0), thickness)), key: None, ..g };
+                let thickness = if underline.1 > 0 { scale(underline.1).max(1) } else { scale(underline.1) };
+                let bar = scene::Glyph { bar: Some((scale(underline.0), thickness)), key: None, ..g };
                 out.push(scene::FreeSprite { x: pen, y: r.y, screen: true, after_pass, ticks_per_frame: 1, tint: rgb(r.color), clip, glyph: Some(bar), ..Default::default() });
             }
         }
@@ -704,8 +848,8 @@ impl Fonts {
         let (Some(Some(font)), Some((face, outline))) = (self.fonts.get(&want), compiled.font(&r.face)) else { return false };
         let rgb = |[r, g, b]: [u8; 3]| (r as u32) << 16 | (g as u32) << 8 | b as u32;
         // Windows makes bold of a regular face from weight 600 on.
-        let glyphs: Vec<(char, &Glyph)> = r.text.chars().filter_map(|c| font.glyphs.get(&c).map(|g| (c, g))).collect();
-        let mut advances: Vec<i32> = glyphs.iter().map(|&(c, glyph)| if legacy_c1(c, glyph) { legacy_advance(c, outline, want.0.height).unwrap_or(0) } else { glyph.advance }).collect();
+        let glyphs: Vec<(char, i32)> = r.text.chars().filter_map(|c| font.advance(c).map(|a| (c, a))).collect();
+        let mut advances: Vec<i32> = glyphs.iter().map(|&(c, adv)| if font.is_legacy_c1(c, &want.0, want.1, &self.roots) { legacy_advance(c, outline, want.0.height).unwrap_or(0) } else { adv }).collect();
         // At the game's pens (the run ends where the game measured it, its
         // background around it), the glyphs as wide as there is room for.
         self.fit(r, &mut advances);
@@ -720,9 +864,10 @@ impl Fonts {
             bar: None,
         };
         let chars: Vec<char> = glyphs.iter().map(|&(c, _)| c).collect();
+        let underline = font.underline();
         for (&c, (pen, advance)) in chars.iter().zip(self.cells(r, outline, style.em64, &chars, &advances)) {
             let g = scene::Glyph { ch: outline_char(c), advance, ..style };
-            let bar = r.underline.then_some(scene::Glyph { bar: Some(font.underline), key: None, ..g });
+            let bar = r.underline.then_some(scene::Glyph { bar: Some(underline), key: None, ..g });
             for (g, color) in [Some((g, r.color)), bar.map(|b| (b, r.color))].into_iter().flatten() {
                 out.push(scene::FreeSprite {
                     x: pen,
@@ -818,11 +963,23 @@ mod prune_tests {
         assert!(fonts.used[&key].elapsed() < std::time::Duration::from_secs(60), "admission cannot make prewarm immediately stale");
         // Completion after a long load must start a fresh bounded lifetime.
         fonts.used.insert(key.clone(), std::time::Instant::now() - std::time::Duration::from_secs(120));
-        completed.send((key.clone(), Ok(GlyphFont { ascent: 12, underline: (1, 1), glyphs: Default::default() }))).unwrap();
+        completed
+            .send((
+                key.clone(),
+                Ok(LoadedFont::Metrics(civ3_assets::fonts::FontMetrics {
+                    ascent: 12,
+                    underline: (1, 1),
+                    sheet_size: (16, 12),
+                    glyphs: Default::default(),
+                })),
+            ))
+            .unwrap();
         assert!(fonts.take_loaded());
         assert_eq!(fonts.prune(std::time::Duration::from_secs(60)), 0);
         assert!(fonts.has_new());
-        assert!(fonts.addition().contains("source = \"font:Lucida Sans/12/1,2,3"));
+        let added = fonts.addition();
+        assert!(added.contains("source = \"font-sheet:Lucida Sans/12/1,2,3"));
+        assert!(added.contains("[font_sheets.text0]"));
         assert!(fonts.described.contains(&key));
         // Prewarming does not retain unused glyph pixels forever.
         fonts.used.insert(key.clone(), std::time::Instant::now() - std::time::Duration::from_secs(120));
@@ -835,7 +992,7 @@ mod prune_tests {
         let style = FontStyle { face: "Lucida Sans".into(), height: 12, weight: 400, italic: false };
         let old = (style.clone(), [1, 2, 3], None);
         let reloaded = (style.clone(), [4, 5, 6], None);
-        let font = || GlyphFont { ascent: 12, underline: (1, 1), glyphs: Default::default() };
+        let font = || LoadedFont::Full(GlyphFont { ascent: 12, underline: (1, 1), glyphs: Default::default() });
         let mut fonts = Fonts::default();
         fonts.insert(old.clone(), Ok(font()));
         fonts.described.extend([old.clone(), reloaded.clone()]);
@@ -866,7 +1023,7 @@ mod prune_tests {
         let run = TextRun { x: 10, y: 40, color: [1, 2, 3], face: "Lucida Sans".into(), height: -12, weight: 700, italic: false, underline: true, text: "Ab".into(), backdrop: None };
         let glyph = |advance| civ3_assets::fonts::Glyph { left: 0, advance, extent: advance, image: tile_render::RgbaImage::new(1, 1) };
         let font = GlyphFont { ascent: 12, underline: (1, 1), glyphs: [('A', glyph(8)), ('b', glyph(7))].into_iter().collect() };
-        fonts.fonts.insert(key(&run), Some(font));
+        fonts.fonts.insert(key(&run), Some(font.into()));
         let loader = civ3_assets::loader::Civ3Loader::new(civ3_assets::GameFiles::complete(&install));
         let desc = |fonts: &str| render_desc::Description::parse(&format!("[grid]\nlayout = \"staggered\"\nstep = [64, 32]\n{fonts}")).unwrap().compile_layout(&loader, 256).unwrap();
         assert!(fonts.description().contains("[fonts.\"Lucida Sans\"]\nsource = \"LSANS.TTF\""));
@@ -928,7 +1085,7 @@ pub(crate) mod readiness_tests {
         let cached = key(&run).0.height;
         if cached == run.height.abs() { return; } // A system GDI can supply the exact size.
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(font("x3")));
+        fonts.fonts.insert(key(&run), Some(font("x3").into()));
         let mut compiled = fixture_art(&[], "x3");
         compiled.fonts[0].0 = run.face.clone();
         let native = TextRun { height: -cached, ..run.clone() };
@@ -956,7 +1113,7 @@ pub(crate) mod readiness_tests {
     fn windows_1252_atlas_keys_and_unicode_outlines_keep_the_same_pens() {
         let run = text_run("A\u{92}\u{85}\u{80}éB");
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(font(&run.text)));
+        fonts.fonts.insert(key(&run), Some(font(&run.text).into()));
         let names = glyph_names(&run);
         let compiled = fixture_art(&names, "A’…€éB");
         assert!(fonts.run_ready(&run, &compiled));
@@ -988,7 +1145,7 @@ pub(crate) mod readiness_tests {
         apostrophe.advance = 0;
         apostrophe.image = tile_render::RgbaImage::new(1, 1);
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&old), Some(metrics));
+        fonts.fonts.insert(key(&old), Some(metrics.into()));
         let compiled = fixture_art(&[], "A’B");
         assert!(fonts.run_ready(&run, &compiled));
         let mut fallback = Vec::new();
@@ -1020,7 +1177,7 @@ pub(crate) mod readiness_tests {
         apostrophe.advance = 0;
         apostrophe.image = tile_render::RgbaImage::new(1, 1);
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(metrics));
+        fonts.fonts.insert(key(&run), Some(metrics.into()));
         let names = glyph_names(&run);
         let compiled = fixture_art(&names, "A’B");
         assert!(fonts.run_ready(&run, &compiled));
@@ -1032,7 +1189,9 @@ pub(crate) mod readiness_tests {
         assert_eq!(pens(&fallback), [(10, 'A', 5), (15, '’', 6), (21, 'B', 7)]);
         assert_eq!(pens(&fallback), pens(&zoomed));
         assert!(!fonts.run_ready(&run, &fixture_art(&names, "")), "a named blank atlas glyph cannot substitute for unavailable outlines");
-        fonts.fonts.get_mut(&key(&run)).unwrap().as_mut().unwrap().glyphs.remove(&'B');
+        if let Some(Some(LoadedFont::Full(full))) = fonts.fonts.get_mut(&key(&run)) {
+            full.glyphs.remove(&'B');
+        }
         assert!(!fonts.run_ready(&run, &compiled), "a complete face cannot replace missing layout metrics");
     }
 
@@ -1043,9 +1202,11 @@ pub(crate) mod readiness_tests {
         let run = TextRun { x: 717, y: 884, color: [248; 3], face: "Lucida Sans".into(), height: -10, weight: 0, italic: false, underline: false, text: "Sid Meier\u{92}s Civilization III, 2K Games, the 2K Games logo, and Take-Two Interactive Software are all".into(), backdrop: None };
         let Ok(metrics) = civ3_assets::fonts::load(&files, &key(&run).0, run.color) else { return eprintln!("no real Lucida cache, skipped") };
         if files.read("LSANS.TTF").is_err() { return eprintln!("no LSANS.TTF, skipped"); }
-        let legacy = legacy_run(&run, &metrics);
+        let loaded_font: LoadedFont = metrics.clone().into();
+        let legacy = legacy_run(&run, &loaded_font, &key(&run).0, run.color, files.roots());
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(metrics.clone()));
+        fonts.roots = files.roots().to_vec();
+        fonts.fonts.insert(key(&run), Some(loaded_font));
         let description = render_desc::Description::parse(&format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", fonts.description())).unwrap();
         let loader = civ3_assets::loader::Civ3Loader::new(files);
         let compiled = description.compile(&loader, 256).unwrap();
@@ -1083,7 +1244,7 @@ pub(crate) mod readiness_tests {
     fn a_partial_atlas_is_not_a_complete_run() {
         let run = text_run("AB");
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(font("AB")));
+        fonts.fonts.insert(key(&run), Some(font("AB").into()));
         let names = glyph_names(&run);
         let partial = fixture_art(&names[..1], "AB");
         let mut drawn = Vec::new();
@@ -1101,7 +1262,7 @@ pub(crate) mod readiness_tests {
     fn unavailable_glyph_placeholders_do_not_make_text_ready() {
         let run = text_run("A");
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(font("A")));
+        fonts.fonts.insert(key(&run), Some(font("A").into()));
         let name = &glyph_names(&run)[0];
         let description = format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n[images.glyph]\nsource = \"solid:255,255,255,255:8x2\"\n[sheets.glyph]\nimage = \"glyph\"\ncell = [8, 2]\ngrid = [1, 1]\n[sets.\"{name}\"]\nframes = [\"glyph/0\"]\n");
         let description = render_desc::Description::parse(&description).unwrap();
@@ -1118,7 +1279,7 @@ pub(crate) mod readiness_tests {
         let mut run = text_run("A");
         run.underline = true;
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(font("A")));
+        fonts.fonts.insert(key(&run), Some(font("A").into()));
         let mut names = glyph_names(&run);
         let fallback = fixture_art(&[], "A");
         assert!(fonts.run_ready(&run, &fallback));
@@ -1130,7 +1291,7 @@ pub(crate) mod readiness_tests {
         names.push(format!("TextLine@{}/6", Fonts::tag(&key(&run))));
         assert!(fonts.run_ready(&run, &fixture_art(&names, "A")));
         let spaces = TextRun { text: " ".into(), ..run.clone() };
-        fonts.fonts.insert(key(&spaces), Some(font(" A")));
+        fonts.fonts.insert(key(&spaces), Some(font(" A").into()));
         assert!(!fonts.run_ready(&spaces, &fixture_art(&glyph_names(&spaces), " A")), "underlined spaces still need visible bars");
     }
 
@@ -1145,7 +1306,7 @@ pub(crate) mod readiness_tests {
         assert!(fonts.run_loading(&run));
         assert!(!fonts.run_ready(&run, &compiled), "outlines without any metrics cannot lay out the run");
         let old = TextRun { height: -10, color: [4, 5, 6], ..run.clone() };
-        fonts.fonts.insert(key(&old), Some(font("AB")));
+        fonts.fonts.insert(key(&old), Some(font("AB").into()));
         assert!(fonts.run_ready(&run, &compiled), "supported fallback can draw while exact metrics load");
         assert!(fonts.run_loading(&run));
         fonts.fonts.remove(&key(&old));
@@ -1153,7 +1314,7 @@ pub(crate) mod readiness_tests {
         assert!(fonts.take_loaded());
         assert!(!fonts.run_loading(&run));
         assert!(!fonts.run_ready(&run, &compiled));
-        fonts.fonts.insert(key(&old), Some(font("AB")));
+        fonts.fonts.insert(key(&old), Some(font("AB").into()));
         assert!(fonts.run_ready(&run, &compiled), "a failed exact load can use supported nearest-height metrics");
         assert!(!fonts.run_ready(&run, &fixture_art(&[], "A")), "outline fallback must support the whole run");
     }
@@ -1162,7 +1323,7 @@ pub(crate) mod readiness_tests {
     fn exact_metrics_can_use_outlines_until_the_atlas_arrives() {
         let run = text_run("AB");
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(font("AB")));
+        fonts.fonts.insert(key(&run), Some(font("AB").into()));
         assert!(fonts.run_ready(&run, &fixture_art(&[], "AB")));
         assert!(!fonts.run_ready(&run, &fixture_art(&[], "A")));
         assert!(!fonts.run_ready(&run, &fixture_art(&[], "")));
@@ -1178,7 +1339,7 @@ pub(crate) mod readiness_tests {
         });
         f.glyphs.get_mut(&'A').unwrap().left = -1;
         let mut fonts = Fonts::default();
-        fonts.fonts.insert(key(&run), Some(f));
+        fonts.fonts.insert(key(&run), Some(f.into()));
         assert_eq!(fonts.ink_bounds(&run), Some([11,13,15,6]));
         fonts.set_game_width(&run, 15);
         assert_eq!(fonts.ink_bounds(&run), Some([11,13,9,6]), "anchors follow fitted pens");
@@ -1186,10 +1347,53 @@ pub(crate) mod readiness_tests {
         let mut enlarged = run.clone();
         enlarged.height = -24;
         assert_eq!(fonts.ink_bounds(&enlarged), Some([12,6,30,12]), "nearest loaded metrics scale with their actual rendering");
-        fonts.insert(key(&run), Ok(font("A ")));
+        fonts.insert(key(&run), Ok(font("A ").into()));
         assert_eq!(fonts.ink_bounds(&run), Some([10,10,13,1]), "reloaded fonts invalidate cached ink bounds");
         assert_eq!(fonts.ink_bounds(&text_run("   ")), None);
         assert_eq!(Fonts::default().ink_bounds(&run), None);
+    }
+
+    #[test]
+    fn compact_font_sheets_compile_bit_identical_to_per_glyph_sheets() {
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
+        let files = GameFiles::complete(&install);
+        let style = FontStyle { face: "Lucida Sans".into(), height: 12, weight: 0, italic: false };
+        let color = [248, 224, 192];
+        let Ok(full) = civ3_assets::fonts::load(&files, &style, color) else { return };
+        let metrics = civ3_assets::fonts::load_metrics(&files, &style).unwrap();
+        let k = (FontStyle { height: civ3_assets::fonts::available_height(&style), ..style }, color, Some([255, 0, 255]));
+        let mut full_fonts = Fonts::default();
+        full_fonts.fonts.insert(k.clone(), Some(LoadedFont::Full(full)));
+        let mut compact_fonts = Fonts::default();
+        compact_fonts.fonts.insert(k, Some(LoadedFont::Metrics(metrics)));
+        let full_toml = format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", full_fonts.description());
+        let compact_toml = format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", compact_fonts.description());
+        assert!(compact_toml.contains("[font_sheets.text0]"));
+        assert!(compact_toml.len() * 2 < full_toml.len(), "compact font TOML should be much smaller: {} vs {}", compact_toml.len(), full_toml.len());
+        let loader = civ3_assets::loader::Civ3Loader::new(files);
+        let c_full = render_desc::Description::parse(&full_toml).unwrap().compile(&loader, 512).unwrap();
+        let c_compact = render_desc::Description::parse(&compact_toml).unwrap().compile(&loader, 512).unwrap();
+        let full_names: BTreeSet<&str> = c_full.sprite_names.iter().map(String::as_str).collect();
+        let compact_names: BTreeSet<&str> = c_compact.sprite_names.iter().map(String::as_str).collect();
+        assert_eq!(full_names, compact_names);
+        for name in &full_names {
+            let a = c_full.atlas.sprites[c_full.sprite(name).unwrap().0 as usize];
+            let b = c_compact.atlas.sprites[c_compact.sprite(name).unwrap().0 as usize];
+            let (mut na, mut nb) = (a, b);
+            (na.page, na.atlas_x, na.atlas_y) = (0, 0, 0);
+            (nb.page, nb.atlas_x, nb.atlas_y) = (0, 0, 0);
+            assert_eq!((na.sampling, nb.sampling), (0, 0));
+            (na.sampling_origin_x, na.sampling_origin_y) = (0, 0);
+            (nb.sampling_origin_x, nb.sampling_origin_y) = (0, 0);
+            assert_eq!(na, nb, "sprite metadata mismatch for {name}");
+            for y in 0..a.height {
+                for x in 0..a.width {
+                    let pa = c_full.atlas.pages[a.page as usize].get(a.atlas_x + x, a.atlas_y + y);
+                    let pb = c_compact.atlas.pages[b.page as usize].get(b.atlas_x + x, b.atlas_y + y);
+                    assert_eq!(pa, pb, "pixel mismatch for {name} at ({x}, {y})");
+                }
+            }
+        }
     }
 
 }
@@ -1248,11 +1452,12 @@ mod window_resolution_tests {
         let prefs: Vec<TextRun> = [(16, "Preferences"), (14, "Display"), (13, "Pixel scale"), (12, "Menu scale 100%"), (11, "Smooth menu scrolling")]
             .iter().enumerate().map(|(i, &(h, text))| run(mx + 64, my + 90 + 44 * i as i32, h, [250, 236, 200], text)).collect();
         let mut fonts = Fonts::default();
+        fonts.roots = files.roots().to_vec();
         for r in title.iter().chain(&prefs) {
             let key = key(r);
             if fonts.fonts.contains_key(&key) { continue; }
-            let Ok(metrics) = civ3_assets::fonts::load(&files, &key.0, r.color) else { return eprintln!("no Lucida Sans glyph sheets of {:?}, skipped", key.0) };
-            fonts.fonts.insert(key, Some(metrics));
+            let Ok(metrics) = civ3_assets::fonts::load_metrics(&files, &key.0) else { return eprintln!("no Lucida Sans glyph sheets of {:?}, skipped", key.0) };
+            fonts.fonts.insert(key, Some(metrics.into()));
         }
         let description = render_desc::Description::parse(&format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", fonts.description())).unwrap();
         let compiled = description.compile(&civ3_assets::loader::Civ3Loader::new(files), 1024).unwrap();
@@ -1354,11 +1559,12 @@ mod fit_tests {
             run(16, 0, "Wonderful! We have built the Pyramids."),
         ];
         let mut fonts = Fonts::default();
+        fonts.roots = files.roots().to_vec();
         for r in &runs {
             let key = key(r);
             if fonts.fonts.contains_key(&key) { continue; }
-            let Ok(metrics) = civ3_assets::fonts::load(&files, &key.0, r.color) else { return eprintln!("no Lucida Sans glyph sheets of {:?}, skipped", key.0) };
-            fonts.fonts.insert(key, Some(metrics));
+            let Ok(metrics) = civ3_assets::fonts::load_metrics(&files, &key.0) else { return eprintln!("no Lucida Sans glyph sheets of {:?}, skipped", key.0) };
+            fonts.fonts.insert(key, Some(metrics.into()));
         }
         let description = render_desc::Description::parse(&format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", fonts.description())).unwrap();
         let compiled = description.compile(&civ3_assets::loader::Civ3Loader::new(files), 1024).unwrap();
@@ -1400,7 +1606,7 @@ mod fit_tests {
         let mut before = Vec::new();
         fonts.run_sprites(&run, None, &compiled, u32::MAX, &mut before);
         assert_eq!(before.iter().filter(|s| s.glyph.unwrap().bar.is_none()).map(|s| s.x).collect::<Vec<_>>(), [10, 13, 21]);
-        fonts.fonts.insert(key(&run), Some(font("AB")));
+        fonts.fonts.insert(key(&run), Some(font("AB").into()));
         let names: Vec<String> = run.text.chars().collect::<BTreeSet<_>>().into_iter().map(|c| format!("Text@{}/{}", Fonts::tag(&key(&run)), c as u32)).collect();
         let ready = fixture_art(&names, "AB");
         assert!(fonts.run_ready(&run, &ready), "exact metrics and atlas art have arrived");

@@ -63,8 +63,9 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes([self.u8()?, self.u8()?, self.u8()?, self.u8()?]))
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], FlcError> {
-        let s = self.bytes.get(self.at..self.at + n).ok_or(FlcError::Truncated)?;
-        self.at += n;
+        let end = self.at.checked_add(n).ok_or(FlcError::Truncated)?;
+        let s = self.bytes.get(self.at..end).ok_or(FlcError::Truncated)?;
+        self.at = end;
         Ok(s)
     }
 }
@@ -81,11 +82,29 @@ const BLACK: u16 = 13;
 const BYTE_RUN: u16 = 15;
 const FLI_COPY: u16 = 16;
 
+/// Files up to this size are read in a single I/O call by [`dimensions`] and
+/// [`layout_file`] to avoid hundreds of per-chunk seek+read syscalls.
+const SINGLE_READ_LIMIT: u64 = 2 * 1024 * 1024;
+
 /// The frame size and how many frames [`decode`] makes of the file at
-/// `file`, from its header and the headers of its chunks (their bodies are
-/// skipped, not read).
+/// `file`, from its header and the headers of its chunks. Small files (up to
+/// 2 MiB) are read once into memory to avoid per-chunk seek/read syscalls.
 pub fn dimensions(file: &mut (impl std::io::Read + std::io::Seek)) -> Result<(u32, u32, usize), FlcError> {
-    let layout = read_layout(file, true)?;
+    let layout = read_layout_fast(file, true)?;
+    Ok((layout.width, layout.height, layout.frames))
+}
+
+/// Fast single-read [`Layout`] for a file on disk: reads files up to 2 MiB in
+/// one call and falls back to seeking [`layout_reader`] for larger files.
+pub fn layout_file(path: &std::path::Path) -> Result<Layout, FlcError> {
+    let mut file = std::fs::File::open(path).map_err(|_| FlcError::NotFlc)?;
+    read_layout_fast(&mut file, false)
+}
+
+/// Fast single-read [`dimensions`] for a file on disk.
+pub fn dimensions_file(path: &std::path::Path) -> Result<(u32, u32, usize), FlcError> {
+    let mut file = std::fs::File::open(path).map_err(|_| FlcError::NotFlc)?;
+    let layout = read_layout_fast(&mut file, true)?;
     Ok((layout.width, layout.height, layout.frames))
 }
 
@@ -97,6 +116,34 @@ pub fn dimensions(file: &mut (impl std::io::Read + std::io::Seek)) -> Result<(u3
 /// The reader must represent a whole file and support seeking to its end.
 pub fn layout_reader(file: &mut (impl std::io::Read + std::io::Seek)) -> Result<Layout, FlcError> {
     read_layout(file, false)
+}
+
+fn read_layout_fast(file: &mut (impl std::io::Read + std::io::Seek), check_depth: bool) -> Result<Layout, FlcError> {
+    use std::io::SeekFrom;
+    let len = file.seek(SeekFrom::End(0)).map_err(|_| FlcError::NotFlc)?;
+    if len < 128 {
+        return Err(FlcError::NotFlc);
+    }
+    if len <= SINGLE_READ_LIMIT {
+        file.seek(SeekFrom::Start(0)).map_err(|_| FlcError::NotFlc)?;
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes).map_err(|_| FlcError::Truncated)?;
+        if check_depth {
+            if bytes.len() < 128 {
+                return Err(FlcError::NotFlc);
+            }
+            let magic = u16::from_le_bytes([bytes[4], bytes[5]]);
+            if magic != FLC_MAGIC && magic != FLI_MAGIC {
+                return Err(FlcError::NotFlc);
+            }
+            let depth = u16::from_le_bytes([bytes[12], bytes[13]]);
+            if depth != 8 && depth != 0 {
+                return Err(FlcError::Depth(depth));
+            }
+        }
+        return layout(&bytes);
+    }
+    read_layout(file, check_depth)
 }
 
 fn read_layout(file: &mut (impl std::io::Read + std::io::Seek), check_depth: bool) -> Result<Layout, FlcError> {
@@ -159,7 +206,7 @@ pub fn layout(bytes: &[u8]) -> Result<Layout, FlcError> {
     };
     r.at = first_frame;
     let mut frames = 0;
-    while r.at + 6 <= bytes.len() {
+    while r.at.checked_add(6).is_some_and(|end| end <= bytes.len()) {
         let start = r.at;
         let size = r.u32()? as usize;
         let kind = r.u16()?;
@@ -167,7 +214,10 @@ pub fn layout(bytes: &[u8]) -> Result<Layout, FlcError> {
             return Err(FlcError::Truncated);
         }
         frames += (kind == FRAME_CHUNK) as usize;
-        r.at = start + size;
+        r.at = match start.checked_add(size) {
+            Some(next) => next,
+            None => break,
+        };
     }
     Ok(Layout { width, height, frames, header })
 }
@@ -201,39 +251,47 @@ pub fn decode(bytes: &[u8]) -> Result<Flc, FlcError> {
         128
     };
 
-    let mut canvas = vec![0u8; (width * height) as usize];
+    let canvas_len = (width as usize).checked_mul(height as usize).ok_or(FlcError::Truncated)?;
+    let mut canvas = vec![0u8; canvas_len];
     let mut palette = Palette::default();
-    let mut frames = Vec::with_capacity(frame_count);
+    let mut frames = Vec::with_capacity(frame_count.min(4096));
     r.at = first_frame;
     // Decode every frame chunk in the file: Civilization III files hold more
     // than the header's frame count (one extra per direction).
-    while r.at + 6 <= bytes.len() {
+    while r.at.checked_add(6).is_some_and(|end| end <= bytes.len()) {
         let start = r.at;
         let size = r.u32()? as usize;
         let kind = r.u16()?;
         if size < 6 {
             return Err(FlcError::Truncated);
         }
+        let next_frame = start.checked_add(size);
         if kind != FRAME_CHUNK {
             // Prefix chunks and the like: skip.
-            r.at = start + size;
+            r.at = match next_frame {
+                Some(next) => next,
+                None => break,
+            };
             continue;
         }
         let chunks = r.u16()?;
         let delay_ms = r.u16()?;
-        r.at = start + 16;
+        r.at = start.checked_add(16).ok_or(FlcError::Truncated)?;
+        let frame_end = next_frame.map_or(bytes.len(), |end| end.min(bytes.len()));
         for _ in 0..chunks {
             let cstart = r.at;
             let declared = r.u32()? as usize;
             let ckind = r.u16()?;
             // Civilization III's exporter leaves the size of palette chunks
-            // uninitialised (0xCDCDCDCD). A size running past the frame is
-            // therefore treated as unknown: decode up to the frame end and
-            // advance by what the chunk actually consumed.
-            let frame_end = (start + size).min(bytes.len());
-            let trusted = declared >= 6 && cstart + declared <= frame_end;
-            let body_end = if trusted { cstart + declared } else { frame_end };
-            let body = &bytes.get(cstart + 6..body_end).ok_or(FlcError::Truncated)?;
+            // uninitialised (0xCDCDCDCD). A size running past the frame (or
+            // overflowing 32-bit `usize`) is therefore treated as unknown:
+            // decode up to the frame end and advance by what the chunk
+            // actually consumed.
+            let cend = cstart.checked_add(declared);
+            let trusted = declared >= 6 && cend.is_some_and(|end| end <= frame_end);
+            let body_start = cstart.checked_add(6).ok_or(FlcError::Truncated)?;
+            let body_end = if trusted { cend.unwrap() } else { frame_end };
+            let body = bytes.get(body_start..body_end).ok_or(FlcError::Truncated)?;
             let mut c = Reader { bytes: body, at: 0 };
             let decoded = match ckind {
                 COLOR_256 => apply_colors(&mut c, &mut palette, |v| v),
@@ -252,10 +310,17 @@ pub fn decode(bytes: &[u8]) -> Result<Flc, FlcError> {
                 _ => Ok(()), // postage stamps, etc.
             };
             decoded.map_err(|e| FlcError::InChunk { frame: frames.len(), chunk: ckind, source: Box::new(e) })?;
-            r.at = if trusted { cstart + declared } else { cstart + 6 + c.at };
+            r.at = if trusted {
+                cend.unwrap()
+            } else {
+                body_start.checked_add(c.at).ok_or(FlcError::Truncated)?
+            };
         }
-        r.at = start + size;
         frames.push(Frame { pixels: canvas.clone(), palette: palette.clone(), delay_ms });
+        r.at = match next_frame {
+            Some(next) => next,
+            None => break,
+        };
     }
     Ok(Flc { width, height, speed_ms, header_frames: frame_count, frames, header })
 }
@@ -304,6 +369,9 @@ fn byte_run(c: &mut Reader, canvas: &mut [u8], width: usize, height: usize) -> R
 
 /// Word-oriented delta (FLC chunk 7, "SS2").
 fn delta_flc(c: &mut Reader, canvas: &mut [u8], width: usize) -> Result<(), FlcError> {
+    if width == 0 {
+        return Err(FlcError::Truncated);
+    }
     let height = canvas.len() / width;
     let lines = c.u16()?;
     let mut y = 0usize;
@@ -313,7 +381,10 @@ fn delta_flc(c: &mut Reader, canvas: &mut [u8], width: usize) -> Result<(), FlcE
         let packets = loop {
             let w = c.u16()?;
             match w >> 14 {
-                0b11 => y += (-(w as i16) as i32) as usize,
+                0b11 => {
+                    let skip = (-(w as i16) as i32) as usize;
+                    y = y.checked_add(skip).ok_or(FlcError::Truncated)?;
+                }
                 0b10 => {
                     if y < height {
                         canvas[y * width + width - 1] = w as u8;
@@ -324,24 +395,27 @@ fn delta_flc(c: &mut Reader, canvas: &mut [u8], width: usize) -> Result<(), FlcE
         };
         let mut x = 0usize;
         for _ in 0..packets {
-            x += c.u8()? as usize;
+            x = x.checked_add(c.u8()? as usize).ok_or(FlcError::Truncated)?;
             let n = c.i8()?;
             if n >= 0 {
                 let data = c.take(n as usize * 2)?;
-                let at = y * width + x;
-                canvas.get_mut(at..at + data.len()).ok_or(FlcError::Truncated)?.copy_from_slice(data);
-                x += data.len();
+                let at = y.checked_mul(width).and_then(|o| o.checked_add(x)).ok_or(FlcError::Truncated)?;
+                let end = at.checked_add(data.len()).ok_or(FlcError::Truncated)?;
+                canvas.get_mut(at..end).ok_or(FlcError::Truncated)?.copy_from_slice(data);
+                x = x.checked_add(data.len()).ok_or(FlcError::Truncated)?;
             } else {
                 let (a, b) = (c.u8()?, c.u8()?);
                 for _ in 0..-(n as i32) {
-                    let at = y * width + x;
-                    *canvas.get_mut(at).ok_or(FlcError::Truncated)? = a;
-                    *canvas.get_mut(at + 1).ok_or(FlcError::Truncated)? = b;
-                    x += 2;
+                    let at = y.checked_mul(width).and_then(|o| o.checked_add(x)).ok_or(FlcError::Truncated)?;
+                    let end = at.checked_add(2).ok_or(FlcError::Truncated)?;
+                    let pair = canvas.get_mut(at..end).ok_or(FlcError::Truncated)?;
+                    pair[0] = a;
+                    pair[1] = b;
+                    x = x.checked_add(2).ok_or(FlcError::Truncated)?;
                 }
             }
         }
-        y += 1;
+        y = y.checked_add(1).ok_or(FlcError::Truncated)?;
     }
     Ok(())
 }
@@ -354,21 +428,23 @@ fn delta_fli(c: &mut Reader, canvas: &mut [u8], width: usize) -> Result<(), FlcE
         let packets = c.u8()?;
         let mut x = 0usize;
         for _ in 0..packets {
-            x += c.u8()? as usize;
+            x = x.checked_add(c.u8()? as usize).ok_or(FlcError::Truncated)?;
             let n = c.i8()?;
-            let at = y * width + x;
+            let at = y.checked_mul(width).and_then(|o| o.checked_add(x)).ok_or(FlcError::Truncated)?;
             if n >= 0 {
                 let data = c.take(n as usize)?;
-                canvas.get_mut(at..at + data.len()).ok_or(FlcError::Truncated)?.copy_from_slice(data);
-                x += data.len();
+                let end = at.checked_add(data.len()).ok_or(FlcError::Truncated)?;
+                canvas.get_mut(at..end).ok_or(FlcError::Truncated)?.copy_from_slice(data);
+                x = x.checked_add(data.len()).ok_or(FlcError::Truncated)?;
             } else {
                 let v = c.u8()?;
                 let n = (-(n as i32)) as usize;
-                canvas.get_mut(at..at + n).ok_or(FlcError::Truncated)?.fill(v);
-                x += n;
+                let end = at.checked_add(n).ok_or(FlcError::Truncated)?;
+                canvas.get_mut(at..end).ok_or(FlcError::Truncated)?.fill(v);
+                x = x.checked_add(n).ok_or(FlcError::Truncated)?;
             }
         }
-        y += 1;
+        y = y.checked_add(1).ok_or(FlcError::Truncated)?;
     }
     Ok(())
 }
@@ -488,6 +564,66 @@ mod layout_reader_tests {
         bytes[12..14].copy_from_slice(&16u16.to_le_bytes());
         assert_eq!(layout_reader(&mut Cursor::new(&bytes)).unwrap(), layout(&bytes).unwrap());
         assert!(matches!(dimensions(&mut Cursor::new(&bytes)), Err(FlcError::Depth(16))));
+    }
+
+    #[test]
+    fn delta_flc_rejects_zero_width_without_div_by_zero_panic() {
+        let mut body = Vec::new();
+        // Subchunk: DELTA_FLC (7) with 1 line
+        body.extend_from_slice(&8u32.to_le_bytes());
+        body.extend_from_slice(&DELTA_FLC.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        let frame_size = (16 + body.len()) as u32;
+        let mut bytes = vec![0u8; 128];
+        bytes[4..6].copy_from_slice(&FLC_MAGIC.to_le_bytes());
+        bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&0u16.to_le_bytes()); // width == 0
+        bytes[10..12].copy_from_slice(&4u16.to_le_bytes());
+        bytes[12..14].copy_from_slice(&8u16.to_le_bytes());
+        bytes[80..84].copy_from_slice(&128u32.to_le_bytes());
+        bytes.extend_from_slice(&frame_size.to_le_bytes());
+        bytes.extend_from_slice(&FRAME_CHUNK.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // 1 subchunk
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 6]);
+        bytes.extend_from_slice(&body);
+        assert!(matches!(decode(&bytes), Err(FlcError::InChunk { chunk: DELTA_FLC, .. })));
+    }
+
+    #[test]
+    fn decode_handles_uninitialized_0xcdcdcdcd_palette_chunk_size_safely() {
+        let mut body = Vec::new();
+        // Subchunk 1: COLOR_256 with Civ3's uninitialized 0xCDCDCDCD size (1 packet, skip 0, 1 colour = (11, 22, 33)).
+        body.extend_from_slice(&0xCDCD_CDCDu32.to_le_bytes());
+        body.extend_from_slice(&COLOR_256.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes()); // 1 packet
+        body.push(0); // skip 0
+        body.push(1); // 1 colour
+        body.extend_from_slice(&[11, 22, 33]);
+        // Subchunk 2: FLI_COPY for a 2x2 frame
+        body.extend_from_slice(&10u32.to_le_bytes());
+        body.extend_from_slice(&FLI_COPY.to_le_bytes());
+        body.extend_from_slice(&[5, 6, 7, 8]);
+
+        let frame_size = (16 + body.len()) as u32;
+        let mut bytes = vec![0u8; 128];
+        bytes[4..6].copy_from_slice(&FLC_MAGIC.to_le_bytes());
+        bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&2u16.to_le_bytes());
+        bytes[12..14].copy_from_slice(&8u16.to_le_bytes());
+        bytes[80..84].copy_from_slice(&128u32.to_le_bytes());
+        bytes.extend_from_slice(&frame_size.to_le_bytes());
+        bytes.extend_from_slice(&FRAME_CHUNK.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // 2 subchunks
+        bytes.extend_from_slice(&50u16.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 6]);
+        bytes.extend_from_slice(&body);
+
+        let flc = decode(&bytes).unwrap();
+        assert_eq!(flc.frames.len(), 1);
+        assert_eq!(flc.frames[0].palette.get(0), Rgb(11, 22, 33));
+        assert_eq!(flc.frames[0].pixels, vec![5, 6, 7, 8]);
     }
 
     #[test]

@@ -29,7 +29,9 @@ impl Options {
             ready: None,
             paths: Default::default(),
         };
-        options.paths.prefix = std::env::var_os("WINEPREFIX").map(PathBuf::from);
+        options.paths.prefix = std::env::var_os("WINEPREFIX")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let mut args = std::env::args().skip(1);
         while let Some(flag) = args.next() {
             if flag == "--help" {
@@ -50,7 +52,9 @@ impl Options {
                         .to_owned()
                 }
                 "--ready-file" => options.ready = Some(value.into()),
-                "--wine-prefix" => options.paths.prefix = Some(value.into()),
+                "--wine-prefix" => {
+                    options.paths.prefix = (!value.is_empty()).then(|| value.into())
+                }
                 "--map-root" => options.paths.add(&value)?,
                 _ => return Err(format!("unknown option {flag}")),
             }
@@ -213,97 +217,126 @@ fn session(
     result
 }
 
-fn run(options: Options) -> Result<(), String> {
-    let max_texture =
-        tile_render::gpu::max_texture_dimension().ok_or("no native graphics adapter")?;
-    let listener = TcpListener::bind(options.listen).map_err(|e| e.to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let address = listener.local_addr().map_err(|e| e.to_string())?;
-    let _ready = ready_file(options.ready.as_ref(), address).map_err(|e| e.to_string())?;
-    log::info!("native viewer listening on {address}, texture limit {max_texture}");
-    // The first launch after a bridge update waits minutes for FEX to translate
-    // the bridge before it connects; the launcher stops a viewer it outlives.
-    let deadline = Instant::now() + Duration::from_secs(900);
-    let (stream, fullscreen) = loop {
+fn wait_max_texture(assets: &tile_viewer::Assets, stop: &AtomicBool) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err("viewer stopped before GPU adapter was ready".into());
+        }
+        if let Some(dim) = assets.wait_max_texture_dimension(Duration::from_millis(50)) {
+            return Ok(dim);
+        }
         if Instant::now() >= deadline {
-            return Err("no game connected within 15 minutes".into());
+            return Err("no native graphics adapter".into());
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                match viewer_transport::accept(stream, &options.token, max_texture) {
-                    Ok(accepted) => break accepted,
-                    Err(error) => log::warn!("rejected viewer connection: {error}"),
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    };
-    drop(listener);
+    }
+}
+
+fn run(options: Options) -> Result<(), String> {
     let (driver, display) = scene::connect();
+    let assets = tile_viewer::Assets::pending();
     let jobs = Arc::new(art::ArtJobs::default());
     let state = Arc::new(art::State::default());
+    let _ = state.assets.set(assets.clone());
     let stop = Arc::new(AtomicBool::new(false));
     let (outgoing, outputs) = mpsc::sync_channel(32);
-    let (initial_tx, initial) = mpsc::sync_channel(1);
-    let worker = art::worker(
-        jobs.clone(),
-        state.clone(),
-        options.paths,
-        max_texture,
-        initial_tx,
-        outgoing.clone(),
-    )
-    .map_err(|e| e.to_string())?;
+    let (net_result_tx, net_result_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
     let network_stop = stop.clone();
     let network_jobs = jobs.clone();
+    let network_assets = assets.clone();
+    let worker_outgoing = outgoing.clone();
     let network = std::thread::Builder::new()
         .name("viewer-session".into())
         .spawn(move || {
-            let result = session(
-                stream,
-                driver,
-                network_jobs,
-                state,
-                network_stop.clone(),
-                outputs,
-            );
+            let res: Result<(), String> = (|| {
+                let max_texture = wait_max_texture(&network_assets, &network_stop)?;
+                let listener = TcpListener::bind(options.listen).map_err(|e| e.to_string())?;
+                listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+                let address = listener.local_addr().map_err(|e| e.to_string())?;
+                let _ready =
+                    ready_file(options.ready.as_ref(), address).map_err(|e| e.to_string())?;
+                log::info!("native viewer listening on {address}, texture limit {max_texture}");
+                // The first launch after a bridge update waits minutes for FEX to translate
+                // the bridge before it connects; the launcher stops a viewer it outlives.
+                let deadline = Instant::now() + Duration::from_secs(900);
+                let (stream, _fullscreen) = loop {
+                    if network_stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("no game connected within 15 minutes".into());
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            match viewer_transport::accept(stream, &options.token, max_texture) {
+                                Ok(accepted) => break accepted,
+                                Err(error) => log::warn!("rejected viewer connection: {error}"),
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20))
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                };
+                drop(listener);
+                let worker = art::worker(
+                    network_jobs.clone(),
+                    state.clone(),
+                    options.paths,
+                    max_texture,
+                    None,
+                    worker_outgoing,
+                )
+                .map_err(|e| e.to_string())?;
+                let session_res = session(
+                    stream,
+                    driver,
+                    network_jobs.clone(),
+                    state,
+                    network_stop.clone(),
+                    outputs,
+                );
+                network_jobs.close();
+                let _ = worker.join();
+                if let Err(error) = session_res {
+                    log::warn!("game connection: {error}");
+                }
+                Ok(())
+            })();
             network_stop.store(true, Ordering::Release);
-            if let Err(error) = result {
-                log::warn!("game connection: {error}");
-            }
+            let _ = net_result_tx.send(res);
         })
         .map_err(|e| e.to_string())?;
+
     let guard = StopGuard {
         stop: stop.clone(),
         outgoing,
     };
-    let result = (|| {
-        let assets = loop {
-            match initial.recv_timeout(Duration::from_millis(50)) {
-                Ok(assets) => break assets?,
-                Err(mpsc::RecvTimeoutError::Timeout) if !stop.load(Ordering::Acquire) => {}
-                _ => return Err("game disconnected before initial art was ready".into()),
-            }
-        };
-        let config = tile_viewer::ViewerConfig {
-            shaders: civ3_ui::viewer::SHADERS,
-            extensions: civ3_ui::viewer::extensions(),
-            settings_path: civ3_ui::viewer::settings_path(),
-            startup_ready_file: civ3_ui::viewer::startup_ready_file(),
-            launcher_scale: civ3_ui::viewer::launcher_scale(),
-            title: "Civ III (native renderer)".into(),
-            application_icon: icon::application(),
-            size: (1024, 768),
-            fullscreen,
-            overhang: (128, 128, 128, 128),
-            recording_dir: civ3_ui::viewer::recording_dir(None),
-            ..Default::default()
-        };
-        tile_viewer::run_until(config, assets, display, stop.clone()).map_err(|e| e.to_string())
-    })();
+    let settings_path = civ3_ui::viewer::settings_path();
+    let fullscreen = !civ3_ui::viewer::load_settings(&settings_path)
+        .map_or(true, |s| s.display.windowed);
+    let config = tile_viewer::ViewerConfig {
+        shaders: civ3_ui::viewer::SHADERS,
+        extensions: civ3_ui::viewer::extensions(),
+        settings_path,
+        default_settings: Some(civ3_ui::viewer::default_settings()),
+        pipeline_cache_path: civ3_ui::viewer::pipeline_cache_path(),
+        initial_atlas_reserve: civ3_ui::viewer::INITIAL_ATLAS_RESERVE,
+        startup_transfer_budget: civ3_ui::viewer::STARTUP_TRANSFER_BUDGET,
+        startup_ready_file: civ3_ui::viewer::startup_ready_file(),
+        launcher_scale: civ3_ui::viewer::launcher_scale(),
+        title: "Civ III (native renderer)".into(),
+        application_icon: icon::application(),
+        size: (1024, 768),
+        fullscreen,
+        overhang: (128, 128, 128, 128),
+        recording_dir: civ3_ui::viewer::recording_dir(None),
+        ..Default::default()
+    };
+    let result =
+        tile_viewer::run_until(config, assets, display, stop.clone()).map_err(|e| e.to_string());
     if let Err(error) = &result {
         let _ = guard
             .outgoing
@@ -312,7 +345,9 @@ fn run(options: Options) -> Result<(), String> {
     drop(guard);
     jobs.close();
     let _ = network.join();
-    let _ = worker.join();
+    if let Ok(Err(net_err)) = net_result_rx.try_recv() {
+        return Err(net_err);
+    }
     result
 }
 
@@ -344,7 +379,7 @@ mod tests {
                 state.clone(),
                 Default::default(),
                 16384,
-                initial_tx,
+                Some(initial_tx),
                 outgoing,
             )
             .unwrap();
