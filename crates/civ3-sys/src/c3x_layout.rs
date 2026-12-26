@@ -157,3 +157,58 @@ pub const MILL_IMPROV_ID: u32 = 0;
 pub const MILL_RESOURCE_ID: u32 = 2;
 pub const MILL_FLAGS: u32 = 4;
 pub const MILL_SIZE: u32 = 6;
+
+// ---- Post-R28 master (52aaac6da2) / R29 script-loader layout ----
+// Verified with i686-w64-mingw32-gcc against source/C3X.h:
+// base_prog_objects..core_code_snapshot and 6 new Win32 function pointers
+// expand sizeof(struct injected_state) from 0x8e500 to 0x8e580 and shift
+// TransparentBlt and all following STATE_* fields by +128 (0x80) bytes.
+pub const R28_STATE_SIZE: u32 = STATE_SIZE;
+pub const POST_R28_STATE_SIZE: u32 = 583040;
+pub const POST_R28_STATE_SHIFT: u32 = 128;
+pub const STATE_BASE_PROG_OBJECTS: u32 = 264;
+pub const STATE_COUNT_BASE_PROG_OBJECTS: u32 = 268;
+pub const STATE_CORE_CODE: u32 = 312;
+pub const STATE_SIZE_CORE_CODE: u32 = 316;
+pub const STATE_TEXT_SNAPSHOT: u32 = 372;
+pub const STATE_RDATA_SNAPSHOT: u32 = 384;
+pub const STATE_CORE_CODE_SNAPSHOT: u32 = 396;
+pub const MEMORY_SNAPSHOT_SIZE: u32 = 12;
+pub const MEMORY_SNAPSHOT_ADDRESS: u32 = 0;
+pub const MEMORY_SNAPSHOT_DATA: u32 = 4;
+pub const MEMORY_SNAPSHOT_LEN: u32 = 8;
+/// Size of one `struct civ_prog_object` record stored after `injected_state`.
+pub const CIV_PROG_OBJECT_SIZE: u32 = 16;
+
+/// Versioned layout of C3X's `struct injected_state` in `.c3xdat`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StateLayout {
+    pub state_size: u32,
+    /// Byte delta applied to every `STATE_*` field from `TransparentBlt` onward.
+    pub shift: u32,
+    /// Whether `base_prog_objects` and the three `struct memory_snapshot`
+    /// fields (`text_snapshot`, `rdata_snapshot`, `core_code_snapshot`) exist.
+    pub has_snapshots: bool,
+}
+
+impl StateLayout {
+    /// C3X R28 Preview 1 (`d4e71c4e64`) and R28 final (`117bb16993`).
+    pub const R28: Self = Self {
+        state_size: R28_STATE_SIZE,
+        shift: 0,
+        has_snapshots: false,
+    };
+
+    /// Post-R28 `master` (`52aaac6da2` / R29 dev) with the C script loader.
+    pub const POST_R28: Self = Self {
+        state_size: POST_R28_STATE_SIZE,
+        shift: POST_R28_STATE_SHIFT,
+        has_snapshots: true,
+    };
+
+    /// Translates an R28 `STATE_*` offset (from `TransparentBlt` onward) to
+    /// this layout's offset.
+    pub const fn shifted(self, r28_offset: u32) -> u32 {
+        r28_offset + self.shift
+    }
+}

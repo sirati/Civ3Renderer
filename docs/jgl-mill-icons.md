@@ -42,15 +42,30 @@ row draws and draw-readiness notifications separate. It does not infer
 active buildings or input availability from names or from a later publisher snapshot. The count-zero configuration
 emits no icons.
 
-[V] `Producer::find` checks the R28 state version/size, the row call, all
-1,031 bytes of the producer, all three helper call displacements and helper
-prologues, and the state-pointer binding. The retained producer body has
-SHA-256 `8950949b63dca04860a25044e41c0feeb953250d27a21fbad56d5230317e1e6e`.
-This audited binary has SHA-256
-`a9bb72429328db88da8dfcab3e706437dc7bdc540e07cbfd4923695665e1671a`.
-Another R28 rebuild needs its own checked addresses. Other versions and
-vanilla builds get no mill hook. Missing source data or unreadable state
-produces an explicit error, never a guessed icon.
+[V] `Producer::find` resolves the producer target dynamically from the PCGames
+row call at `0x421315`, checks the C3X state layout (`R28` `0x8e500` or
+post-R28 `master` `0x8e580` with `+0x80` state shift), and verifies all 1,031
+bytes of the TCC producer against `pcg_r28_producer.bin` with strict
+relocation-normalized checks on:
+- the `Sprite::draw` trampoline target (prologue and jump to `0x5f8215`),
+- all 8 `is` pointer references (identical address, pointing to `.c3xdat`),
+- all 8 `struct injected_state` field offsets (matching the detected layout shift),
+- all 4 internal relative call targets (`can_generate_resource`,
+  `has_active_building`, `has_resources_required_by_building`, and `not_below`)
+  and their exact TCC prologues,
+- the draw boundary (`target + 0x21c`) and epilogue (`target + 0x400`).
+
+This supports both R28 Preview 1 (`d4e71c4e64`, producer at `0xDEEC18`, exe
+SHA-256 `a9bb72429328db88da8dfcab3e706437dc7bdc540e07cbfd4923695665e1671a`,
+template SHA-256
+`8950949b63dca04860a25044e41c0feeb953250d27a21fbad56d5230317e1e6e`) and
+official R28 final (`117bb16993`, where PR #64 shifts `.c3xtxt` functions
+after `patch_City_has_improvement` while keeping `patch_Sprite_draw_improv_img_on_city_form`
+and its helpers identical), as well as post-R28 `master` (`52aaac6da2`). Any
+unrecognized instruction or mismatched displacement returns
+`Err(HookError::UnexpectedCode)` so the bridge can degrade cleanly. Vanilla
+builds and unsupported editions get no mill hook. Missing source data or
+unreadable state produces an explicit error, never a guessed icon.
 
 ## File rendering contract
 

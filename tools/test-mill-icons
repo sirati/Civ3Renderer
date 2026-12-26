@@ -11,11 +11,17 @@ import shutil
 import subprocess
 import sys
 
+AUDITED_BUILDS = {
+    'a9bb72429328db88da8dfcab3e706437dc7bdc540e07cbfd4923695665e1671a': 'pcg-c3x-r28-preview1-d4e71c4e64',
+}
+
 exe = pathlib.Path(sys.argv[1]).resolve()
 out = pathlib.Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
-digest = hashlib.sha256(exe.read_bytes()).hexdigest()
-assert digest == 'a9bb72429328db88da8dfcab3e706437dc7bdc540e07cbfd4923695665e1671a', digest
+data = exe.read_bytes()
+assert data[:2] == b'MZ' and b'.c3xdat\x00' in data, f'{exe} is not a C3X-patched PE'
+digest = hashlib.sha256(data).hexdigest()
+known_build = AUDITED_BUILDS.get(digest, 'dynamic-template-verified')
 assert os.environ.get('CARGO_INCREMENTAL') == '0'
 env = os.environ.copy()
 env.setdefault('CARGO_TARGET_DIR', str(out/'target'))
@@ -48,7 +54,8 @@ wine = (pathlib.Path(wine_root)/'bin/wine') if wine_root else pathlib.Path(shuti
 with (out/'run.stdout').open('w') as stdout, (out/'run.stderr').open('w') as stderr:
     run = subprocess.run([str(wine), str(retained), '--ignored', '--exact',
         'bound_r28_draw_block_preserves_queries_and_skips_raster', '--nocapture'], env=env, stdout=stdout, stderr=stderr)
-receipt = {'source_exe': str(exe), 'source_sha256': digest, 'test_exe': artifact,
+receipt = {'source_exe': str(exe), 'source_sha256': digest, 'audited_build': known_build,
+           'test_exe': artifact,
            'test_sha256': hashlib.sha256(retained.read_bytes()).hexdigest(), 'retained_test_exe': str(retained),
            'sources': {source: hashlib.sha256(pathlib.Path(source).read_bytes()).hexdigest() for source in sources},
            'checkout': str(pathlib.Path.cwd()), 'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),

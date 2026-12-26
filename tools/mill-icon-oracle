@@ -7,7 +7,10 @@ import pathlib
 import subprocess
 import sys
 
-source = pathlib.Path(sys.argv[1]) / "injected_code.c"
+root = pathlib.Path(sys.argv[1])
+source = root / "source" / "injected_code.c"
+if not source.is_file():
+    source = root / "injected_code.c"
 out = pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
 text = source.read_text()

@@ -129,3 +129,18 @@ Mill
 Mill improv_id
 Mill resource_id
 Mill flags
+
+# Post-R28 master / R29 script-loader state and memory snapshot fields.
+# Present when C3X.h defines struct memory_snapshot (STATE_SIZE 0x8e580, +128B shift).
+optional typedef MemorySnapshot struct memory_snapshot
+optional State base_prog_objects
+optional State count_base_prog_objects
+optional State core_code
+optional State size_core_code
+optional State text_snapshot
+optional State rdata_snapshot
+optional State core_code_snapshot
+optional MemorySnapshot
+optional MemorySnapshot address MEMORY_SNAPSHOT_ADDRESS
+optional MemorySnapshot data MEMORY_SNAPSHOT_DATA
+optional MemorySnapshot size MEMORY_SNAPSHOT_LEN

@@ -132,13 +132,10 @@ const UPKEEP_PROLOGUE: &[u8] = &[0x51, 0x53, 0x8B, 0xD9, 0x55];
 /// How C3X's functions (built with TCC) start: `push ebp; mov ebp,esp;
 /// sub esp,imm32` (`81 EC`, the frame size after it).
 const C3X_START: &[u8] = &[0x55, 0x89, 0xE5, 0x81, 0xEC];
-/// C3X R28's mill helpers (`gather_mill_yields`), at the addresses and
-/// with the starts `mill_icons::Producer::find` audits.
-const CAN_GENERATE: u32 = 0xD9_FA83;
+/// C3X R28/post-R28 mill helper prologues (addresses resolved dynamically
+/// through `mill_icons::Producer::find`).
 const CAN_GENERATE_PROLOGUE: &[u8] = &[0x55, 0x89, 0xE5, 0x81, 0xEC, 4, 0, 0, 0];
-const ACTIVE_BUILDING: u32 = 0xDA_7B13;
 const ACTIVE_BUILDING_PROLOGUE: &[u8] = &[0x55, 0x89, 0xE5, 0x81, 0xEC, 8, 0, 0, 0];
-const HAS_INPUTS: u32 = 0xDA_9632;
 const HAS_INPUTS_PROLOGUE: &[u8] = &[0x55, 0x89, 0xE5, 0x81, 0xEC, 0, 0, 0, 0];
 
 inproc::thiscall_fn! {
@@ -172,6 +169,7 @@ inproc::cdecl_fn! { pub fn has_inputs(city, improvement) -> u32; }
 #[derive(Copy, Clone, Debug)]
 struct Mills {
     state: u32,
+    state_shift: u32,
     can_generate: can_generate::Function,
     active_building: active_building::Function,
     has_inputs: has_inputs::Function,
@@ -228,15 +226,13 @@ impl ImprovementLists {
         let upkeep_at = call_target(UPKEEP_SITE).ok_or(inproc::hook::HookError::Unsupported)?;
         let upkeep = if upkeep_at == UPKEEP { upkeep::Function::at(UPKEEP, UPKEEP_PROLOGUE)? } else { upkeep::Function::at(upkeep_at, C3X_START)? };
         let mills = match crate::mill_icons::Producer::find(build) {
-            Ok(Some(_)) => {
-                let state = Ptr32::<u32>::new(0xE2_74E0).read()?;
-                Some(Mills {
-                    state,
-                    can_generate: can_generate::Function::at(CAN_GENERATE, CAN_GENERATE_PROLOGUE)?,
-                    active_building: active_building::Function::at(ACTIVE_BUILDING, ACTIVE_BUILDING_PROLOGUE)?,
-                    has_inputs: has_inputs::Function::at(HAS_INPUTS, HAS_INPUTS_PROLOGUE)?,
-                })
-            }
+            Ok(Some(producer)) => Some(Mills {
+                state: producer.state(),
+                state_shift: producer.state_shift(),
+                can_generate: can_generate::Function::at(producer.generate_target(), CAN_GENERATE_PROLOGUE)?,
+                active_building: active_building::Function::at(producer.active_target(), ACTIVE_BUILDING_PROLOGUE)?,
+                has_inputs: has_inputs::Function::at(producer.inputs_target(), HAS_INPUTS_PROLOGUE)?,
+            }),
             _ => None,
         };
         Ok(Some(ImprovementLists {
@@ -253,8 +249,8 @@ impl ImprovementLists {
     /// commerce the improvement's mills with yields give the city.
     fn mill_yields(&self, mem: &dyn Mem, city: u32, civ: i32, improvement: i32) -> (i32, i32, i32) {
         let Some(m) = self.mills else { return (0, 0, 0) };
-        let count = mem.i32(m.state + X::STATE_CURRENT_CONFIG_COUNT_MILLS).unwrap_or(0).clamp(0, 32768);
-        let Some(mills) = mem.u32(m.state + X::STATE_CURRENT_CONFIG_MILLS).filter(|&p| p != 0 && count > 0) else { return (0, 0, 0) };
+        let count = mem.i32(m.state + X::STATE_CURRENT_CONFIG_COUNT_MILLS + m.state_shift).unwrap_or(0).clamp(0, 32768);
+        let Some(mills) = mem.u32(m.state + X::STATE_CURRENT_CONFIG_MILLS + m.state_shift).filter(|&p| p != 0 && count > 0) else { return (0, 0, 0) };
         let Some(resources) = mem.u32(RESOURCES).filter(|&p| p != 0) else { return (0, 0, 0) };
         let (mut food, mut shields, mut commerce) = (0, 0, 0);
         for i in 0..count as u32 {

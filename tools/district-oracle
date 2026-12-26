@@ -18,7 +18,11 @@
 # Each line is "name 0x<FNV-1a 64 over the results as 32-bit integers>".
 set -euo pipefail
 c3x=${1:-${C3X_SRC:?pass C3X source directory or set C3X_SRC}}
-src=$c3x/injected_code.c
+if [ -f "$c3x/source/injected_code.c" ]; then
+  src=$c3x/source/injected_code.c
+else
+  src=$c3x/injected_code.c
+fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # extract FUNCTION: a top-level function of C3X, from its return type line to

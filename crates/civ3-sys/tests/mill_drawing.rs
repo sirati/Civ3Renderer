@@ -14,7 +14,6 @@ use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
 #[path = "support/mill_abi.rs"]
 mod abi;
 
-const STATE: u32 = 0xcd6000;
 const CITY: u32 = 0x900000;
 const MILLS: u32 = 0x910000;
 const RESOURCES: u32 = 0x920000;
@@ -191,18 +190,17 @@ fn mapped_binary() -> Image {
     }
     map
 }
-fn configure(count: u32) {
-    put(0xe274e0, STATE);
+fn configure(state: u32, state_shift: u32, count: u32) {
     put(0x7423ac, CITY);
     put(0x9c7194, RESOURCES);
     put(0x9c3d64, 24);
     put(CITY + 0x1c + L::CITY_BODY_ID, 23);
     put(CITY + 0x1c + L::CITY_BODY_CIVID, 0xff);
-    put(STATE + X::STATE_CURRENT_CONFIG_MILLS, MILLS);
-    put(STATE + X::STATE_CURRENT_CONFIG_COUNT_MILLS, count);
-    put(STATE + X::STATE_DRAWING_ICONS_FOR_IMPROV_ID, 2);
-    put(STATE + X::STATE_RESOURCES_SHEET, SHEET);
-    put(STATE + X::STATE_TRANSPARENTBLT, address(blt as *const ()));
+    put(state + X::STATE_CURRENT_CONFIG_MILLS + state_shift, MILLS);
+    put(state + X::STATE_CURRENT_CONFIG_COUNT_MILLS + state_shift, count);
+    put(state + X::STATE_DRAWING_ICONS_FOR_IMPROV_ID + state_shift, 2);
+    put(state + X::STATE_RESOURCES_SHEET + state_shift, SHEET);
+    put(state + X::STATE_TRANSPARENTBLT + state_shift, address(blt as *const ()));
     put(SHEET + 4, JGL_SHEET);
     put(CANVAS + 4, JGL_CANVAS);
     put(JGL_SHEET, TABLE);
@@ -244,49 +242,58 @@ fn without_raster(e: &[Event]) -> Vec<Event> {
 #[ignore = "requires supported binary; tools/test-mill-icons uses a private prefix and relocated test PE"]
 fn bound_r28_draw_block_preserves_queries_and_skips_raster() {
     let _map = mapped_binary();
-    configure(2);
     let producer = native::Producer::find(Build::PcGames)
         .unwrap()
-        .expect("checked R28 body");
+        .expect("checked R28/post-R28 body");
+    let state = producer.state();
+    let shift = producer.state_shift();
+    let draw_begin = producer.draw_begin();
+    let draw_return = producer.draw_return();
+    configure(state, shift, 2);
     // Bind/reject both entry and exit. Never patch an unaudited body.
-    bytes(0xdef018, &[0x90]);
+    bytes(draw_return, &[0x90]);
     assert!(matches!(
         native::Producer::find(Build::PcGames),
-        Err(HookError::UnexpectedCode { addr: 0xdeec18, .. })
+        Err(HookError::UnexpectedCode { addr, .. }) if addr == draw_return
     ));
-    bytes(0xdef018, &[0x8b]);
+    bytes(draw_return, &[0x8b]);
+    let sprite_trampoline = producer.sprite_trampoline();
     let _sprite = InlinePatch::install(
-        0xcd4040,
-        &Ptr32::<u8>::new(0xcd4040).read_array(5).unwrap(),
+        sprite_trampoline,
+        &Ptr32::<u8>::new(sprite_trampoline).read_array(5).unwrap(),
         address(sprite as *const ()),
         |_| {},
     )
     .unwrap();
+    let (gen_site, gen_bytes) = producer.generate_site();
     let _generate = native::can_generate::install_call_site(
-        native::GENERATE_SITE,
-        &native::GENERATE_BYTES,
+        gen_site,
+        &gen_bytes,
         |c| {
             record(Event::Generate(c.civ, c.mill));
             FIXTURE.with_borrow(|s| s.known as u8)
         },
     )
     .unwrap();
+    let (act_site, act_bytes) = producer.active_site();
     let _active = native::active_building::install_call_site(
-        native::ACTIVE_SITE,
-        &native::ACTIVE_BYTES,
+        act_site,
+        &act_bytes,
         |c| {
             record(Event::Active(c.city, c.improvement));
             FIXTURE.with_borrow(|s| s.active as u8)
         },
     )
     .unwrap();
+    let (inp_site, inp_bytes) = producer.inputs_site();
     let _inputs =
-        native::has_inputs::install_call_site(native::INPUTS_SITE, &native::INPUTS_BYTES, |c| {
+        native::has_inputs::install_call_site(inp_site, &inp_bytes, |c| {
             record(Event::Inputs(c.city, c.improvement));
             FIXTURE.with_borrow(|s| s.inputs as u8)
         })
         .unwrap();
-    let _draw = native::draw::install_call_site(native::SITE, &native::SITE_BYTES, move |c| {
+    let (draw_site, draw_bytes) = producer.site();
+    let _draw = native::draw::install_call_site(draw_site, &draw_bytes, move |c| {
         let row = producer.row().unwrap();
         assert_eq!((row.city_id, row.civ, row.improvement), (23, -1, 2));
         c.original()
@@ -298,13 +305,17 @@ fn bound_r28_draw_block_preserves_queries_and_skips_raster() {
     // failed blits, the 16-icon cap, negative placement, and reentry.
     for case in 0..12 {
         let run = |owned| {
-            configure(if case == 0 {
-                0
-            } else if case == 10 {
-                24
-            } else {
-                2
-            });
+            configure(
+                state,
+                shift,
+                if case == 0 {
+                    0
+                } else if case == 10 {
+                    24
+                } else {
+                    2
+                },
+            );
             FIXTURE.with_borrow_mut(|s| {
                 s.known = case != 1;
                 s.active = case != 2;
@@ -319,13 +330,13 @@ fn bound_r28_draw_block_preserves_queries_and_skips_raster() {
                 s.nested = case == 11;
             });
             if case == 4 {
-                put(STATE + X::STATE_RESOURCES_SHEET, 0)
+                put(state + X::STATE_RESOURCES_SHEET + shift, 0)
             }
             if case == 5 {
                 put(SHEET + 4, 0)
             }
             if case == 6 {
-                put(STATE + X::STATE_TRANSPARENTBLT, 0)
+                put(state + X::STATE_TRANSPARENTBLT + shift, 0)
             }
             if case == 7 {
                 // A hidden bonus never reaches the native predicates.
@@ -342,7 +353,7 @@ fn bound_r28_draw_block_preserves_queries_and_skips_raster() {
             assert_eq!(result, 0x789abcde);
             drop(boundary);
             assert_eq!(
-                Ptr32::<u8>::new(0xdeee34).read_array(6).unwrap(),
+                Ptr32::<u8>::new(draw_begin).read_array(6).unwrap(),
                 [0x8b, 0x45, 8, 0x83, 0xc0, 4]
             );
             events()
@@ -387,7 +398,7 @@ fn bound_r28_draw_block_preserves_queries_and_skips_raster() {
         }
     }
     // With no boundary installed the original still calls both DCs/GDI.
-    configure(2);
+    configure(state, shift, 2);
     assert_eq!(invoke(1, 30, 40), 0x789abcde);
     let restored = events();
     assert_eq!(

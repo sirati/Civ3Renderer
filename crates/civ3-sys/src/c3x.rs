@@ -175,10 +175,75 @@ impl DistrictConfigs {
     }
 }
 
+/// One `struct memory_snapshot` entry in post-R28 C3X (`text_snapshot`,
+/// `rdata_snapshot`, or `core_code_snapshot`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MemorySnapshot {
+    pub address: u32,
+    pub data: u32,
+    pub size: u32,
+}
+
+impl MemorySnapshot {
+    /// Maximum plausible snapshot size (64 MiB) to guard against reading
+    /// corrupt or uninitialized memory.
+    const MAX_SIZE: u32 = 64 * 1024 * 1024;
+
+    /// Whether this snapshot describes a populated, non-overflowing memory copy.
+    pub const fn is_valid(self) -> bool {
+        self.address != 0
+            && self.data != 0
+            && self.size > 0
+            && self.size <= Self::MAX_SIZE
+            && self.address.checked_add(self.size).is_some()
+            && self.data.checked_add(self.size).is_some()
+    }
+}
+
+/// Identifies the C3X `struct injected_state` layout from `.c3xdat` metadata
+/// and the first two words after `mod_rel_dir` (`+0x108` and `+0x10c`).
+///
+/// Post-R28 master (`STATE_SIZE = 0x8e580`) places `base_prog_objects` at
+/// `+0x108`, initialized by `ep.c` to `va + 0x8e580`, followed by
+/// `count_base_prog_objects` at `+0x10c`, and appends the program objects
+/// table to `.c3xdat` (making the section much larger than `STATE_SIZE + 0x1000`).
+/// R28 (`STATE_SIZE = 0x8e500`) stores `enum init_state sc_img_state` (`0..=2`)
+/// at `+0x108` and allocates `.c3xdat` tightly (`< STATE_SIZE + 0x1000`).
+pub(crate) fn detect_layout(
+    va: u32,
+    section_size: u32,
+    version: i32,
+    word_at_108: u32,
+    word_at_10c: i32,
+) -> Option<X::StateLayout> {
+    if version as i64 != X::C3X_MOD_VERSION {
+        return None;
+    }
+    if section_size >= X::POST_R28_STATE_SIZE {
+        let expected_prog_objects = va.checked_add(X::POST_R28_STATE_SIZE);
+        let trailing = u64::from(section_size - X::POST_R28_STATE_SIZE);
+        let count_ok = word_at_10c > 0
+            && (word_at_10c as u64)
+                .checked_mul(u64::from(X::CIV_PROG_OBJECT_SIZE))
+                .is_some_and(|need| need <= trailing);
+        if expected_prog_objects == Some(word_at_108) && count_ok {
+            return Some(X::StateLayout::POST_R28);
+        }
+    }
+    if section_size >= X::R28_STATE_SIZE
+        && section_size < X::R28_STATE_SIZE + 0x1000
+        && word_at_108 <= 2
+    {
+        return Some(X::StateLayout::R28);
+    }
+    None
+}
+
 /// C3X's state in the running game.
 #[derive(Copy, Clone, Debug)]
 pub struct C3xState {
     base: Ptr32<u8>,
+    layout: X::StateLayout,
 }
 
 /// Section `name` of the module at `base`: absolute address and virtual size.
@@ -215,38 +280,150 @@ pub(crate) fn c_string(p: u32) -> String {
 }
 
 impl C3xState {
-    /// C3X's state in the exe at `image_base`, if it is the C3X release
-    /// `c3x_layout` was generated from.
+    /// C3X's state in the exe at `image_base`, if it matches either the R28
+    /// (`0x8e500`) or post-R28 master (`0x8e580`) layout.
     pub fn find(image_base: u32) -> Result<Option<C3xState>, Civ3Error> {
         let Some((va, size)) = section(image_base, b".c3xdat\0")? else { return Ok(None) };
         let base = Ptr32::<u8>::new(va);
         let version: i32 = base.offset::<i32>(X::STATE_MOD_VERSION)?.read()?;
-        let fits = size >= X::STATE_SIZE && size < X::STATE_SIZE + 0x1000;
-        if version as i64 != X::C3X_MOD_VERSION || !fits {
-            log::info!("C3X state: version {version}, {size:#x} bytes; districts need version {} ({:#x} bytes)", X::C3X_MOD_VERSION, X::STATE_SIZE);
+        let word_at_108: u32 = if size >= X::STATE_BASE_PROG_OBJECTS + 4 {
+            base.offset::<u32>(X::STATE_BASE_PROG_OBJECTS)?.read()?
+        } else {
+            0
+        };
+        let word_at_10c: i32 = if size >= X::STATE_COUNT_BASE_PROG_OBJECTS + 4 {
+            base.offset::<i32>(X::STATE_COUNT_BASE_PROG_OBJECTS)?.read()?
+        } else {
+            0
+        };
+        let Some(layout) = detect_layout(va, size, version, word_at_108, word_at_10c) else {
+            log::info!(
+                "C3X state: version {version}, {size:#x} bytes, +0x108={word_at_108:#x}, +0x10c={word_at_10c}; unsupported layout"
+            );
+            return Ok(None);
+        };
+        Ok(Some(C3xState { base, layout }))
+    }
+
+    /// Virtual address of `struct injected_state` (`.c3xdat` start).
+    pub fn base(&self) -> u32 {
+        self.base.raw()
+    }
+
+    /// The detected `struct injected_state` layout (R28 vs post-R28 master).
+    pub fn layout(&self) -> X::StateLayout {
+        self.layout
+    }
+
+    /// Whether this C3X build stores `.text`, `.rdata`, and `.c3xtxt` baseline
+    /// memory snapshots for its C script loader.
+    pub fn has_memory_snapshots(&self) -> bool {
+        self.layout.has_snapshots
+    }
+
+    /// C3X's `mod_rel_dir` relative to `Conquests` (for example `"."` or `"C3X_R28"`).
+    pub fn mod_dir(&self) -> Result<String, Civ3Error> {
+        let bytes = self.base.offset::<u8>(X::STATE_MOD_REL_DIR)?.read_array(260)?;
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Ok(String::from_utf8_lossy(&bytes[..len]).into_owned())
+    }
+
+    fn read_snapshot(&self, offset: u32) -> Result<Option<MemorySnapshot>, Civ3Error> {
+        let address = self.field::<u32>(offset + X::MEMORY_SNAPSHOT_ADDRESS)?;
+        let data = self.field::<u32>(offset + X::MEMORY_SNAPSHOT_DATA)?;
+        let raw_size = self.field::<i32>(offset + X::MEMORY_SNAPSHOT_LEN)?;
+        if raw_size <= 0 {
             return Ok(None);
         }
-        Ok(Some(C3xState { base }))
+        let snap = MemorySnapshot { address, data, size: raw_size as u32 };
+        Ok(snap.is_valid().then_some(snap))
+    }
+
+    /// Reads `[text_snapshot, rdata_snapshot, core_code_snapshot]` from post-R28
+    /// C3X state. Entries whose snapshot buffers are not yet allocated (`NULL` or
+    /// non-positive size) return `None`.
+    pub fn memory_snapshots(&self) -> Result<[Option<MemorySnapshot>; 3], Civ3Error> {
+        if !self.layout.has_snapshots {
+            return Ok([None, None, None]);
+        }
+        Ok([
+            self.read_snapshot(X::STATE_TEXT_SNAPSHOT)?,
+            self.read_snapshot(X::STATE_RDATA_SNAPSHOT)?,
+            self.read_snapshot(X::STATE_CORE_CODE_SNAPSHOT)?,
+        ])
+    }
+
+    /// Mirrors all active `inproc` code/slot/call-site patches and the
+    /// `GetAsyncKeyState` IAT hook into C3X's populated `.text`, `.rdata`, and
+    /// `.c3xtxt` baseline snapshot buffers so `restore_memory_snapshot` on
+    /// scenario load preserves them. Returns how many patches were synced.
+    pub fn sync_hooks_to_snapshots(&self) -> Result<usize, Civ3Error> {
+        if !self.layout.has_snapshots {
+            return Ok(0);
+        }
+        let snapshots = self.memory_snapshots()?;
+        let mut synced = 0usize;
+        for snap in snapshots.into_iter().flatten() {
+            synced += inproc::hook::sync_patches_to_snapshot(snap.address, snap.size, snap.data)?;
+        }
+        #[cfg(windows)]
+        if let Some(rdata) = snapshots[1] {
+            if inproc::keyboard::sync_async_key_state_snapshot(rdata.address, rdata.size, rdata.data)? {
+                let already_in_active = inproc::keyboard::async_key_state_patch()
+                    .is_some_and(|(slot, _)| inproc::hook::active_patches().iter().any(|p| p.addr == slot));
+                if !already_in_active {
+                    synced += 1;
+                }
+            }
+        }
+        Ok(synced)
+    }
+
+    /// Re-applies all active `inproc` patches overlapping C3X's `.text`,
+    /// `.rdata`, and `.c3xtxt` snapshot address ranges, plus the
+    /// `GetAsyncKeyState` IAT hook. Returns how many patches were written.
+    pub fn reapply_hooks_in_snapshots(&self) -> Result<usize, Civ3Error> {
+        if !self.layout.has_snapshots {
+            return Ok(0);
+        }
+        let snapshots = self.memory_snapshots()?;
+        let mut applied = 0usize;
+        for snap in snapshots.into_iter().flatten() {
+            applied += inproc::hook::reapply_patches_in_range(snap.address, snap.size)?;
+        }
+        #[cfg(windows)]
+        if snapshots[1].is_some() && inproc::keyboard::reapply_async_key_state()? {
+            let already_in_active = inproc::keyboard::async_key_state_patch()
+                .is_some_and(|(slot, _)| inproc::hook::active_patches().iter().any(|p| p.addr == slot));
+            if !already_in_active {
+                applied += 1;
+            }
+        }
+        Ok(applied)
     }
 
     fn field<T: bytemuck::Pod>(&self, offset: u32) -> Result<T, Civ3Error> {
         Ok(self.base.offset::<T>(offset)?.read()?)
     }
 
+    fn shifted(&self, r28_offset: u32) -> u32 {
+        self.layout.shifted(r28_offset)
+    }
+
     /// Which kinds of district are switched on (one read: the flags sit
     /// together in `current_config`).
     pub fn flags(&self) -> Result<DistrictFlags, Civ3Error> {
         let at = [
-            X::STATE_CURRENT_CONFIG_ENABLE_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_NATURAL_WONDERS,
-            X::STATE_CURRENT_CONFIG_ENABLE_NEIGHBORHOOD_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_WONDER_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_DISTRIBUTION_HUB_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_ENERGY_GRID_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_BRIDGE_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_CANAL_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_ENABLE_GREAT_WALL_DISTRICTS,
-            X::STATE_CURRENT_CONFIG_DRAW_FORESTS_OVER_ROADS_AND_RAILROADS,
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_NATURAL_WONDERS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_NEIGHBORHOOD_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_WONDER_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_DISTRIBUTION_HUB_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_ENERGY_GRID_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_BRIDGE_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_CANAL_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_ENABLE_GREAT_WALL_DISTRICTS),
+            self.shifted(X::STATE_CURRENT_CONFIG_DRAW_FORESTS_OVER_ROADS_AND_RAILROADS),
         ];
         let lo = at.into_iter().min().unwrap_or(0);
         let hi = at.into_iter().max().unwrap_or(0);
@@ -279,23 +456,23 @@ impl C3xState {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let regions = [
-            (X::STATE_DISTRICT_CONFIGS, X::MAX_DISTRICT_TYPES as u32 * X::DISTRICTCONFIG_SIZE),
-            (X::STATE_DISTRICT_INFOS, X::MAX_DISTRICT_TYPES as u32 * X::DISTRICTINFOS_SIZE),
-            (X::STATE_WONDER_DISTRICT_CONFIGS, X::MAX_WONDER_DISTRICTS as u32 * X::WONDERCONFIG_SIZE),
-            (X::STATE_NATURAL_WONDER_CONFIGS, X::MAX_NATURAL_WONDERS as u32 * X::NATURALWONDERCONFIG_SIZE),
+            (self.shifted(X::STATE_DISTRICT_CONFIGS), X::MAX_DISTRICT_TYPES as u32 * X::DISTRICTCONFIG_SIZE),
+            (self.shifted(X::STATE_DISTRICT_INFOS), X::MAX_DISTRICT_TYPES as u32 * X::DISTRICTINFOS_SIZE),
+            (self.shifted(X::STATE_WONDER_DISTRICT_CONFIGS), X::MAX_WONDER_DISTRICTS as u32 * X::WONDERCONFIG_SIZE),
+            (self.shifted(X::STATE_NATURAL_WONDER_CONFIGS), X::MAX_NATURAL_WONDERS as u32 * X::NATURALWONDERCONFIG_SIZE),
         ];
         for (offset, len) in regions {
             self.base.offset::<u8>(offset)?.read_array(len as usize)?.hash(&mut hasher);
         }
         self.flags()?.hash(&mut hasher);
-        self.field::<i32>(X::STATE_WORKABLE_TILE_COUNT)?.hash(&mut hasher);
+        self.field::<i32>(self.shifted(X::STATE_WORKABLE_TILE_COUNT))?.hash(&mut hasher);
         Ok(hasher.finish())
     }
 
     /// The district kinds, with the settings drawing them depends on. Many
     /// small reads: keep the result.
     pub fn configs(&self) -> Result<DistrictConfigs, Civ3Error> {
-        let count = |offset: u32, max: i64| -> Result<u32, Civ3Error> { Ok(self.field::<i32>(offset)?.clamp(0, max as i32) as u32) };
+        let count = |offset: u32, max: i64| -> Result<u32, Civ3Error> { Ok(self.field::<i32>(self.shifted(offset))?.clamp(0, max as i32) as u32) };
         let at = |offset: u32| self.base.raw() + offset;
         let read_i32 = |p: u32| -> Result<i32, Civ3Error> { Ok(Ptr32::<i32>::new(p).read()?) };
         let read_u32 = |p: u32| -> Result<u32, Civ3Error> { Ok(Ptr32::<u32>::new(p).read()?) };
@@ -304,13 +481,13 @@ impl C3xState {
         let read_str = |p: u32| -> Result<String, Civ3Error> { Ok(c_string(Ptr32::<u32>::new(p).read()?)) };
         let mut out = DistrictConfigs {
             flags: self.flags()?,
-            workable_tiles: self.field(X::STATE_WORKABLE_TILE_COUNT)?,
-            mod_dir: c_string(at(X::STATE_MOD_REL_DIR)),
+            workable_tiles: self.field(self.shifted(X::STATE_WORKABLE_TILE_COUNT))?,
+            mod_dir: self.mod_dir()?,
             ..Default::default()
         };
         for i in 0..count(X::STATE_DISTRICT_COUNT, X::MAX_DISTRICT_TYPES)? {
-            let c = at(X::STATE_DISTRICT_CONFIGS) + i * X::DISTRICTCONFIG_SIZE;
-            let infos = at(X::STATE_DISTRICT_INFOS) + i * X::DISTRICTINFOS_SIZE;
+            let c = at(self.shifted(X::STATE_DISTRICT_CONFIGS)) + i * X::DISTRICTCONFIG_SIZE;
+            let infos = at(self.shifted(X::STATE_DISTRICT_INFOS)) + i * X::DISTRICTINFOS_SIZE;
             let paths = read_i32(c + X::DISTRICTCONFIG_IMG_PATH_COUNT)?.clamp(0, 10) as u32;
             let dependents = read_i32(infos + X::DISTRICTINFOS_DEPENDENT_BUILDING_COUNT)?.clamp(0, 64) as u32;
             out.districts.push(DistrictKind {
@@ -337,7 +514,7 @@ impl C3xState {
             });
         }
         for i in 0..count(X::STATE_WONDER_DISTRICT_COUNT, X::MAX_WONDER_DISTRICTS)? {
-            let c = at(X::STATE_WONDER_DISTRICT_CONFIGS) + i * X::WONDERCONFIG_SIZE;
+            let c = at(self.shifted(X::STATE_WONDER_DISTRICT_CONFIGS)) + i * X::WONDERCONFIG_SIZE;
             let pair = |a: u32, b: u32| -> Result<(i32, i32), Civ3Error> { Ok((read_i32(c + a)?, read_i32(c + b)?)) };
             out.wonders.push(WonderKind {
                 name: read_str(c + X::WONDERCONFIG_WONDER_NAME)?,
@@ -359,7 +536,7 @@ impl C3xState {
             });
         }
         for i in 0..count(X::STATE_NATURAL_WONDER_COUNT, X::MAX_NATURAL_WONDERS)? {
-            let c = at(X::STATE_NATURAL_WONDER_CONFIGS) + i * X::NATURALWONDERCONFIG_SIZE;
+            let c = at(self.shifted(X::STATE_NATURAL_WONDER_CONFIGS)) + i * X::NATURALWONDERCONFIG_SIZE;
             out.natural_wonders.push(NaturalWonderKind {
                 name: read_str(c + X::NATURALWONDERCONFIG_NAME)?,
                 image: read_str(c + X::NATURALWONDERCONFIG_IMG_PATH)?,
@@ -379,7 +556,7 @@ impl C3xState {
     pub fn districts(&self, mut tile_coords: impl FnMut(u32, i32, i32) -> Option<(i32, i32)>, kinds: usize) -> Result<Vec<District>, Civ3Error> {
         for _ in 0..2 {
             let header = |s: &Self| -> Result<(u32, u32, u32), Civ3Error> {
-                let t = X::STATE_DISTRICT_TILE_MAP;
+                let t = s.shifted(X::STATE_DISTRICT_TILE_MAP);
                 Ok((s.field(t + X::TABLE_BLOCK)?, s.field(t + X::TABLE_CAPACITY_EXPONENT)?, s.field(t + X::TABLE_LEN)?))
             };
             let (block, exponent, len) = header(self)?;
@@ -422,6 +599,38 @@ impl C3xState {
             }
         }
         Ok(Vec::new())
+    }
+}
+
+impl crate::Civ3 {
+    /// C3X's `mod_rel_dir` relative to `Conquests`, if a supported C3X build
+    /// is loaded and reports a non-empty folder.
+    pub fn c3x_mod_dir(&self) -> Option<String> {
+        C3xState::find(crate::build::IMAGE_BASE)
+            .ok()
+            .flatten()
+            .and_then(|state| state.mod_dir().ok())
+            .filter(|dir| !dir.is_empty())
+    }
+
+    /// Mirrors all active `inproc` hooks into post-R28 C3X's baseline memory
+    /// snapshots (`text_snapshot`, `rdata_snapshot`, `core_code_snapshot`).
+    /// Safely returns `Ok(0)` when C3X is absent or is R28 without snapshots.
+    pub fn sync_c3x_snapshots(&self) -> Result<usize, Civ3Error> {
+        let Some(state) = C3xState::find(crate::build::IMAGE_BASE)? else {
+            return Ok(0);
+        };
+        state.sync_hooks_to_snapshots()
+    }
+
+    /// Re-applies active `inproc` hooks in post-R28 C3X's snapshot address
+    /// ranges. Safely returns `Ok(0)` when C3X is absent or is R28 without
+    /// snapshots.
+    pub fn reapply_c3x_snapshots(&self) -> Result<usize, Civ3Error> {
+        let Some(state) = C3xState::find(crate::build::IMAGE_BASE)? else {
+            return Ok(0);
+        };
+        state.reapply_hooks_in_snapshots()
     }
 }
 
@@ -472,5 +681,85 @@ mod tests {
         assert!(!wonder(1 << 1, false).requires_river());
         assert!(wonder(1 << X::SQ_RIVER, false).requires_river());
         assert!(wonder(0, true).requires_river());
+    }
+
+    #[test]
+    fn detect_layout_distinguishes_r28_from_post_r28_master_and_rejects_unknown() {
+        let va = 0x00cd_6000;
+        // R28 Preview 1 / R28 final: 0x8e600 section, sc_img_state in 0..=2.
+        for sc_state in 0..=2 {
+            assert_eq!(
+                detect_layout(va, 0x8e600, 2800, sc_state, 0),
+                Some(X::StateLayout::R28)
+            );
+        }
+        // Post-R28 master (52aaac6da2): 0x9ee00 section, base_prog_objects == va + 0x8e580,
+        // count_base_prog_objects == 1024 (1024 * 16 = 16384 <= 0x10880 trailing).
+        assert_eq!(
+            detect_layout(va, 0x9ee00, 2800, va + X::POST_R28_STATE_SIZE, 1024),
+            Some(X::StateLayout::POST_R28)
+        );
+        // Wrong MOD_VERSION is rejected for both.
+        assert_eq!(detect_layout(va, 0x8e600, 2700, 0, 0), None);
+        assert_eq!(detect_layout(va, 0x9ee00, 2900, va + X::POST_R28_STATE_SIZE, 1024), None);
+        // Post-R28 with wrong base_prog_objects, zero count, or count overflowing section is rejected.
+        assert_eq!(detect_layout(va, 0x9ee00, 2800, va + X::POST_R28_STATE_SIZE + 0x80, 1024), None);
+        assert_eq!(detect_layout(va, 0x9ee00, 2800, va + X::POST_R28_STATE_SIZE, 0), None);
+        assert_eq!(detect_layout(va, 0x9ee00, 2800, va + X::POST_R28_STATE_SIZE, 100_000), None);
+        // Unknown future layout whose +0x108 holds a pointer instead of enum init_state (0..=2)
+        // is rejected even if section_size happens to be < STATE_SIZE + 0x1000.
+        assert_eq!(detect_layout(va, 0x8e600, 2800, va + 0x8e600, 10), None);
+        // Oversized R28 section without valid base_prog_objects is rejected.
+        assert_eq!(detect_layout(va, 0x9ee00, 2800, 0, 0), None);
+    }
+
+    #[test]
+    fn post_r28_layout_offsets_match_compiler_verified_52aaac6da2_values() {
+        let r28 = X::StateLayout::R28;
+        let post = X::StateLayout::POST_R28;
+        assert_eq!((r28.state_size, r28.shift, r28.has_snapshots), (0x8e500, 0, false));
+        assert_eq!((post.state_size, post.shift, post.has_snapshots), (0x8e580, 128, true));
+        assert_eq!(post.shifted(X::STATE_TRANSPARENTBLT), 1552);
+        assert_eq!(post.shifted(X::STATE_CURRENT_CONFIG_MILLS), 1888);
+        assert_eq!(post.shifted(X::STATE_CURRENT_CONFIG_COUNT_MILLS), 1892);
+        assert_eq!(post.shifted(X::STATE_CURRENT_CONFIG_ENABLE_DISTRICTS), 2476);
+        assert_eq!(post.shifted(X::STATE_WORKABLE_TILE_COUNT), 4348);
+        assert_eq!(post.shifted(X::STATE_DRAWING_ICONS_FOR_IMPROV_ID), 9736);
+        assert_eq!(post.shifted(X::STATE_RESOURCES_SHEET), 9740);
+        assert_eq!(post.shifted(X::STATE_DISTRICT_CONFIGS), 26048);
+        assert_eq!(post.shifted(X::STATE_DISTRICT_TILE_MAP), 514852);
+        assert_eq!(post.shifted(X::STATE_DISTRICT_INFOS), 515320);
+        assert_eq!(post.shifted(X::STATE_DISTRICT_COUNT), 557176);
+        assert_eq!(
+            (X::STATE_BASE_PROG_OBJECTS, X::STATE_COUNT_BASE_PROG_OBJECTS, X::STATE_TEXT_SNAPSHOT, X::STATE_RDATA_SNAPSHOT, X::STATE_CORE_CODE_SNAPSHOT),
+            (0x108, 0x10c, 0x174, 0x180, 0x18c)
+        );
+    }
+
+    #[test]
+    fn memory_snapshot_validation_and_slice_sync_cover_text_rdata_and_c3xtxt() {
+        assert!(MemorySnapshot { address: 0x0040_1000, data: 0x0200_0000, size: 0x26_4000 }.is_valid());
+        assert!(!MemorySnapshot { address: 0, data: 0x0200_0000, size: 0x1000 }.is_valid());
+        assert!(!MemorySnapshot { address: 0x0040_1000, data: 0, size: 0x1000 }.is_valid());
+        assert!(!MemorySnapshot { address: 0x0040_1000, data: 0x0200_0000, size: 0 }.is_valid());
+        assert!(!MemorySnapshot { address: u32::MAX - 4, data: 0x0200_0000, size: 16 }.is_valid());
+        assert!(!MemorySnapshot { address: 0x0040_1000, data: 0x0200_0000, size: 128 * 1024 * 1024 }.is_valid());
+
+        // Simulate syncing inline (.text), vtable/IAT (.rdata), and mill (.c3xtxt)
+        // patches into C3X's three baseline snapshot buffers.
+        let mut text_buf = vec![0x90u8; 0x200];
+        let mut rdata_buf = vec![0x00u8; 0x200];
+        let mut core_buf = vec![0xCCu8; 0x200];
+        let patches = [
+            inproc::hook::PatchSpan { addr: 0x0040_1020, bytes: vec![0xE9, 0x11, 0x22, 0x33, 0x44] },
+            inproc::hook::PatchSpan { addr: 0x0066_5040, bytes: 0x7788_99AAu32.to_le_bytes().to_vec() },
+            inproc::hook::PatchSpan { addr: 0x00D6_5080, bytes: vec![0xE8, 0x01, 0x02, 0x03, 0x04] },
+        ];
+        assert_eq!(inproc::hook::sync_patches_to_slice(&patches, 0x0040_1000, &mut text_buf), 1);
+        assert_eq!(inproc::hook::sync_patches_to_slice(&patches, 0x0066_5000, &mut rdata_buf), 1);
+        assert_eq!(inproc::hook::sync_patches_to_slice(&patches, 0x00D6_5000, &mut core_buf), 1);
+        assert_eq!(&text_buf[0x20..0x25], &[0xE9, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(&rdata_buf[0x40..0x44], &0x7788_99AAu32.to_le_bytes());
+        assert_eq!(&core_buf[0x80..0x85], &[0xE8, 0x01, 0x02, 0x03, 0x04]);
     }
 }

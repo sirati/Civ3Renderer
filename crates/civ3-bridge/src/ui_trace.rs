@@ -1528,6 +1528,11 @@ fn install_hooks(game: &Civ3, jgl: u32) -> Result<UiTracer, HookError> {
         trace_pixel_access(jgl);
     }
     log::info!("UI mirror: {} hooks", hooks.len());
+    match game.sync_c3x_snapshots() {
+        Ok(0) => {}
+        Ok(n) => log::info!("C3X snapshots: synced {n} active hooks after UI hook install"),
+        Err(e) => log::warn!("C3X snapshots: sync after UI hook install failed: {e}"),
+    }
     Ok(UiTracer { _hooks: hooks })
 }
 

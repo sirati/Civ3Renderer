@@ -108,19 +108,41 @@ pub(crate) struct Installed {
 
 #[cfg(windows)]
 pub(crate) fn install(build: civ3_sys::Build) -> Result<Option<Installed>, inproc::hook::HookError> {
+    match install_checked(build) {
+        Ok(installed) => Ok(installed),
+        Err(e) => {
+            log::error!("C3X mill icons: {e}; continuing without native mill icons for this C3X build");
+            if crate::jgl_hooks::own_mode() {
+                render_errors::report(
+                    render_errors::Kind::UnsupportedDraw,
+                    "C3X mill icons unavailable for this C3X binary",
+                    format_args!("{e}"),
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_checked(build: civ3_sys::Build) -> Result<Option<Installed>, inproc::hook::HookError> {
     use civ3_sys::mill_icons as native;
     let Some(producer) = native::Producer::find(build)? else { return Ok(None) };
     let drawing = producer.intercept_drawing(crate::jgl_hooks::own_mode(), drawing_ready)?;
-    let generate = native::can_generate::install_call_site(native::GENERATE_SITE, &native::GENERATE_BYTES, |c| {
+    let (gen_site, gen_bytes) = producer.generate_site();
+    let generate = native::can_generate::install_call_site(gen_site, &gen_bytes, |c| {
         let result = c.original(); generation(c.civ, c.mill, result != 0); result
     })?;
-    let active = native::active_building::install_call_site(native::ACTIVE_SITE, &native::ACTIVE_BYTES, |c| {
+    let (act_site, act_bytes) = producer.active_site();
+    let active = native::active_building::install_call_site(act_site, &act_bytes, |c| {
         let result = c.original(); building_query(c.city, c.improvement, result != 0, false); result
     })?;
-    let inputs = native::has_inputs::install_call_site(native::INPUTS_SITE, &native::INPUTS_BYTES, |c| {
+    let (inp_site, inp_bytes) = producer.inputs_site();
+    let inputs = native::has_inputs::install_call_site(inp_site, &inp_bytes, |c| {
         let result = c.original(); building_query(c.city, c.improvement, result != 0, true); result
     })?;
-    let hook = native::draw::install_call_site(native::SITE, &native::SITE_BYTES, move |c| {
+    let (draw_site, draw_bytes) = producer.site();
+    let hook = native::draw::install_call_site(draw_site, &draw_bytes, move |c| {
         let scope = RowScope::new(producer.row());
         // C3X records the building and runs its actual queries. The checked
         // draw boundary skips all mill DC/GDI work in owned mode.

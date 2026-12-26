@@ -97,6 +97,13 @@ pub fn early() {
     if hidden {
         install("the game's window hidden: its CreateWindowExA", inproc::hidden::hook_hidden_windows(exe), "");
     }
+    // Install the GetAsyncKeyState IAT hook before CRT init so post-R28 C3X
+    // captures it inside rdata_snapshot automatically.
+    install(
+        "modifiers: the game's GetAsyncKeyState",
+        inproc::keyboard::hook_async_key_state(exe),
+        "modifiers: forwarding Shift/Ctrl/Alt to GetAsyncKeyState",
+    );
     if crate::jgl_hooks::own_mode() {
         // Our jgl: jgl.dll is not loaded; the game's LoadLibraryA of it gets
         // this module, whose `get_graphsy_object_ptr` makes our graphics

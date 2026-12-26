@@ -56,6 +56,8 @@ pub use world::{Civ3, CityInfo, DrawnEffect, DrawnUnit, EffectSource, IconBuildi
 pub enum Civ3Error {
     #[error(transparent)]
     Mem(#[from] inproc::MemError),
+    #[error(transparent)]
+    Hook(#[from] inproc::hook::HookError),
     #[error("unrecognised Civ3Conquests.exe build (.rdata at {rdata_va:#x}, {rdata_size:#x} bytes)")]
     UnknownBuild { rdata_va: u32, rdata_size: u32 },
     #[error("no game in progress")]
