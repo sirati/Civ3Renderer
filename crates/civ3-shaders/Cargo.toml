@@ -13,11 +13,11 @@ crate-type = ["dylib", "lib"]
 
 [dependencies.viewer-shaders]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "684ea757960a408edfa06dba2f656776dd8493b0"
+rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
 
 [dependencies.glass-shaders]
 git = "https://github.com/sirati/glass-shader-rs.git"
-rev = "cd4b9531d35d39df54b6d1fa25d1148aee9c56c1"
+rev = "231f5a4b3c3484664ec9845a08c1941306da6ca0"
 
 [lints]
 

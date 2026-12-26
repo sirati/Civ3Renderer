@@ -16,19 +16,19 @@ workspace = true
 
 [dependencies.render-errors]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
+rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131"
 
 [dependencies.thiserror]
 workspace = true
 
 [dependencies.handoff]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
+rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131"
 
 [dependencies.render-desc]
 optional = true
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "684ea757960a408edfa06dba2f656776dd8493b0"
+rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
 
 [dependencies.tile-render]
 workspace = true

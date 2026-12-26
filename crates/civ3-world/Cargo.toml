@@ -19,11 +19,11 @@ path = "../civ3-assets"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "684ea757960a408edfa06dba2f656776dd8493b0"
+rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
 
 [dependencies.tile-render]
 workspace = true
 
 [dependencies.tile-game]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "684ea757960a408edfa06dba2f656776dd8493b0"
+rev = "7c8bd06da7271fbdaa9be19aa1cfd9d0e5e7d4d9"
