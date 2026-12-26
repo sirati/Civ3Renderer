@@ -1,7 +1,7 @@
 //! The renderer's own code shares no locks between threads (see
 //! `docs/concurrency.md`): this fails if a lock type reappears in a crate's
 //! Rust sources or a lock crate in a manifest, outside `locks-allowlist.txt`.
-//! Run alone: `cargo test -p handoff --test no_locks`.
+//! Run alone: `cargo test -p civ3-bridge --test no_locks`.
 
 use std::path::{Path, PathBuf};
 
@@ -65,7 +65,7 @@ fn no_locks_outside_the_allowlist() {
     }
     assert!(
         found.is_empty(),
-        "locks are not used in this code base: use channels or `handoff` (docs/concurrency.md), or add a justified entry to crates/handoff/locks-allowlist.txt:\n{}",
+        "locks are not used in this code base: use channels or `handoff` (docs/concurrency.md), or add a justified entry to crates/civ3-bridge/locks-allowlist.txt:\n{}",
         found.join("\n")
     );
 }

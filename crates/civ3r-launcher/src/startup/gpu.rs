@@ -12,6 +12,25 @@ use winit::window::Window;
 /// tile renderer's shaders are used).
 const SHADERS: tile_render::Shaders = tile_render::Shaders::new(civ3_spirv::SPIRV, civ3_spirv::SPIRV_FALLBACK);
 
+pub(super) fn software_present_enabled(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(s) = val.and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn skip_macos_surface(
+    software_present_env: Option<&std::ffi::OsStr>,
+    device_type: Option<wgpu::DeviceType>,
+) -> bool {
+    software_present_enabled(software_present_env)
+        || device_type == Some(wgpu::DeviceType::Cpu)
+}
+
 pub(super) struct Display {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -22,14 +41,45 @@ pub(super) struct Display {
 }
 impl Display {
     pub(super) fn new(window: Arc<Window>) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        if skip_macos_surface(
+            std::env::var_os("TILE_VIEWER_SOFTWARE_PRESENT").as_deref(),
+            None,
+        ) {
+            return Err(
+                "TILE_VIEWER_SOFTWARE_PRESENT is set on macOS; skipping startup CAMetalLayer"
+                    .into(),
+            );
+        }
         pollster::block_on(async {
             let instance = wgpu::Instance::new(tile_render::gpu::instance_descriptor());
+            #[cfg(target_os = "macos")]
+            {
+                // Probe the adapter BEFORE creating the surface so a software
+                // Vulkan/CPU adapter (e.g. SwiftShader/llvmpipe in a macOS VM)
+                // never attaches a `CAMetalLayer` whose `nextDrawable` spams
+                // nil warnings.
+                let probe = tile_render::gpu::select_adapter(&instance, None, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if skip_macos_surface(None, Some(probe.get_info().device_type)) {
+                    return Err(
+                        "CPU/software adapter on macOS; skipping startup CAMetalLayer".into(),
+                    );
+                }
+            }
             let surface = instance
                 .create_surface(window.clone())
                 .map_err(|e| e.to_string())?;
             let adapter = tile_render::gpu::select_adapter(&instance, Some(&surface), None)
                 .await
                 .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "macos")]
+            if skip_macos_surface(None, Some(adapter.get_info().device_type)) {
+                return Err(
+                    "CPU/software adapter on macOS; skipping startup CAMetalLayer".into(),
+                );
+            }
             let (device, queue) = tile_render::gpu::request_device(&adapter)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -231,6 +281,24 @@ mod tests {
             visible[0].text.unwrap().shape,
             GlyphShape::Glyph(face.glyph('?').unwrap())
         );
+    }
+
+    #[test]
+    fn macos_software_present_or_cpu_adapter_skips_startup_surface() {
+        use std::ffi::OsStr;
+        assert!(!software_present_enabled(None));
+        assert!(!software_present_enabled(Some(OsStr::new(""))));
+        assert!(!software_present_enabled(Some(OsStr::new("0"))));
+        assert!(!software_present_enabled(Some(OsStr::new("false"))));
+        assert!(!software_present_enabled(Some(OsStr::new("FALSE"))));
+        assert!(software_present_enabled(Some(OsStr::new("1"))));
+        assert!(software_present_enabled(Some(OsStr::new("true"))));
+        assert!(software_present_enabled(Some(OsStr::new("yes"))));
+
+        assert!(skip_macos_surface(Some(OsStr::new("1")), Some(wgpu::DeviceType::IntegratedGpu)));
+        assert!(skip_macos_surface(None, Some(wgpu::DeviceType::Cpu)));
+        assert!(!skip_macos_surface(Some(OsStr::new("0")), Some(wgpu::DeviceType::DiscreteGpu)));
+        assert!(!skip_macos_surface(None, Some(wgpu::DeviceType::IntegratedGpu)));
     }
 }
 

@@ -82,6 +82,7 @@ pub fn planned(queue: &q::Queue, edit: QueueEdit) -> Option<q::Plan> {
 }
 
 /// A short form for the log.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn name(o: Order) -> String {
     match o.kind {
         q::IMPROVEMENT => format!("improvement {}", o.id),

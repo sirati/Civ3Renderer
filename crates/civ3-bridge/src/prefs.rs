@@ -613,13 +613,24 @@ impl Prefs {
             }
             match input {
                 Input::Window { width, height, scale_milli } => {
-                    // The first run's sizes, at the first window it tells
-                    // (saved with the first run's marker).
+                    // Fresh installs keep the compiled defaults on HiDPI
+                    // displays (matching tsneo). On 1x displays, switch the
+                    // default 192 px Retina cursor to the system cursor size
+                    // so it is not oversized on first launch.
                     if self.first_run && !self.native {
-                        self.settings.resolution.seed_for_desktop(f64::from(scale_milli) / 1000.0, height);
-                        log::info!("settings: first run on a desktop at {scale_milli}‰: {:?}", self.settings.resolution);
-                        if let Some(draft) = &mut self.draft { draft.resolution = self.settings.resolution.clone(); }
-                        self.project_settings();
+                        let default_cursor = civ3_ui::viewer::default_settings().display.cursor_size;
+                        if scale_milli < 1500 && self.settings.display.cursor_size == default_cursor {
+                            self.settings.display.cursor_size = viewer_settings::Display::SYSTEM_CURSOR_SIZE;
+                            if let Some(draft) = &mut self.draft {
+                                draft.display.cursor_size = self.settings.display.cursor_size;
+                            }
+                            self.project_settings();
+                        }
+                        log::info!(
+                            "settings: first run on a desktop at {scale_milli}‰: resolution={:?} cursor_size={}",
+                            self.settings.resolution,
+                            self.settings.display.cursor_size
+                        );
                     }
                     (self.window, self.native) = ((width, height), true);
                 }
@@ -1481,13 +1492,15 @@ mod tests {
         // No settings file: the first run.
         let mut p = Prefs::load(path.clone());
         assert!(p.first_run_pending());
-        // A Retina window: ×1, the old sizes on the sliders, at once.
+        // A Retina window: keeps the compiled defaults (1.0/1.0/100%/192).
         p.route(vec![Input::Window { width: 3258, height: 1904, scale_milli: 2000 }], (1024, 768));
         let seeded = p.settings().resolution.clone();
-        assert_eq!((seeded.pixel_scale, seeded.frame_scale, seeded.world_scale, seeded.scale_menus), (1, 2.0, 2.0, true));
+        assert_eq!((seeded.pixel_scale, seeded.frame_scale, seeded.world_scale, seeded.scale_menus, seeded.menu_scale_percent), (1, 1.0, 1.0, true, 100.0));
+        assert_eq!(p.settings().display.cursor_size, 192);
         // (Only at the first window: moved to another display, it stays.)
         p.route(vec![Input::Window { width: 1920, height: 1080, scale_milli: 1000 }], (1024, 768));
         assert_eq!(p.settings().resolution, seeded);
+        assert_eq!(p.settings().display.cursor_size, 192);
         p.update(Some(&Frame::default()), Some(FORM), (1024, 768), None);
         assert!(p.first_run_pending() && !path.exists(), "not before Preferences open");
         p.update(Some(&shown), Some(FORM), (1024, 768), None);
@@ -1508,6 +1521,38 @@ mod tests {
         // An unreadable one neither (nothing is saved over it unasked).
         std::fs::write(&path, "[layout]\nsplit = 7\n").unwrap();
         assert!(!Prefs::load(path.clone()).first_run_pending());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_run_on_1x_display_uses_system_cursor_and_tabs_clear_preferences_heading() {
+        let dir = std::env::temp_dir().join(format!("civ3r-prefs-test-{}-1x-cursor", std::process::id()));
+        let path = dir.join("settings.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Prefs::load(path.clone());
+        assert!(p.first_run_pending());
+        p.route(vec![Input::Window { width: 1920, height: 1080, scale_milli: 1000 }], (1024, 768));
+        assert_eq!(p.settings().display.cursor_size, viewer_settings::Display::SYSTEM_CURSOR_SIZE);
+        assert_eq!(p.settings().resolution.frame_scale, 1.0);
+        assert_eq!(p.settings().resolution.world_scale, 1.0);
+        assert_eq!(p.settings().resolution.menu_scale_percent, 100.0);
+
+        // All six Preferences tab buttons sit below the game's PREFERENCES
+        // heading (y = 25..50) and above the panel cover (y = 79).
+        let table: toml::Table = toml::from_str(PANELS).unwrap();
+        let tabs: Vec<_> = table["panels"][PANEL]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i.get("choice").and_then(|v| v.as_str()) == Some(TAB))
+            .collect();
+        assert_eq!(tabs.len(), 6);
+        for tab in tabs {
+            let y = tab["at"].as_array().unwrap()[1].as_integer().unwrap();
+            let h = tab["size"].as_array().unwrap()[1].as_integer().unwrap();
+            assert!(y >= 51, "tab overlaps PREFERENCES heading: y={y}");
+            assert!(y + h <= 78, "tab overlaps panel cover: y+h={}", y + h);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1551,7 +1596,7 @@ mod tests {
         let native = [
             Control { rect: [100, 140, 300, 16], kind: ControlKind::Button, id: 1 },
             Control { rect: [40, 200, 15, 20], kind: ControlKind::Button, id: 2 },
-            Control { rect: [62, 42, 70, 16], kind: ControlKind::Button, id: 3 },
+            Control { rect: [62, 54, 70, 16], kind: ControlKind::Button, id: 3 },
             Control { rect: [795, 28, 150, 28], kind: ControlKind::Button, id: 4 },
             Control { rect: [975, 718, 32, 28], kind: ControlKind::Button, id: 5 },
         ];
@@ -1562,7 +1607,7 @@ mod tests {
             for (n, rect) in body_targets.iter().enumerate() {
                 assert_eq!(looks.iter().any(|l| l.rect == *rect), visible_body == Some(n), "{tab}: {rect:?}");
             }
-            for rect in [[60, 40, 105, 32], [170, 40, 105, 32], [280, 40, 105, 32], [390, 40, 105, 32], [500, 40, 105, 32]] {
+            for rect in [[60, 51, 105, 27], [170, 51, 105, 27], [280, 51, 105, 27], [390, 51, 105, 27], [500, 51, 105, 27]] {
                 assert!(looks.iter().any(|l| l.rect == rect), "missing tab {rect:?} on {tab}");
             }
             if tab == TAB_GAME {

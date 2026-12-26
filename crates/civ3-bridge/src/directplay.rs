@@ -18,6 +18,7 @@ use menu::panel::{Draw, PanelEvent, PanelState, Panels};
 use scene::{Button, Input};
 
 use crate::text::Fonts;
+use crate::ui::{Frame, ScreenDraw};
 
 /// The panel definition (`menu::panel` format).
 pub const PANELS: &str = include_str!("../../../assets/civ3/directplay.toml");
@@ -38,14 +39,24 @@ fn dialog_area(viewport: (u32, u32)) -> [i32; 4] {
     [(vw - PANEL_SIZE.0) / 2, (vh - PANEL_SIZE.1) / 2, PANEL_SIZE.0, PANEL_SIZE.1]
 }
 
-/// Intercepts the title menu's Multiplayer row when DirectPlay 8 is missing on
-/// `WineWoW64onWindows` and drives the modal notice panel.
+/// Intercepts Multiplayer entry paths when DirectPlay 8 is missing on
+/// `WineWoW64onWindows` and drives the modal notice panel:
+/// - Native title menu Multiplayer row
+/// - Fallback `own_title` menu Multiplayer button
+/// - Load Game file dialog browsing `Saves\Multi` (or selecting a multiplayer
+///   save / folder) and multiplayer mode picker dialogs
 pub struct DirectPlayGuard {
     panels: Option<Panels>,
     state: PanelState,
     open: bool,
     viewport: (u32, u32),
     multiplayer_rect: Option<[i32; 4]>,
+    /// Interactive rects in the Load Game file dialog that would enter `Multi`
+    /// or confirm a multiplayer `.sav` while DirectPlay is missing.
+    load_multi_rects: Vec<[i32; 4]>,
+    /// True when the Load Game file dialog is currently inside a `Multi` folder
+    /// (Enter would load the highlighted multiplayer `.sav`).
+    in_load_multi_dir: bool,
     swallowing_click: bool,
     dialog_keys: BTreeSet<u32>,
     probe: Box<dyn FnMut() -> DirectPlayStatus>,
@@ -66,6 +77,8 @@ impl DirectPlayGuard {
             open: false,
             viewport: (1024, 768),
             multiplayer_rect: None,
+            load_multi_rects: Vec::new(),
+            in_load_multi_dir: false,
             swallowing_click: false,
             dialog_keys: BTreeSet::new(),
             probe: Box::new(probe),
@@ -82,6 +95,59 @@ impl DirectPlayGuard {
     /// game modal / Preferences.
     pub fn set_multiplayer_target(&mut self, rect: Option<[i32; 4]>) {
         self.multiplayer_rect = rect;
+    }
+
+    /// Scans the current mirrored UI frame for Load Game multiplayer paths
+    /// (the `Multi` folder entry inside `Saves`, or file list / confirm actions
+    /// while inside `Saves\Multi`) so loading a Hotseat/PBEM/LAN save cannot
+    /// bypass the DirectPlay guard without blocking single-player Load Game.
+    pub fn update_load_dialog(&mut self, frame: Option<&Frame>) {
+        self.load_multi_rects.clear();
+        self.in_load_multi_dir = false;
+        let Some(frame) = frame else { return };
+        // Detect whether a Load/Save file dialog is showing Saves\Multi or
+        // listing a "Multi" directory entry inside Saves.
+        let mut saw_saves_context = false;
+        let mut multi_entry_rects = Vec::new();
+        let mut sav_entry_rects = Vec::new();
+        for draw in &frame.draws {
+            let ScreenDraw::Text { run, clip } = draw else { continue };
+            let text = run.text.trim();
+            if text.is_empty() { continue; }
+            let lower = text.replace('/', "\\").to_ascii_lowercase();
+            if lower.contains("\\saves\\multi") || lower.ends_with("saves\\multi") {
+                self.in_load_multi_dir = true;
+                saw_saves_context = true;
+            } else if lower.contains("\\saves") || lower.ends_with("saves") || lower.ends_with(".sav") {
+                saw_saves_context = true;
+            }
+            let h = run.height.abs().max(14);
+            let w = (text.chars().count() as i32 * (h / 2).max(7)).max(60);
+            let top = run.y - h;
+            let rect = [
+                run.x.max(clip[0]),
+                top.max(clip[1]),
+                w.min((clip[2] - run.x).max(0)),
+                (h + 4).min((clip[3] - top.max(clip[1])).max(0)),
+            ];
+            if rect[2] <= 0 || rect[3] <= 0 { continue; }
+            if lower == "multi" || lower == "<multi>" || lower == "[multi]" || lower == "multi\\" {
+                multi_entry_rects.push(rect);
+            } else if lower.ends_with(".sav") {
+                sav_entry_rects.push(rect);
+            }
+        }
+        if saw_saves_context {
+            self.load_multi_rects.extend(multi_entry_rects);
+        }
+        if self.in_load_multi_dir {
+            self.load_multi_rects.extend(sav_entry_rects);
+        }
+    }
+
+    fn blocked_click(&self, x: i32, y: i32) -> bool {
+        self.multiplayer_rect.is_some_and(|r| contains(r, (x, y)))
+            || self.load_multi_rects.iter().any(|&r| contains(r, (x, y)))
     }
 
     /// Routes viewer inputs before they are forwarded to the game.
@@ -103,18 +169,28 @@ impl DirectPlayGuard {
                 }
             }
             if !self.open {
-                if let Input::MouseButton { button: Button::Left, down: true, x, y } = input {
-                    if self.multiplayer_rect.is_some_and(|r| contains(r, (x, y)))
-                        && (self.probe)() == DirectPlayStatus::Missing
-                    {
-                        log::warn!(
-                            "directplay: DirectPlay 8 is not registered under WineWoW64; blocking Multiplayer menu and showing notice"
-                        );
-                        self.open = true;
+                let trigger_click = matches!(
+                    input,
+                    Input::MouseButton { button: Button::Left, down: true, x, y } if self.blocked_click(x, y)
+                );
+                let trigger_enter = self.in_load_multi_dir
+                    && matches!(
+                        input,
+                        Input::Key { vk: VK_RETURN, down: true, .. } | Input::WorldKey { vk: VK_RETURN, down: true, .. }
+                    );
+                if (trigger_click || trigger_enter) && (self.probe)() == DirectPlayStatus::Missing {
+                    log::warn!(
+                        "directplay: DirectPlay 8 is not registered under WineWoW64; blocking multiplayer entry and showing notice"
+                    );
+                    self.open = true;
+                    if trigger_click {
                         self.swallowing_click = true;
-                        self.state = PanelState::default();
-                        continue;
                     }
+                    if trigger_enter {
+                        self.dialog_keys.insert(VK_RETURN);
+                    }
+                    self.state = PanelState::default();
+                    continue;
                 }
                 out.push(input);
                 continue;
@@ -276,5 +352,49 @@ mod tests {
             assert!(forwarded.is_empty());
             assert!(!guard.is_open());
         }
+    }
+
+    #[test]
+    fn load_game_multi_folder_and_saves_are_guarded_without_blocking_single_player() {
+        let mut guard = DirectPlayGuard::with_probe(|| DirectPlayStatus::Missing);
+        let run = |x, y, text: &str| ScreenDraw::Text {
+            run: crate::text::TextRun {
+                x, y, color: [0; 3], face: "Lucida Sans".into(), height: -14,
+                weight: 400, italic: false, underline: false, text: text.into(), backdrop: None,
+            },
+            clip: [0, 0, 1024, 768],
+        };
+        // Single-player Saves folder listing a regular save and the Multi subfolder.
+        let saves_frame = Frame {
+            draws: vec![
+                run(200, 120, r"C:\Civ3\Conquests\Saves"),
+                run(220, 180, "Rome_4000BC.SAV"),
+                run(220, 210, "Multi"),
+            ],
+            ..Default::default()
+        };
+        guard.update_load_dialog(Some(&saves_frame));
+        // Clicking a single-player save passes through untouched.
+        let sp = click(250, 174);
+        assert_eq!(guard.route(sp.clone(), (1024, 768)), sp);
+        assert!(!guard.is_open());
+
+        // Clicking the Multi subfolder opens the DirectPlay notice.
+        assert!(guard.route(click(240, 204), (1024, 768)).is_empty());
+        assert!(guard.is_open());
+        guard.route(vec![Input::Key { vk: VK_ESCAPE, down: true, text: None }, Input::Key { vk: VK_ESCAPE, down: false, text: None }], (1024, 768));
+        assert!(!guard.is_open());
+
+        // Inside Saves\Multi, both clicking a .SAV and pressing Enter are intercepted.
+        let multi_frame = Frame {
+            draws: vec![
+                run(200, 120, r"C:\Civ3\Conquests\Saves\Multi"),
+                run(220, 180, "Hotseat_Turn1.SAV"),
+            ],
+            ..Default::default()
+        };
+        guard.update_load_dialog(Some(&multi_frame));
+        assert!(guard.route(vec![Input::Key { vk: VK_RETURN, down: true, text: None }, Input::Key { vk: VK_RETURN, down: false, text: None }], (1024, 768)).is_empty());
+        assert!(guard.is_open());
     }
 }

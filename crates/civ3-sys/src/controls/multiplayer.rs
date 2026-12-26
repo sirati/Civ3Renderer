@@ -136,9 +136,14 @@ fn local_slot(mem: &dyn Mem) -> Option<u32> {
 
 /// The setup screen's own controls: (cell kind, index, rect in its pixels).
 pub fn setup(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, u32, [i32; 4])>> {
-    if mem.u32(form)? != SETUP {
-        return None;
+    match mem.u32(form)? {
+        SETUP => setup_pcg(mem, form),
+        SETUP_STEAM => setup_steam(mem, form),
+        _ => None,
     }
+}
+
+fn setup_pcg(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, u32, [i32; 4])>> {
     let slot = local_slot(mem)?;
     let ready = mem.u8(SLOT_READY.checked_add(SLOT_SIZE.checked_mul(slot)?)?)? != 0;
     let fixed_players = mem.u8(form + S_FIXED_PLAYERS)? != 0;
@@ -255,7 +260,13 @@ fn games(mem: &dyn Mem, form: u32, empty_name: u32) -> Option<Vec<(u32, [i32; 4]
 }
 
 /// Steam's MP_Setup form (vtable 0x684508) shifts the 0x620xx button rects by +0x28.
+/// Only verified Steam globals (`0x9B_2A80` setup state, `0x9D_24E4` session role) are
+/// read here; per-slot ready flags, rule flag tables, and player-number button globals
+/// are not yet verified against a Steam executable.
 fn setup_steam(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, u32, [i32; 4])>> {
+    if mem.u32(form)? != SETUP_STEAM {
+        return None;
+    }
     let state = mem.i32(0x9B_2A80)?;
     let fixed_players = mem.u8(form + S_FIXED_PLAYERS)? != 0;
     let mut out = Vec::new();
@@ -277,8 +288,7 @@ fn setup_steam(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, u32, [i32; 4])>> {
 
 pub(super) fn controls(mem: &dyn Mem, form: &Form, out: &mut Vec<Control>) {
     let cells: Vec<(u32, u32, [i32; 4], ControlKind)> = match form.vtable {
-        SETUP => setup(mem, form.addr).unwrap_or_default().into_iter().map(|(c, i, r)| (c, i, r, ControlKind::Button)).collect(),
-        SETUP_STEAM => setup_steam(mem, form.addr).unwrap_or_default().into_iter().map(|(c, i, r)| (c, i, r, ControlKind::Button)).collect(),
+        SETUP | SETUP_STEAM => setup(mem, form.addr).unwrap_or_default().into_iter().map(|(c, i, r)| (c, i, r, ControlKind::Button)).collect(),
         LOBBY | LOBBY_STEAM => lobby(mem, form.addr).unwrap_or_default(),
         _ => return,
     };

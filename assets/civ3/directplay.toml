@@ -30,6 +30,11 @@ height = 12
 color = [40, 30, 12]
 selected_color = [0, 0, 0]
 
+[art.cover_backing]
+fill = [226, 216, 184]
+alpha = 255
+border = [99, 98, 79]
+
 [art.cover]
 image = "Art/PopUpandMenuBackground.pcx"
 rect = [0, 0, 1023, 327]
@@ -51,6 +56,11 @@ border = [104, 88, 60]
 [panels.directplay_missing]
 size = [704, 380]
 anchor = "top-left"
+
+[[panels.directplay_missing.items]]
+image = "cover_backing"
+at = [0, 0]
+size = [704, 380]
 
 [[panels.directplay_missing.items]]
 image = "cover"

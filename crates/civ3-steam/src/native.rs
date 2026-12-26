@@ -33,6 +33,7 @@ mod loader {
         fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
         fn FreeLibrary(module: *mut c_void) -> i32;
+        fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, size: u32) -> u32;
     }
 
     #[link(name = "advapi32")]
@@ -57,6 +58,25 @@ mod loader {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn expand_reg_expand_sz(nul_terminated: &[u16]) -> Option<String> {
+        let needed = unsafe { ExpandEnvironmentStringsW(nul_terminated.as_ptr(), ptr::null_mut(), 0) };
+        if needed == 0 || needed > 32_768 {
+            return None;
+        }
+        let mut expanded = vec![0u16; needed as usize];
+        let written = unsafe {
+            ExpandEnvironmentStringsW(nul_terminated.as_ptr(), expanded.as_mut_ptr(), needed)
+        };
+        if written == 0 || written > needed {
+            return None;
+        }
+        let end = expanded
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or((written as usize).min(expanded.len()));
+        Some(String::from_utf16_lossy(&expanded[..end]))
     }
 
     fn read_reg_string(sub_key: &str, value_name: &str) -> Option<String> {
@@ -90,11 +110,22 @@ mod loader {
         if unsafe {
             RegQueryValueExW(hkey, val_w.as_ptr(), ptr::null_mut(), &mut ty, buf.as_mut_ptr().cast(), &mut out_len)
         } != ERROR_SUCCESS
+            || (ty != REG_SZ && ty != REG_EXPAND_SZ)
         {
             return None;
         }
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+        let max_units = ((out_len as usize) / 2).min(buf.len());
+        let end = buf[..max_units].iter().position(|&c| c == 0).unwrap_or(max_units);
+        let raw = if ty == REG_EXPAND_SZ {
+            let mut nul_buf = Vec::with_capacity(end + 1);
+            nul_buf.extend_from_slice(&buf[..end]);
+            nul_buf.push(0);
+            expand_reg_expand_sz(&nul_buf)
+                .unwrap_or_else(|| String::from_utf16_lossy(&buf[..end]))
+        } else {
+            String::from_utf16_lossy(&buf[..end])
+        };
+        let s = raw.trim().to_owned();
         (!s.is_empty()).then_some(s)
     }
 
@@ -343,15 +374,126 @@ struct ConnectedClient {
 
 unsafe impl Send for ConnectedClient {}
 
+const MAX_CALLBACK_BYTES: usize = 1024 * 1024;
+
+/// Expands `%VAR%` environment placeholders (matching `REG_EXPAND_SZ` semantics)
+/// using `lookup`; unknown variables are preserved verbatim.
+#[cfg_attr(not(test), allow(dead_code))]
+fn expand_percent_vars_with(input: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        let Some(end) = after_start.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after_start[..end];
+        if name.is_empty() {
+            out.push('%');
+        } else if let Some(val) = lookup(name) {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+        }
+        rest = &after_start[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Fetches an async `Steam_GetAPICallResult` payload using the exact byte count
+/// `cub` from `SteamAPICallCompleted_t` (falling back to `host_callback_size`
+/// only when `cub == 0`), never inflating small structs like 4-byte
+/// `LobbyMatchList_t` or 12-byte Unix `LobbyCreated_t`.
+fn fetch_api_call_result(
+    inner_id: i32,
+    async_call: u64,
+    cub: usize,
+    unix_pack4: bool,
+    get_result: impl FnOnce(&mut [u8], i32, &mut bool) -> bool,
+) -> Option<DispatchedCallback> {
+    let req_size = if cub > 0 {
+        cub
+    } else {
+        wire::host_callback_size(inner_id, unix_pack4).unwrap_or(0)
+    };
+    if req_size > MAX_CALLBACK_BYTES {
+        log::warn!(
+            "civ3-steam: ignoring oversize async callback_id={inner_id} ({req_size} bytes)"
+        );
+        return None;
+    }
+    let mut buf = vec![0u8; req_size];
+    let mut failed = false;
+    let ok = get_result(&mut buf, inner_id, &mut failed);
+    if !ok {
+        failed = true;
+    }
+    let payload_win32 = host_callback_to_win32(inner_id, &buf, unix_pack4).unwrap_or_else(|| {
+        if failed {
+            vec![0u8; wire::host_callback_size(inner_id, false).unwrap_or(req_size)]
+        } else {
+            buf
+        }
+    });
+    Some(DispatchedCallback {
+        callback_id: inner_id,
+        async_call,
+        io_failure: failed,
+        payload_win32,
+    })
+}
+
+/// RAII guard that releases `user_handle` and `pipe` before `loader::Library`
+/// drops if `ConnectedClient::connect` fails mid-way.
+struct ConnectionGuard {
+    client: *mut c_void,
+    pipe: i32,
+    user_handle: i32,
+}
+
+impl ConnectionGuard {
+    fn disarm(&mut self) {
+        self.pipe = 0;
+        self.user_handle = 0;
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if self.client.is_null() || self.pipe == 0 {
+            return;
+        }
+        unsafe {
+            if self.user_handle != 0 {
+                let rel_user: unsafe extern "C" fn(*mut c_void, i32, i32) =
+                    std::mem::transmute(vtable_slot(self.client, 4));
+                rel_user(self.client, self.pipe, self.user_handle);
+            }
+            let rel_pipe: unsafe extern "C" fn(*mut c_void, i32) -> bool =
+                std::mem::transmute(vtable_slot(self.client, 1));
+            let _ = rel_pipe(self.client, self.pipe);
+        }
+    }
+}
+
 impl ConnectedClient {
     fn connect(app_id: u32) -> Option<Self> {
         let app_id = if app_id == 0 { crate::CIV3_APP_ID } else { app_id };
-        // Ensure Steam client IPC sees Civ III's AppID (3910) on the host process.
-        if std::env::var_os("SteamAppId").is_none() {
-            unsafe { std::env::set_var("SteamAppId", app_id.to_string()) };
-        }
-        if std::env::var_os("SteamGameId").is_none() {
-            unsafe { std::env::set_var("SteamGameId", app_id.to_string()) };
+        // Never call `std::env::set_var` here: by the time `SteamAPI_Init`
+        // runs, Wine and `civ3r-native` have already spawned worker threads,
+        // so mutating the process environment is UB on Unix. All launchers
+        // export `SteamAppId` / `SteamGameId` before exec; warn if absent.
+        if std::env::var_os("SteamAppId").is_none()
+            && !std::path::Path::new("steam_appid.txt").is_file()
+        {
+            log::warn!(
+                "civ3-steam: SteamAppId is not set in environment and steam_appid.txt is absent; set SteamAppId={app_id} SteamGameId={app_id} before launching"
+            );
         }
 
         let mut loaded: Option<(PathBuf, loader::Library)> = None;
@@ -390,7 +532,9 @@ impl ConnectedClient {
 
         // ISteamClient017 slots verified from steam_api.dll:
         //   0: CreateSteamPipe() -> HSteamPipe
+        //   1: ReleaseSteamPipe(HSteamPipe) -> bool
         //   2: ConnectToGlobalUser(HSteamPipe) -> HSteamUser
+        //   4: ReleaseUser(HSteamPipe, HSteamUser)
         //   5: GetISteamUser(HSteamUser, HSteamPipe, "SteamUser018")
         //   8: GetISteamFriends(HSteamUser, HSteamPipe, "SteamFriends015")
         //   9: GetISteamUtils(HSteamPipe, "SteamUtils007")
@@ -404,18 +548,18 @@ impl ConnectedClient {
             log::warn!("civ3-steam: CreateSteamPipe returned 0 (is the host Steam client running?)");
             return None;
         }
+        // Declared after `lib` so `guard` releases handles before `lib` unloads.
+        let mut guard = ConnectionGuard { client, pipe, user_handle: 0 };
+
         let user_handle: i32 = unsafe {
             let f: unsafe extern "C" fn(*mut c_void, i32) -> i32 = std::mem::transmute(vtable_slot(client, 2));
             f(client, pipe)
         };
         if user_handle == 0 {
             log::warn!("civ3-steam: ConnectToGlobalUser returned 0 (is Steam logged in?)");
-            unsafe {
-                let rel: unsafe extern "C" fn(*mut c_void, i32) -> bool = std::mem::transmute(vtable_slot(client, 1));
-                let _ = rel(client, pipe);
-            }
             return None;
         }
+        guard.user_handle = user_handle;
 
         let get_iface = |slot: usize, ver: &CStr| -> *mut c_void {
             unsafe {
@@ -438,6 +582,7 @@ impl ConnectedClient {
             return None;
         }
 
+        guard.disarm();
         log::info!("civ3-steam: connected to native Steam client (pipe={pipe}, user={user_handle})");
         Some(Self {
             _lib: lib,
@@ -542,30 +687,35 @@ impl SteamBackend for NativeSteamBackend {
                 let async_call = u64::from_le_bytes(raw_bytes[0..8].try_into().unwrap());
                 let inner_id = i32::from_le_bytes(raw_bytes[8..12].try_into().unwrap());
                 let cub = u32::from_le_bytes(raw_bytes[12..16].try_into().unwrap()) as usize;
-                let expected = wire::host_callback_size(inner_id, unix_pack4).unwrap_or(cub);
-                let alloc = cub.max(expected).max(16);
-                let mut buf = vec![0u8; alloc];
-                let mut failed = false;
-                let ok = unsafe {
-                    (conn.get_api_call_result)(
-                        conn.pipe,
-                        async_call,
-                        buf.as_mut_ptr().cast(),
-                        alloc as i32,
-                        inner_id,
-                        &mut failed,
-                    )
-                };
-                if !ok {
-                    failed = true;
-                }
-                let payload_win32 = host_callback_to_win32(inner_id, &buf, unix_pack4).unwrap_or(buf);
-                return Some(DispatchedCallback {
-                    callback_id: inner_id,
+                let pipe = conn.pipe;
+                let get_api_call_result = conn.get_api_call_result;
+                if let Some(cb) = fetch_api_call_result(
+                    inner_id,
                     async_call,
-                    io_failure: failed,
-                    payload_win32,
-                });
+                    cub,
+                    unix_pack4,
+                    |buf, cb_id, failed| {
+                        let mut dummy = [0u8; 1];
+                        let ptr = if buf.is_empty() {
+                            dummy.as_mut_ptr()
+                        } else {
+                            buf.as_mut_ptr()
+                        };
+                        unsafe {
+                            (get_api_call_result)(
+                                pipe,
+                                async_call,
+                                ptr.cast(),
+                                buf.len() as i32,
+                                cb_id,
+                                failed,
+                            )
+                        }
+                    },
+                ) {
+                    return Some(cb);
+                }
+                continue;
             }
 
             if let Some(payload_win32) = host_callback_to_win32(cb_id, &raw_bytes, unix_pack4) {
@@ -906,4 +1056,102 @@ pub fn dispatch_wire(req_bytes: &[u8]) -> Option<Vec<u8>> {
     let mut rt = RUNTIME.lock().ok()?;
     let resp = rt.dispatch(req);
     Some(encode_response(&resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_callback_uses_exact_cub_without_inflating_small_structs() {
+        // LobbyMatchList_t is 4 bytes: must pass 4, never 16.
+        let mut requested_len = 0usize;
+        let cb = fetch_api_call_result(
+            callback_id::LOBBY_MATCH_LIST,
+            77,
+            4,
+            true,
+            |buf, id, failed| {
+                assert_eq!(id, callback_id::LOBBY_MATCH_LIST);
+                requested_len = buf.len();
+                buf.copy_from_slice(&5u32.to_le_bytes());
+                *failed = false;
+                true
+            },
+        )
+        .expect("dispatched");
+        assert_eq!(requested_len, 4);
+        assert_eq!(cb.async_call, 77);
+        assert!(!cb.io_failure);
+        assert_eq!(cb.payload_win32, 5u32.to_le_bytes());
+
+        // Unix pack(4) LobbyCreated_t is 12 bytes: must pass 12 and repack to 16-byte Win32 pack(8).
+        let mut unix_len = 0usize;
+        let created = fetch_api_call_result(
+            callback_id::LOBBY_CREATED,
+            88,
+            12,
+            true,
+            |buf, id, failed| {
+                assert_eq!(id, callback_id::LOBBY_CREATED);
+                unix_len = buf.len();
+                buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                buf[4..12].copy_from_slice(&0x0186_0000_0000_0042u64.to_le_bytes());
+                *failed = false;
+                true
+            },
+        )
+        .expect("dispatched");
+        assert_eq!(unix_len, 12);
+        assert_eq!(created.payload_win32.len(), 16);
+        assert_eq!(
+            u64::from_le_bytes(created.payload_win32[8..16].try_into().unwrap()),
+            0x0186_0000_0000_0042
+        );
+    }
+
+    #[test]
+    fn poll_callback_rejects_oversize_cub_and_handles_io_failure() {
+        assert!(
+            fetch_api_call_result(
+                callback_id::LOBBY_CREATED,
+                99,
+                MAX_CALLBACK_BYTES + 1,
+                true,
+                |_, _, _| panic!("must not invoke FFI on oversize cub"),
+            )
+            .is_none()
+        );
+
+        let failed = fetch_api_call_result(
+            callback_id::LOBBY_ENTER,
+            100,
+            20,
+            true,
+            |_, _, io_fail| {
+                *io_fail = true;
+                false
+            },
+        )
+        .expect("failed call result still delivered");
+        assert!(failed.io_failure);
+        assert_eq!(failed.payload_win32.len(), 24);
+    }
+
+    #[test]
+    fn reg_expand_sz_percent_expansion_resolves_variables_and_preserves_unknown() {
+        let expanded = expand_percent_vars_with(
+            r"%ProgramFiles(x86)%\Steam\steamclient64.dll",
+            |name| match name {
+                "ProgramFiles(x86)" => Some(r"C:\Program Files (x86)".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(expanded, r"C:\Program Files (x86)\Steam\steamclient64.dll");
+
+        assert_eq!(
+            expand_percent_vars_with(r"%MISSING%\100%%", |_| None),
+            r"%MISSING%\100%"
+        );
+    }
 }

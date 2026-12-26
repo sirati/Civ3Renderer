@@ -131,7 +131,7 @@ mod live {
 
     pub fn post(window: Window, id: u64, action: SliderAction, value: i32) {
         let Some(live) = LIVE.get() else { return };
-        if id > u64::from(u32::MAX) || !crate::world_input::ready(window) { return; }
+        if id > u64::from(u32::MAX) || !crate::world_input::window_ready(window) { return; }
         crate::world_input::barrier();
         let (token, post) = REQUESTS.push(Request { id, action, value });
         if post && !window.post_message(live.message, token) { REQUESTS.retract(token); }

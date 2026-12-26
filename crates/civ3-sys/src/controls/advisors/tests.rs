@@ -735,3 +735,71 @@ fn an_advance_overlapped_by_an_earlier_ones_box_has_its_spot_where_it_takes_the_
     let cells = [(id(0), [0, 0, 1, 1], on_screen((990, 435))), (id(1), [0, 0, 1, 1], on_screen((1127, 394))), (cell_id(form, CELL_BUTTON, 0), [0, 0, 1, 1], on_screen((1127, 394)))];
     assert_eq!(science_spots(&m, &cells), [(1, on_screen((947 + 189, 394)))]);
 }
+
+#[test]
+fn steam_science_advisor_uses_steam_vtable_and_bic_advance_globals() {
+    let steam_bic = crate::Build::Steam.addresses().bic_data;
+    assert_eq!(SCIENCE_STEAM, 0x68_C4DC);
+    assert_eq!(ADVANCE_COUNT_STEAM, steam_bic + crate::layout::BIC_ADVANCECOUNT);
+    assert_eq!(ADVANCES_STEAM, steam_bic + crate::layout::BIC_ADVANCES);
+    // Steam's science_hit_site prologue starts with `sub esp, 0x10; mov eax, [ADVANCE_COUNT_STEAM]`.
+    let (site, bytes) = science_hit_site(crate::Build::Steam).unwrap();
+    assert_eq!(site, 0x5B_7770);
+    assert_eq!(&bytes[4..8], &ADVANCE_COUNT_STEAM.to_le_bytes());
+
+    let mut m = Fake::default();
+    let form = 0x10_0000;
+    let (advances, shown, sprite) = (0x20_0000, 0x30_0000, 0x40_0000);
+    m.put(form, SCIENCE_STEAM);
+    m.put(form + 0x9C, KEYED_STATUS);
+    m.put(form + 0xA0, 1);
+    m.put(form + 0x130, 0);
+    m.rect(form + 0x1AC, [ORIGIN.0, ORIGIN.1, ORIGIN.0 + 1024, ORIGIN.1 + 768]);
+    m.rect(form + 0x1BC, [0; 4]);
+    m.rect(form + 0x1DC, [0, 0, 1920, 1080]);
+    m.put(form + 0x22C, 0);
+    m.put(form + 0x380, 0);
+    m.put(0x100, form);
+    m.put(0x200, 1);
+    m.put(0x300, 0);
+    m.put(0x304, 0);
+    // Populate ONLY Steam's globals (leave PCGames ADVANCE_COUNT/ADVANCES empty).
+    m.put(ADVANCE_COUNT_STEAM, 2);
+    m.put(ADVANCES_STEAM, advances);
+    m.put(form + S_SHOWN, shown);
+    m.put(form + S_ERA, 2);
+    for (i, shown_byte, at) in [(0u32, 0u8, (120, 80)), (1, 0, (320, 80))] {
+        m.bytes(shown + 24 * i, &[shown_byte]);
+        m.put(shown + 24 * i + 4, 3);
+        m.put(advances + 0x74 * i + 0x50, at.0);
+        m.put(advances + 0x74 * i + 0x54, at.1);
+    }
+    let record = form + S_BOXES + 44 * (16 + 2); // kind 1 (state 3), era 2
+    m.put(record, sprite);
+    m.put(record + 0x14, 140);
+    m.put(record + 0x18, 50);
+    m.put(record + 0x1C, 4);
+    m.put(record + 0x20, 2);
+    m.put(sprite + 0x30, 132);
+    m.put(sprite + 0x34, 46);
+
+    assert_eq!(science(&m, form).unwrap(), [(0, [120, 80, 141, 51]), (1, [320, 80, 141, 51])]);
+    assert_eq!(science_advance_at(&m, form, (124, 82)), Some(0));
+    assert_eq!(science_advance_at(&m, form, (360, 100)), Some(1));
+    assert_eq!(science_advance_at(&m, form, (120, 80)), None); // trimmed margin
+
+    // controls() also publishes Steam F6 tech buttons on screen.
+    let found = controls(&m, &sites());
+    let techs: Vec<_> = found
+        .iter()
+        .filter(|c| cell_kind(c.id) == Some(CELL_TECH))
+        .map(|c| (c.id as u32 & 0xF_FFFF, c.rect))
+        .collect();
+    assert_eq!(
+        techs,
+        [
+            (0, [ORIGIN.0 + 120, ORIGIN.1 + 80, 141, 51]),
+            (1, [ORIGIN.0 + 320, ORIGIN.1 + 80, 141, 51]),
+        ]
+    );
+}

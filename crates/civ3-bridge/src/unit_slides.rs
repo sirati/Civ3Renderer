@@ -172,11 +172,13 @@ pub fn clock_ms(at: Instant) -> u64 {
 /// The game's slides: the game thread alone records them (`record`), the
 /// publisher reads the latest copy.
 static SLIDES: handoff::Latest<Slides> = handoff::Latest::new();
+#[cfg_attr(not(windows), allow(dead_code))]
 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How long a slide is kept after it began.
 const KEEP: Duration = Duration::from_secs(5);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn next_serial() -> u64 {
     SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
@@ -188,6 +190,7 @@ fn slides() -> std::sync::Arc<Slides> {
 /// Changes the slides (the game's thread, the only writer: the read and
 /// the publish do not race) and hands the unit's walk as it is now to the
 /// viewer at once (`crate::presenter::push`).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn change(unit: i32, f: impl FnOnce(&mut Slides)) {
     let mut slides = SLIDES.load().map(|s| (*s).clone()).unwrap_or_default();
     f(&mut slides);

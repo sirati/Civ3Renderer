@@ -1,2 +1,14 @@
 # Lock types allowed in the renderer's own code: `path[: text on the line]  # why`.
 # Each entry needs a justification. Prefer channels or handoff (docs/concurrency.md).
+#
+# Asset and path caches (off the game's main thread and render loop):
+crates/civ3-assets/src/loader.rs: RwLock  # bounded per-loader PCX and palette LRU caches shared across parallel compile workers
+crates/civ3-assets/src/source_cache.rs: RwLock  # bounded FLC animation and palette LRU cache shared across parallel compile workers
+crates/civ3-assets/src/fonts.rs: RwLock  # per-style parsed TOML metadata and decoded PNG font sheet caches shared across parallel compile workers
+crates/civ3-audio/src/path.rs: RwLock  # bounded Unix case-insensitive audio directory listing cache on loader threads
+#
+# Steamworks FFI boundaries and test simulator (not on the game's main render path):
+crates/civ3-steam/src/backend.rs: Mutex  # in-memory multi-peer MockSteamNetwork used only by tests
+crates/civ3-steam/src/native.rs: Mutex  # serializes non-Sync host steamclient FFI calls on the unixlib boundary
+crates/civ3-steam-dll/src/lib.rs: Mutex  # guards CCallbackBase registration across guest Win32 FFI exports
+crates/civ3-steam-dll/src/vtables.rs: Mutex  # guards append-only StringPool interning for const char* vtable return values

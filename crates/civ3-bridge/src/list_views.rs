@@ -18,7 +18,7 @@
 //! click on an entry reaches it.
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use civ3_sys::city_lists as sys;
 
@@ -39,7 +39,7 @@ thread_local! {
 }
 
 static FUNCTIONS: OnceLock<sys::ImprovementLists> = OnceLock::new();
-static LATEST: Mutex<Option<Arc<Vec<ListContent>>>> = Mutex::new(None);
+static LATEST: handoff::Latest<Vec<ListContent>> = handoff::Latest::new();
 
 /// Whether lists are shown as views of their own (`CIV3R_LIST_VIEWS=off`:
 /// the game's own rows, as before).
@@ -108,25 +108,24 @@ pub fn drawing_shown_row() -> bool {
 
 /// The lists as the game's thread last made them.
 pub fn latest() -> Option<Arc<Vec<ListContent>>> {
-    LATEST.lock().ok()?.clone()
+    LATEST.load()
 }
 
 /// On the game's thread, at a present: the rows of the lists shown.
 pub fn present() {
     let Some(functions) = FUNCTIONS.get() else { return };
     let mut lists: Vec<ListContent> = functions.read().and_then(|l| improvement_content(&l)).into_iter().collect();
-    if let Ok(mut latest) = LATEST.lock() {
-        // (The draws of a list that kept them stay the same `Arc`.)
-        if let Some(old) = latest.as_deref() {
-            for l in &mut lists {
-                if let Some(o) = old.iter().find(|o| o.list == l.list && o.draws == l.draws) {
-                    l.draws = o.draws.clone();
-                }
+    let prev = LATEST.load();
+    // (The draws of a list that kept them stay the same `Arc`.)
+    if let Some(old) = prev.as_deref() {
+        for l in &mut lists {
+            if let Some(o) = old.iter().find(|o| o.list == l.list && o.draws == l.draws) {
+                l.draws = o.draws.clone();
             }
         }
-        if latest.as_deref() != Some(&lists) {
-            *latest = Some(Arc::new(lists));
-        }
+    }
+    if prev.as_deref() != Some(&lists) {
+        LATEST.publish(lists);
     }
 }
 
@@ -248,7 +247,7 @@ mod tests {
 
     #[test]
     fn the_games_list_is_turned_to_the_viewers_entry() {
-        *LATEST.lock().unwrap() = Some(Arc::new(vec![list(2)]));
+        LATEST.publish(vec![list(2)]);
         // The viewer at 5 entries and a bit: three notches down (negative).
         assert_eq!(scroll_to(sys::IMPROVEMENT_LIST, 5 * 32 + 20), Some((-3, (520, 806))));
         // At the game's entry: nothing.

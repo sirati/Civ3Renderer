@@ -43,14 +43,28 @@ pub(crate) fn stage(progress: &Option<Progress>, title: &'static str, reason: &'
     }
 }
 
+fn use_graphical_window(
+    is_macos: bool,
+    startup_window_env: Option<&std::ffi::OsStr>,
+    software_present_env: Option<&std::ffi::OsStr>,
+    has_display: bool,
+    has_help: bool,
+) -> bool {
+    startup_window_env != Some(std::ffi::OsStr::new("0"))
+        && !has_help
+        && !(is_macos && gpu::software_present_enabled(software_present_env))
+        && (is_macos || has_display)
+}
+
 pub fn launch(args: impl IntoIterator<Item = OsString>) -> Result<i32, Box<dyn std::error::Error>> {
     let args: Vec<_> = args.into_iter().collect();
-    let graphical = std::env::var_os("CIV3R_STARTUP_WINDOW").as_deref()
-        != Some(std::ffi::OsStr::new("0"))
-        && !args.iter().any(|a| a == "--help" || a == "-h")
-        && (cfg!(target_os = "macos")
-            || std::env::var_os("DISPLAY").is_some()
-            || std::env::var_os("WAYLAND_DISPLAY").is_some());
+    let graphical = use_graphical_window(
+        cfg!(target_os = "macos"),
+        std::env::var_os("CIV3R_STARTUP_WINDOW").as_deref(),
+        std::env::var_os("TILE_VIEWER_SOFTWARE_PRESENT").as_deref(),
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        args.iter().any(|a| a == "--help" || a == "-h"),
+    );
     let cancel = Arc::new(AtomicUsize::new(0));
     if !graphical {
         return launch_without_window(args, cancel);
@@ -281,19 +295,22 @@ impl ApplicationHandler<Update> for Startup {
         }
         let attributes = Window::default_attributes()
             .with_title("Civilization III startup")
-            .with_inner_size(winit::dpi::LogicalSize::new(640.0, 300.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(640.0, 300.0))
+            .with_visible(false);
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 let window = Arc::new(window);
                 match gpu::Display::new(window.clone()) {
-                    Ok(surface) => self.surface = Some(surface),
+                    Ok(surface) => {
+                        window.set_visible(true);
+                        self.surface = Some(surface);
+                        self.window = Some(window);
+                        self.paint();
+                    }
                     Err(error) => {
                         eprintln!("startup GPU display unavailable: {error}");
-                        window.set_visible(false);
                     }
                 }
-                self.window = Some(window);
-                self.paint();
             }
             Err(error) => eprintln!("startup window unavailable: {error}"),
         }
@@ -558,6 +575,18 @@ mod tests {
         assert_eq!(dialog_answer(true, "button returned:Cancel\n", "", action), Some(false));
         assert_eq!(dialog_answer(false, "", "execution error: User canceled. (-128)", action), Some(false));
         assert_eq!(dialog_answer(false, "", "osascript: no such file", action), None);
+    }
+
+    #[test]
+    fn macos_software_present_skips_graphical_startup_window() {
+        use std::ffi::OsStr;
+        assert!(use_graphical_window(true, None, None, false, false));
+        assert!(use_graphical_window(true, None, Some(OsStr::new("0")), false, false));
+        assert!(use_graphical_window(true, None, Some(OsStr::new("false")), false, false));
+        assert!(!use_graphical_window(true, None, Some(OsStr::new("1")), false, false));
+        assert!(!use_graphical_window(true, None, Some(OsStr::new("true")), false, false));
+        // Non-macOS is unaffected by TILE_VIEWER_SOFTWARE_PRESENT.
+        assert!(use_graphical_window(false, None, Some(OsStr::new("1")), true, false));
     }
 }
 

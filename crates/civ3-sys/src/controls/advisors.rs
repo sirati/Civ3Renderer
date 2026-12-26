@@ -70,6 +70,7 @@ pub fn cell_kind(id: u64) -> Option<u32> {
 pub const DOMESTIC: u32 = 0x66_C270;
 pub const CULTURE: u32 = 0x66_BBC0;
 pub const SCIENCE: u32 = 0x66_F420;
+pub const SCIENCE_STEAM: u32 = 0x68_C4DC;
 pub const FOREIGN: u32 = 0x66_C930;
 /// The six advisors whose left click starts with the speech box test.
 pub const ADVISORS: [u32; 6] = [DOMESTIC, 0x66_F750, 0x66_DF50, FOREIGN, CULTURE, SCIENCE];
@@ -102,6 +103,8 @@ const PLAYER: u32 = 0x9F_D47C;
 const LEADERS: u32 = 0xA5_2E58;
 const ADVANCE_COUNT: u32 = 0x9C_3D7C;
 const ADVANCES: u32 = 0x9C_72E0;
+const ADVANCE_COUNT_STEAM: u32 = 0x9E_65BC;
+const ADVANCES_STEAM: u32 = 0x9E_9B20;
 const ADVANCES_KNOWN: u32 = 0xA5_2B0C;
 const DRAFT_FLAG: u32 = 0x20;
 
@@ -428,10 +431,12 @@ pub fn science(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, [i32; 4])>> {
 
 /// [`science`] with each box's `Sprite` record (`+4`: its jgl sprite).
 fn science_boxes(mem: &dyn Mem, form: u32) -> Option<Vec<(u32, [i32; 4], u32)>> {
-    if mem.u32(form)? != SCIENCE {
-        return None;
-    }
-    let (n, advances, shown, era) = (mem.i32(ADVANCE_COUNT)?, mem.u32(ADVANCES)?, mem.u32(form + S_SHOWN)?, mem.i32(form + S_ERA)?);
+    let (advance_count_addr, advances_addr) = match mem.u32(form)? {
+        SCIENCE => (ADVANCE_COUNT, ADVANCES),
+        SCIENCE_STEAM => (ADVANCE_COUNT_STEAM, ADVANCES_STEAM),
+        _ => return None,
+    };
+    let (n, advances, shown, era) = (mem.i32(advance_count_addr)?, mem.u32(advances_addr)?, mem.u32(form + S_SHOWN)?, mem.i32(form + S_ERA)?);
     if advances == 0 || shown == 0 || !(0..16).contains(&era) {
         return None;
     }
@@ -588,7 +593,8 @@ fn d_draft_bounds(mem: &dyn Mem, form: u32) -> Option<[i32; 4]> {
 }
 
 pub(super) fn controls(mem: &dyn Mem, form: &Form, out: &mut Vec<Control>) {
-    if !ADVISORS.contains(&form.vtable) {
+    let is_pcg_advisor = ADVISORS.contains(&form.vtable);
+    if !is_pcg_advisor && form.vtable != SCIENCE_STEAM {
         return;
     }
     let push = |r: [i32; 4], kind: ControlKind, cell: u32, index: u32, out: &mut Vec<Control>| {
@@ -660,7 +666,7 @@ pub(super) fn controls(mem: &dyn Mem, form: &Form, out: &mut Vec<Control>) {
             wheel_list(form, &side(&c.buildings, true), cell_id(form.addr, CELL_LIST, 1), out);
         }
     }
-    for (advance, r) in (form.vtable == SCIENCE).then(|| science(mem, form.addr)).flatten().unwrap_or_default() {
+    for (advance, r) in matches!(form.vtable, SCIENCE | SCIENCE_STEAM).then(|| science(mem, form.addr)).flatten().unwrap_or_default() {
         push(r, ControlKind::Button, CELL_TECH, advance, out);
     }
     if let Some((tabs, leaders)) = (form.vtable == FOREIGN).then(|| foreign(mem, form.addr)).flatten() {
@@ -671,15 +677,17 @@ pub(super) fn controls(mem: &dyn Mem, form: &Form, out: &mut Vec<Control>) {
             push(r, ControlKind::Button, CELL_CIV, civ, out);
         }
     }
-    if let Some([mut x0, x1, y0, y1]) = speech_bounds(mem).filter(|[x0, x1, y0, y1]| x1 >= x0 && y1 >= y0) {
-        // A click where the draft button reaches into the box runs both.
-        if let Some([l, t, r, b]) = domestic.as_ref().and(d_draft_bounds(mem, form.addr)) {
-            if t <= y1 && b >= y0 && l <= x0 && r >= x0 {
-                x0 = r + 1;
+    if is_pcg_advisor {
+        if let Some([mut x0, x1, y0, y1]) = speech_bounds(mem).filter(|[x0, x1, y0, y1]| x1 >= x0 && y1 >= y0) {
+            // A click where the draft button reaches into the box runs both.
+            if let Some([l, t, r, b]) = domestic.as_ref().and(d_draft_bounds(mem, form.addr)) {
+                if t <= y1 && b >= y0 && l <= x0 && r >= x0 {
+                    x0 = r + 1;
+                }
             }
-        }
-        if x1 >= x0 {
-            push([x0, y0, x1 - x0 + 1, y1 - y0 + 1], ControlKind::Button, CELL_SPEECH, 0, out);
+            if x1 >= x0 {
+                push([x0, y0, x1 - x0 + 1, y1 - y0 + 1], ControlKind::Button, CELL_SPEECH, 0, out);
+            }
         }
     }
 }

@@ -17,15 +17,200 @@ pub mod vtables;
 #[global_allocator]
 static ALLOCATOR: inproc::alloc::PrivateHeap = inproc::alloc::PrivateHeap::new();
 
+/// Platform-independent FFI panic guard and re-entrancy-safe callback registry
+/// shared by `exports` and host unit tests.
+#[cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
+pub(crate) mod callbacks {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use civ3_steam::wire::DispatchedCallback;
+
+    #[inline]
+    pub fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+        catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+    }
+
+    /// Returns `true` iff `expected_bytes` (from `CCallbackBase::GetCallbackSizeBytes`)
+    /// is non-negative and does not exceed `payload_len`.
+    #[inline]
+    pub fn payload_fits(expected_bytes: i32, payload_len: usize) -> bool {
+        expected_bytes >= 0 && (expected_bytes as usize) <= payload_len
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CallbackEntry {
+        addr: usize,
+        callback_id: i32,
+        token: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CallResultEntry {
+        addr: usize,
+        async_call: u64,
+        token: u64,
+    }
+
+    #[derive(Default)]
+    pub struct CallbackRegistry {
+        next_token: u64,
+        callbacks: Vec<CallbackEntry>,
+        call_results: Vec<CallResultEntry>,
+    }
+
+    impl CallbackRegistry {
+        fn alloc_token(&mut self) -> u64 {
+            self.next_token = self.next_token.wrapping_add(1);
+            if self.next_token == 0 {
+                self.next_token = 1;
+            }
+            self.next_token
+        }
+
+        pub fn register_callback(&mut self, addr: usize, callback_id: i32) {
+            self.callbacks.retain(|e| e.addr != addr);
+            let token = self.alloc_token();
+            self.callbacks.push(CallbackEntry { addr, callback_id, token });
+        }
+
+        pub fn unregister_callback(&mut self, addr: usize) {
+            self.callbacks.retain(|e| e.addr != addr);
+        }
+
+        pub fn register_call_result(&mut self, addr: usize, async_call: u64) {
+            self.call_results.retain(|e| !(e.addr == addr && e.async_call == async_call));
+            let token = self.alloc_token();
+            self.call_results.push(CallResultEntry { addr, async_call, token });
+        }
+
+        pub fn unregister_call_result(&mut self, addr: usize, async_call: u64) {
+            self.call_results.retain(|e| !(e.addr == addr && e.async_call == async_call));
+        }
+
+        pub fn clear(&mut self) {
+            self.callbacks.clear();
+            self.call_results.clear();
+        }
+
+        pub fn snapshot_callbacks(&self, callback_id: i32) -> Vec<(usize, u64)> {
+            self.callbacks
+                .iter()
+                .filter_map(|e| (e.callback_id == callback_id).then_some((e.addr, e.token)))
+                .collect()
+        }
+
+        pub fn is_callback_registered(&self, addr: usize, token: u64, callback_id: i32) -> bool {
+            self.callbacks
+                .iter()
+                .any(|e| e.addr == addr && e.token == token && e.callback_id == callback_id)
+        }
+
+        pub fn snapshot_call_results(&self, async_call: u64) -> Vec<(usize, u64)> {
+            self.call_results
+                .iter()
+                .filter_map(|e| (e.async_call == async_call).then_some((e.addr, e.token)))
+                .collect()
+        }
+
+        /// Verifies `(addr, token, async_call)` is still registered and removes
+        /// it right before invocation so an earlier callback unregistering a
+        /// later target never causes a use-after-free.
+        pub fn take_call_result(&mut self, addr: usize, token: u64, async_call: u64) -> bool {
+            if let Some(pos) = self
+                .call_results
+                .iter()
+                .position(|e| e.addr == addr && e.token == token && e.async_call == async_call)
+            {
+                self.call_results.remove(pos);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Dispatches one polled Steam callback message with re-validation of each
+    /// registration token before invocation and payload size checking.
+    ///
+    /// `with_registry` temporarily borrows the registry (e.g. locking a static
+    /// guard or borrowing a test `RefCell`) and MUST release it before
+    /// returning so re-entrant register/unregister calls inside callbacks never
+    /// deadlock.
+    pub fn dispatch_message(
+        mut with_registry: impl FnMut(&mut dyn FnMut(&mut CallbackRegistry)),
+        msg: &mut DispatchedCallback,
+        mut expected_size: impl FnMut(usize) -> Option<i32>,
+        mut invoke_call_result: impl FnMut(usize, &mut [u8], bool, u64),
+        mut invoke_callback: impl FnMut(usize, &mut [u8]),
+    ) {
+        if msg.async_call != 0 {
+            let mut targets = Vec::new();
+            with_registry(&mut |reg| {
+                targets = reg.snapshot_call_results(msg.async_call);
+            });
+            for (addr, token) in targets {
+                let mut still_live = false;
+                with_registry(&mut |reg| {
+                    still_live = reg.take_call_result(addr, token, msg.async_call);
+                });
+                if !still_live {
+                    continue;
+                }
+                let Some(expected) = expected_size(addr) else {
+                    continue;
+                };
+                if !payload_fits(expected, msg.payload_win32.len()) {
+                    log::warn!(
+                        "civ3-steam-dll: skipping call result callback_id={} async_call={}: expected {} bytes, got {}",
+                        msg.callback_id,
+                        msg.async_call,
+                        expected,
+                        msg.payload_win32.len()
+                    );
+                    continue;
+                }
+                invoke_call_result(addr, &mut msg.payload_win32, msg.io_failure, msg.async_call);
+            }
+        } else {
+            let mut targets = Vec::new();
+            with_registry(&mut |reg| {
+                targets = reg.snapshot_callbacks(msg.callback_id);
+            });
+            for (addr, token) in targets {
+                let mut still_live = false;
+                with_registry(&mut |reg| {
+                    still_live = reg.is_callback_registered(addr, token, msg.callback_id);
+                });
+                if !still_live {
+                    continue;
+                }
+                let Some(expected) = expected_size(addr) else {
+                    continue;
+                };
+                if !payload_fits(expected, msg.payload_win32.len()) {
+                    log::warn!(
+                        "civ3-steam-dll: skipping callback_id={}: expected {} bytes, got {}",
+                        msg.callback_id,
+                        expected,
+                        msg.payload_win32.len()
+                    );
+                    continue;
+                }
+                invoke_callback(addr, &mut msg.payload_win32);
+            }
+        }
+    }
+}
+
 #[cfg(all(windows, target_arch = "x86"))]
 mod exports {
     use std::ffi::c_void;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{LazyLock, Mutex, OnceLock};
 
     use civ3_steam::CIV3_APP_ID;
     use civ3_steam::wire::{Request, Response};
 
+    use crate::callbacks::{CallbackRegistry, dispatch_message, guard};
     use crate::client;
     use crate::vtables;
 
@@ -49,14 +234,6 @@ mod exports {
         run_call_result: unsafe extern "thiscall" fn(*mut CCallbackBase, *mut c_void, u8, u32, u32),
         run_callback: unsafe extern "thiscall" fn(*mut CCallbackBase, *mut c_void),
         get_callback_size_bytes: unsafe extern "thiscall" fn(*mut CCallbackBase) -> i32,
-    }
-
-    #[derive(Default)]
-    struct CallbackRegistry {
-        /// Regular callbacks: `(ptr as usize, callback_id)`
-        callbacks: Vec<(usize, i32)>,
-        /// Async call results: `(ptr as usize, async_call)`
-        call_results: Vec<(usize, u64)>,
     }
 
     static REGISTRY: LazyLock<Mutex<CallbackRegistry>> =
@@ -89,11 +266,6 @@ mod exports {
     #[inline]
     fn use_native() -> bool {
         client::is_available()
-    }
-
-    #[inline]
-    fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
-        catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
     }
 
     #[unsafe(no_mangle)]
@@ -138,8 +310,7 @@ mod exports {
             }
             let _ = client::call(&Request::Shutdown);
             if let Ok(mut reg) = REGISTRY.lock() {
-                reg.callbacks.clear();
-                reg.call_results.clear();
+                reg.clear();
             }
         });
     }
@@ -163,10 +334,7 @@ mod exports {
                 (*base).callback_id = callback_id;
             }
             let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            let addr = cb as usize;
-            if !reg.callbacks.iter().any(|&(p, _)| p == addr) {
-                reg.callbacks.push((addr, callback_id));
-            }
+            reg.register_callback(cb as usize, callback_id);
         });
     }
 
@@ -186,7 +354,7 @@ mod exports {
             let base = cb as *mut CCallbackBase;
             unsafe { (*base).callback_flags &= !K_ECALLBACK_FLAG_REGISTERED };
             let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            reg.callbacks.retain(|&(p, _)| p != cb as usize);
+            reg.unregister_callback(cb as usize);
         });
     }
 
@@ -205,9 +373,7 @@ mod exports {
                 return;
             }
             let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            let addr = cb as usize;
-            reg.call_results.retain(|&(p, c)| !(p == addr && c == async_call));
-            reg.call_results.push((addr, async_call));
+            reg.register_call_result(cb as usize, async_call);
         });
     }
 
@@ -226,7 +392,7 @@ mod exports {
                 return;
             }
             let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            reg.call_results.retain(|&(p, c)| !(p == cb as usize && c == async_call));
+            reg.unregister_call_result(cb as usize, async_call);
         });
     }
 
@@ -244,55 +410,55 @@ mod exports {
                 let Some(Response::Callback(Some(mut msg))) = client::call(&Request::PollCallback) else {
                     break;
                 };
-                if msg.async_call != 0 {
-                    let targets: Vec<usize> = {
+                dispatch_message(
+                    |f| {
                         let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut matched = Vec::new();
-                        reg.call_results.retain(|&(ptr, c)| {
-                            if c == msg.async_call {
-                                matched.push(ptr);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        matched
-                    };
-                    let lo = msg.async_call as u32;
-                    let hi = (msg.async_call >> 32) as u32;
-                    for addr in targets {
+                        f(&mut reg);
+                    },
+                    &mut msg,
+                    |addr| {
                         let base = addr as *mut CCallbackBase;
                         unsafe {
                             let vt = (*base).vtable;
-                            if !vt.is_null() {
-                                ((*vt).run_call_result)(
-                                    base,
-                                    msg.payload_win32.as_mut_ptr().cast(),
-                                    u8::from(msg.io_failure),
-                                    lo,
-                                    hi,
-                                );
+                            if vt.is_null() {
+                                return None;
                             }
+                            Some(((*vt).get_callback_size_bytes)(base))
                         }
-                    }
-                } else {
-                    let targets: Vec<usize> = {
-                        let reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                        reg.callbacks
-                            .iter()
-                            .filter_map(|&(ptr, id)| (id == msg.callback_id).then_some(ptr))
-                            .collect()
-                    };
-                    for addr in targets {
+                    },
+                    |addr, payload, io_failure, async_call| {
                         let base = addr as *mut CCallbackBase;
+                        let mut dummy = [0u8; 8];
+                        let ptr = if payload.is_empty() {
+                            dummy.as_mut_ptr()
+                        } else {
+                            payload.as_mut_ptr()
+                        };
+                        let lo = async_call as u32;
+                        let hi = (async_call >> 32) as u32;
                         unsafe {
                             let vt = (*base).vtable;
                             if !vt.is_null() {
-                                ((*vt).run_callback)(base, msg.payload_win32.as_mut_ptr().cast());
+                                ((*vt).run_call_result)(base, ptr.cast(), u8::from(io_failure), lo, hi);
                             }
                         }
-                    }
-                }
+                    },
+                    |addr, payload| {
+                        let base = addr as *mut CCallbackBase;
+                        let mut dummy = [0u8; 8];
+                        let ptr = if payload.is_empty() {
+                            dummy.as_mut_ptr()
+                        } else {
+                            payload.as_mut_ptr()
+                        };
+                        unsafe {
+                            let vt = (*base).vtable;
+                            if !vt.is_null() {
+                                ((*vt).run_callback)(base, ptr.cast());
+                            }
+                        }
+                    },
+                );
             }
         });
     }
@@ -365,5 +531,179 @@ mod exports {
             }
             vtables::controller_ptr()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use civ3_steam::wire::DispatchedCallback;
+
+    use crate::callbacks::{CallbackRegistry, dispatch_message, guard, payload_fits};
+
+    #[test]
+    fn ffi_guard_catches_panics_and_returns_fallback() {
+        let ok: u32 = guard(7, || 42);
+        assert_eq!(ok, 42);
+        let caught: u32 = guard(7, || panic!("simulated vtable panic"));
+        assert_eq!(caught, 7);
+    }
+
+    #[test]
+    fn regular_callback_reentrant_unregister_skips_later_target() {
+        let reg = RefCell::new(CallbackRegistry::default());
+        {
+            let mut r = reg.borrow_mut();
+            r.register_callback(0x1000, 506);
+            r.register_callback(0x2000, 506);
+        }
+        let mut msg = DispatchedCallback {
+            callback_id: 506,
+            async_call: 0,
+            io_failure: false,
+            payload_win32: vec![0u8; 32],
+        };
+        let mut invoked = Vec::new();
+        dispatch_message(
+            |f| f(&mut reg.borrow_mut()),
+            &mut msg,
+            |_| Some(32),
+            |_, _, _, _| panic!("unexpected call result"),
+            |addr, _| {
+                invoked.push(addr);
+                if addr == 0x1000 {
+                    // Callback A unregisters (and frees) Callback B before B runs.
+                    reg.borrow_mut().unregister_callback(0x2000);
+                }
+            },
+        );
+        assert_eq!(invoked, vec![0x1000]);
+    }
+
+    #[test]
+    fn regular_callback_aba_reregister_at_same_address_is_not_invoked_by_stale_snapshot() {
+        let reg = RefCell::new(CallbackRegistry::default());
+        {
+            let mut r = reg.borrow_mut();
+            r.register_callback(0x1000, 507);
+            r.register_callback(0x2000, 507);
+        }
+        let mut msg = DispatchedCallback {
+            callback_id: 507,
+            async_call: 0,
+            io_failure: false,
+            payload_win32: vec![0u8; 24],
+        };
+        let mut invoked = Vec::new();
+        dispatch_message(
+            |f| f(&mut reg.borrow_mut()),
+            &mut msg,
+            |_| Some(24),
+            |_, _, _, _| panic!("unexpected call result"),
+            |addr, _| {
+                invoked.push(addr);
+                if addr == 0x1000 {
+                    let mut r = reg.borrow_mut();
+                    r.unregister_callback(0x2000);
+                    // New object allocated at the same address gets a fresh token.
+                    r.register_callback(0x2000, 507);
+                }
+            },
+        );
+        assert_eq!(invoked, vec![0x1000]);
+    }
+
+    #[test]
+    fn call_result_reentrant_unregister_skips_later_target() {
+        let reg = RefCell::new(CallbackRegistry::default());
+        {
+            let mut r = reg.borrow_mut();
+            r.register_call_result(0x3000, 99);
+            r.register_call_result(0x4000, 99);
+        }
+        let mut msg = DispatchedCallback {
+            callback_id: 513,
+            async_call: 99,
+            io_failure: false,
+            payload_win32: vec![0u8; 16],
+        };
+        let mut invoked = Vec::new();
+        dispatch_message(
+            |f| f(&mut reg.borrow_mut()),
+            &mut msg,
+            |_| Some(16),
+            |addr, _, _, _| {
+                invoked.push(addr);
+                if addr == 0x3000 {
+                    reg.borrow_mut().unregister_call_result(0x4000, 99);
+                }
+            },
+            |_, _| panic!("unexpected regular callback"),
+        );
+        assert_eq!(invoked, vec![0x3000]);
+        assert!(reg.borrow().snapshot_call_results(99).is_empty());
+
+        // Shutdown (`clear`) mid-dispatch suppresses all remaining callbacks.
+        {
+            let mut r = reg.borrow_mut();
+            r.register_callback(0x8000, 510);
+            r.register_callback(0x9000, 510);
+        }
+        let mut msg2 = DispatchedCallback {
+            callback_id: 510,
+            async_call: 0,
+            io_failure: false,
+            payload_win32: vec![0u8; 4],
+        };
+        let mut invoked2 = Vec::new();
+        dispatch_message(
+            |f| f(&mut reg.borrow_mut()),
+            &mut msg2,
+            |_| Some(4),
+            |_, _, _, _| panic!("unexpected call result"),
+            |addr, _| {
+                invoked2.push(addr);
+                reg.borrow_mut().clear();
+            },
+        );
+        assert_eq!(invoked2, vec![0x8000]);
+    }
+
+    #[test]
+    fn dispatch_rejects_payload_shorter_than_callback_size_or_negative() {
+        assert!(payload_fits(0, 0));
+        assert!(payload_fits(16, 16));
+        assert!(payload_fits(12, 16));
+        assert!(!payload_fits(17, 16));
+        assert!(!payload_fits(-1, 16));
+
+        let reg = RefCell::new(CallbackRegistry::default());
+        {
+            let mut r = reg.borrow_mut();
+            r.register_callback(0x5000, 504);
+            r.register_callback(0x6000, 504);
+            r.register_callback(0x7000, 504);
+        }
+        let mut msg = DispatchedCallback {
+            callback_id: 504,
+            async_call: 0,
+            io_failure: false,
+            payload_win32: vec![0u8; 20],
+        };
+        let mut invoked = Vec::new();
+        dispatch_message(
+            |f| f(&mut reg.borrow_mut()),
+            &mut msg,
+            |addr| match addr {
+                0x5000 => Some(24), // too large -> skipped
+                0x6000 => Some(-4), // negative -> skipped
+                0x7000 => Some(20), // exact fit -> invoked
+                _ => None,
+            },
+            |_, _, _, _| panic!("unexpected call result"),
+            |addr, _| invoked.push(addr),
+        );
+        assert_eq!(invoked, vec![0x7000]);
     }
 }

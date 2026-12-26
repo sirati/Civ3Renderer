@@ -7,16 +7,19 @@ use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 #[derive(Default)]
 pub(super) struct Delivery {
     epoch: u64,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     posted: u64,
     acknowledged: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) struct Receipt {
     epoch: u64,
     acknowledged: Arc<AtomicU64>,
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl Receipt {
     pub(super) fn acknowledge(self) { self.acknowledged.fetch_max(self.epoch, Ordering::Release); }
 }
@@ -24,9 +27,11 @@ impl Receipt {
 impl Delivery {
     pub(super) fn edited(&mut self) { self.epoch = self.epoch.saturating_add(1); }
     pub(super) fn settled(&self) -> bool { self.acknowledged.load(Ordering::Acquire) >= self.epoch }
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(super) fn receipt(&self) -> Option<Receipt> {
         (self.posted < self.epoch).then(|| Receipt { epoch: self.epoch, acknowledged: self.acknowledged.clone() })
     }
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(super) fn posted(&mut self, receipt: &Receipt) { self.posted = self.posted.max(receipt.epoch); }
 }
 
@@ -58,7 +63,7 @@ mod live {
     }
 
     pub(super) fn post(window: Window, receipt: Receipt) -> bool {
-        if !crate::world_input::ready(window) { return false; }
+        if !crate::world_input::window_ready(window) { return false; }
         let message = message_id();
         if message == 0 { return false; }
         let (token, _) = REQUESTS.push(receipt, None);
@@ -76,7 +81,7 @@ mod live {
     /// before it first, like a click that reaches its round button.
     pub(super) fn post_accept(window: Window) -> bool {
         let message = accept_id();
-        message != 0 && crate::world_input::ready(window) && window.post_message(message, 0)
+        message != 0 && crate::world_input::window_ready(window) && window.post_message(message, 0)
     }
 
     pub(super) fn handle_message(message: Message) -> Option<isize> {

@@ -294,11 +294,16 @@ fn description() -> Result<(String, String), LiveError> {
 struct ArtFolders {
     scenario: Option<String>,
     search: Vec<String>,
+    mod_dir: Option<String>,
 }
 
 impl ArtFolders {
     fn of(game: &Civ3) -> Self {
-        Self { scenario: game.scenario_folder().ok().flatten(), search: game.search_roots().unwrap_or_default() }
+        Self {
+            scenario: game.scenario_folder().ok().flatten(),
+            search: game.search_roots().unwrap_or_default(),
+            mod_dir: game.c3x_mod_dir(),
+        }
     }
 }
 
@@ -323,7 +328,7 @@ impl Compiler {
         if let Some(cached) = self.files.load().filter(|cached| cached.0 == *folders) {
             return cached.1.clone();
         }
-        let files = assets::game_files(&self.install, folders.scenario.as_deref(), &folders.search);
+        let files = assets::game_files_with_mod(&self.install, folders.scenario.as_deref(), &folders.search, folders.mod_dir.as_deref());
         self.files.publish((folders.clone(), files.clone()));
         files
     }
@@ -411,18 +416,40 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
     // run time from Preferences).
     let fullscreen = mode.ends_with("fullscreen") && !crate::prefs::saved_windowed(&crate::prefs::settings_path());
     // Remote viewers connect first so their GPU limits size both sides'
-    // atlas tables. The Windows process never initializes a GPU for them.
-    let remote = if mode == "external" || mode == "external-fullscreen" {
-        Some(Presenter::external(fullscreen).map_err(LiveError::Install)?)
+    // atlas tables. For the in-process viewer, start the viewer immediately
+    // with a pending placeholder atlas so GPU device/shader init overlaps with
+    // initial asset compilation and avoids a duplicate wgpu::Instance probe.
+    let pixels = !(mode == "external" || mode == "external-fullscreen" || mode.starts_with("native"));
+    let mut presenter = if mode == "external" || mode == "external-fullscreen" {
+        Presenter::external(fullscreen).map_err(LiveError::Install)?
     } else if mode.starts_with("native") {
         let native = presenter::Native::load(fullscreen).map_err(|e| LiveError::Install(std::io::Error::other(e)))?;
-        Some(Presenter::native(native))
+        Presenter::native(native)
     } else {
-        None
+        let config = tile_viewer::ViewerConfig {
+            shaders: civ3_ui::viewer::SHADERS,
+            extensions: civ3_ui::viewer::extensions(),
+            default_settings: Some(civ3_ui::viewer::default_settings()),
+            settings_path: civ3_ui::viewer::settings_path(),
+            pipeline_cache_path: civ3_ui::viewer::pipeline_cache_path(),
+            startup_ready_file: civ3_ui::viewer::startup_ready_file(),
+            launcher_scale: civ3_ui::viewer::launcher_scale(),
+            title: VIEWER_TITLE.into(),
+            size: (1024, 768),
+            fullscreen,
+            overhang: crate::scene_map::OVERHANG,
+            // (The game's folder, where civ3-bridge.log is.)
+            recording_dir: civ3_ui::viewer::recording_dir(std::env::current_dir().ok()),
+            initial_atlas_reserve: civ3_ui::viewer::INITIAL_ATLAS_RESERVE,
+            startup_transfer_budget: civ3_ui::viewer::STARTUP_TRANSFER_BUDGET,
+            ..Default::default()
+        };
+        Presenter::in_process_pending(config).map_err(LiveError::Install)?
     };
-    let max_page = match &remote {
-        Some(presenter) => presenter.max_texture(),
-        None => tile_render::gpu::max_texture_dimension(),
+    let max_page = if pixels {
+        presenter.wait_max_texture(Duration::from_secs(10))
+    } else {
+        presenter.max_texture()
     };
     let max_page = max_page.unwrap_or_else(|| {
         log::warn!("the renderer's texture limit is unknown: atlas pages of at most {}", render_desc::ANY_DEVICE_PAGE);
@@ -457,9 +484,10 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
     if let Err(e) = crate::ui_wheel::install(game) {
         log::warn!("no wheel on the interface where the game has none: {e}");
     }
-    let world_input_ready = crate::world_input::install(game).map_err(|e| {
+    let world_input_ready = crate::world_input::install(game).unwrap_or_else(|e| {
         log::warn!("no world interactions beyond the game camera: {e}");
-    }).is_ok();
+        false
+    });
     // Native drawing and animation must cover the whole visible world
     // before the original map camera can become bookkeeping only.
     match civ3_sys::combat_speed::install(game) {
@@ -511,43 +539,33 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
         Err(e) => log::warn!("cursor: hooking ClipCursor: {e}"),
     }
     crate::preview::install(&game);
-    // Remote viewers make their own atlas: this side needs the tables only.
-    let pixels = remote.is_none();
     hook_game_window(crate::game_window::hidden());
     let first = compiler.whole_text(&units::Needed::default(), &mut text::Fonts::default(), &Default::default(), &Default::default());
     let wire = compiler.wire(&folders, &first, false);
+    // Announce to remote renderers BEFORE local tables-only compilation so
+    // both sides compile (or load from the binary atlas cache) concurrently.
+    let initial_generation = presenter.prepare_assets(&wire);
     let started = std::time::Instant::now();
-    let (compiled, growing) = assets::compile_growing(&first, compiler.files(&folders), pixels, compiler.max_page, &|| false)
+    let (compiled, growing) = assets::compile_growing_cached(&first, compiler.files(&folders), pixels, compiler.max_page, &|| false)
         .map_err(|e| LiveError::Desc(compiler.name.clone(), e.to_string()))?;
     log::info!("live renderer: {} in {} ms ({folders:?})", art_summary(&compiled, pixels), started.elapsed().as_millis());
     let compiled = Arc::new(compiled);
-    let mut presenter = if let Some(presenter) = remote {
-        presenter
-    } else {
-        let config = tile_viewer::ViewerConfig {
-            shaders: civ3_ui::viewer::SHADERS,
-            extensions: civ3_ui::viewer::extensions(),
-            settings_path: civ3_ui::viewer::settings_path(),
-            startup_ready_file: civ3_ui::viewer::startup_ready_file(),
-            launcher_scale: civ3_ui::viewer::launcher_scale(),
-            title: VIEWER_TITLE.into(),
-            size: (1024, 768),
-            fullscreen,
-            overhang: crate::scene_map::OVERHANG,
-            // (The game's folder, where civ3-bridge.log is.)
-            recording_dir: civ3_ui::viewer::recording_dir(std::env::current_dir().ok()),
-            ..Default::default()
-        };
-        Presenter::in_process(config, compiled.clone()).map_err(LiveError::Install)?
-    };
     log::info!("renderer {}", presenter.describe());
-    presenter.set_assets(&compiled, &wire);
+    presenter.adopt_assets(&compiled, initial_generation);
     presenter.forward_log();
     let compiled = compiled.without_pixels();
     let art_thread = ArtThread::start(Some((compiled.without_pixels(), growing))).map_err(LiveError::Install)?;
     let timing = crate::art_schedule::Timing::GROWING;
     // The game quitting closes the viewer before it frees its world.
     crate::session_end::install(game);
+    // Mirror all installed hooks into post-R28 C3X baseline snapshots (if
+    // already allocated) so `restore_memory_snapshot` on scenario load keeps
+    // Civ3Renderer hooks intact.
+    match game.sync_c3x_snapshots() {
+        Ok(0) => {}
+        Ok(n) => log::info!("C3X snapshots: synced {n} active hooks at startup"),
+        Err(e) => log::warn!("C3X snapshots: startup sync failed: {e}"),
+    }
     std::thread::Builder::new()
         .name("civ3r-publish".into())
         .spawn(move || publish(game, &compiler, folders, compiled, presenter, art_thread, timing, pixels, prefs_audio, fullscreen))
@@ -817,8 +835,31 @@ fn publish(
     let mut stalls = crate::heartbeat::StallWatch::default();
     let mut busy = crate::heartbeat::BusyWatch::default();
     let stall_clock = std::time::Instant::now();
+    // Tracks post-R28 C3X snapshot buffers already synced so late CRT snapshot
+    // allocation after `live::start` still receives all active hooks once.
+    let c3x_snapshot_state = civ3_sys::c3x::C3xState::find(0x400000)
+        .ok()
+        .flatten()
+        .filter(|s| s.has_memory_snapshots());
+    let mut c3x_snapshots_synced: Option<[Option<(u32, u32)>; 3]> = None;
     loop {
         PUBLISHER_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(c3x) = c3x_snapshot_state {
+            if let Ok(snaps) = c3x.memory_snapshots() {
+                let sig = snaps.map(|s| s.map(|m| (m.data, m.size)));
+                if sig.iter().any(Option::is_some) && c3x_snapshots_synced != Some(sig) {
+                    match c3x.sync_hooks_to_snapshots() {
+                        Ok(n) => {
+                            if n > 0 {
+                                log::info!("C3X snapshots: synced {n} active hooks into baseline buffers");
+                            }
+                            c3x_snapshots_synced = Some(sig);
+                        }
+                        Err(e) => log::warn!("C3X snapshots: sync failed: {e}"),
+                    }
+                }
+            }
+        }
         if let Some(t) = round_began.take() {
             let took = t.elapsed();
             if took >= Duration::from_millis(40) {
@@ -1061,7 +1102,7 @@ fn publish(
         let menu_published = menu_published && previews.menu_shown() && previews.rested(PREVIEW_ART_REST);
         let use_preview_art = menu_published && preview.as_ref().is_some_and(|p| {
             let (scenario, search) = p.folders();
-            p.needed.is_some() && (folders == ArtFolders { scenario, search } || presenter.current_assets_ready())
+            p.needed.is_some() && (folders == ArtFolders { scenario, search, mod_dir: folders.mod_dir.clone() } || presenter.current_assets_ready())
         });
         // A newer selection stops the whole build of an older one's art
         // still running (`ArtStop`): its folders are no longer wanted.
@@ -1079,13 +1120,13 @@ fn publish(
         let now = match (&preview, load_screen) {
             (Some(p), _) if use_preview_art => {
                 let (scenario, search) = p.folders();
-                ArtFolders { scenario, search }
+                ArtFolders { scenario, search, mod_dir: folders.mod_dir.clone() }
             }
             (_, Some(_)) => folders.clone(),
             // A highlighted scenario also changes the game's tables before
             // its menu opens. Between games those tables do not choose the
             // title's art folders.
-            _ if !in_game && !ended => ArtFolders::default(),
+            _ if !in_game && !ended => ArtFolders { mod_dir: folders.mod_dir.clone(), ..ArtFolders::default() },
             _ => ArtFolders::of(&game),
         };
         mark(&mut profile, "preview update", &mut t);
@@ -1150,8 +1191,41 @@ fn publish(
         {
             preview_input = Some((std::time::Instant::now(), selection_before_ui, ui.clone()));
         }
+        // Refresh DirectPlay targets from the current frame before routing
+        // input so neither own_title nor Load Game nor the first title frame
+        // can bypass the guard.
+        let own_title_menu = menus.as_ref().and_then(|ms| ms.menu("title").map(|m| (ms, m))).filter(|_| !in_game && load_screen.is_none() && ui.is_none());
+        let pre_route_modal = game.modal_form().ok().flatten().filter(|&m| m != 0);
+        let pre_route_mp_target = if !in_game && load_screen.is_none() && !prefs.is_open() {
+            if let Some((ms, m)) = own_title_menu {
+                own_title_multiplayer(ms, m, input.viewport)
+            } else if pre_route_modal.is_none() {
+                let layout = native_ui.as_ref().map_or_else(
+                    || civ3_sys::controls::title_layout(&civ3_sys::controls::Live, game.build),
+                    |native| native.title,
+                );
+                ui.as_ref().zip(layout).and_then(|(frame, layout)| {
+                    use crate::city_labels::Env as _;
+                    let title_controls = crate::setup_controls::title(frame, layout, |run| {
+                        let font = civ3_assets::fonts::FontStyle { face: run.face.clone(), height: run.height.abs(), weight: run.weight, italic: run.italic };
+                        label_env.text_width(&font, &run.text)
+                    });
+                    crate::setup_controls::multiplayer(&title_controls)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        directplay.set_multiplayer_target(pre_route_mp_target);
+        directplay.update_load_dialog(if !in_game && load_screen.is_none() && !prefs.is_open() { ui.as_ref() } else { None });
         // What our preferences tabs or missing-DirectPlay notice take does not reach the game.
         let inputs = prefs.route(inputs, input.viewport);
+        if prefs.is_open() {
+            directplay.set_multiplayer_target(None);
+            directplay.update_load_dialog(None);
+        }
         let inputs = directplay.route(inputs, input.viewport);
         presenter.forward_log();
         mark(&mut profile, "preview+input", &mut t);
@@ -1160,7 +1234,7 @@ fn publish(
         let shown = match (snapshot, load_screen) {
             (_, Some(rect)) => Shown::Preview(rect, preview.as_ref().map(|p| {
                 let (scenario, search) = p.folders();
-                let own_art = use_preview_art && compiled_folders == ArtFolders { scenario, search };
+                let own_art = use_preview_art && compiled_folders == ArtFolders { scenario, search, mod_dir: folders.mod_dir.clone() };
                 let ready = own_art && p.art_ready(&compiled, &fonts);
                 let asking = !use_preview_art || p.needed.as_ref().is_some_and(|n| !have.covers(n));
                 let building = whole_wanted || schedule.pending() || schedule.running() || !pending_growths.is_empty() || !art_thread.idle();
@@ -1192,7 +1266,7 @@ fn publish(
         ui_trace::set_skipping(matches!(shown, Shown::Map(..)));
         let mut inputs = inputs;
         first_run_round.pending = prefs.first_run_pending();
-        first_run_round.ready &= matches!(shown, Shown::Title(_));
+        first_run_round.ready &= matches!(shown, Shown::Title(_)) && !directplay.is_open();
         let opening = first_run.inputs(first_run_round, &inputs, std::time::Instant::now());
         inputs.extend(opening);
         forward_input(&game, &mut input, inputs);
@@ -1241,7 +1315,11 @@ fn publish(
             }));
         }
         let title_mp_target = (matches!(shown, Shown::Title(_)) && modal.is_none() && !prefs.is_open())
-            .then(|| native_title.and_then(|_| crate::setup_controls::multiplayer(&controls)))
+            .then(|| {
+                own_title
+                    .and_then(|(ms, m)| own_title_multiplayer(ms, m, input.viewport))
+                    .or_else(|| native_title.and_then(|_| crate::setup_controls::multiplayer(&controls)))
+            })
             .flatten();
         directplay.set_multiplayer_target(title_mp_target);
         // (For the first run, next round: the title's Preferences row, and
@@ -1345,16 +1423,19 @@ fn publish(
         let menu_changed = last.as_ref().is_none_or(|l| l.2 != state.2);
         last_notices = notice_state.clone();
         mark(&mut profile, "compare", &mut t);
-        // GPU upload completion can make another optional preload chunk
-        // eligible even on a static screen. CPU compilation alone must not
-        // let background art outrun the viewer.
-        let planning = planner.as_ref().is_some_and(crate::preload::Planner::ready);
-        let preload_ready = if planning || !preload.finished() {
-            let ready = presenter.preload_ready();
+        // Pause optional background preload while first-run Preferences has not
+        // yet opened or while Preferences is open, so heavy preload uploads
+        // never delay Preferences art or saturate software/WARP GPUs. Once
+        // active, allow 1-chunk CPU/GPU pipelining so the next preload chunk
+        // compiles while the previous chunk uploads.
+        let preload_allowed = !prefs.first_run_pending() && prefs.screen_rect().is_none();
+        let planning = preload_allowed && planner.as_ref().is_some_and(crate::preload::Planner::ready);
+        let preload_ready = if preload_allowed && (planning || !preload.finished()) {
+            let ready = presenter.preload_pipeline_ready(1);
             mark(&mut profile, "preload: upload acknowledgment", &mut t);
             ready
         } else { false };
-        let preload_work = planning || (!preload.finished() && preload_ready);
+        let preload_work = planning || (preload_allowed && !preload.finished() && preload_ready);
         if unchanged && replay_revision == last_replay_revision && !recompile && !new_art && !schedule.pending() && !retry_wanted && !preload_work && input.look.is_none() && input.world_buttons.is_empty() && !prefs_changed {
             if let Some(p) = &mut profile {
                 p.event("unchanged", 1);
@@ -1965,10 +2046,10 @@ fn publish(
         }
         mark(&mut profile, "art needs", &mut t);
         // Art made ahead, while the art thread has nothing else to do (art
-        // wanted now goes first).
-        // (A renderer compiling its own art has the last addition first:
-        // what it is sent queues behind what it has not compiled yet.)
-        if preload_ready && art_thread.idle() && pending_growths.is_empty() && !schedule.pending() && !whole_wanted {
+        // wanted now goes first). Allow up to 1 growth ahead of GPU upload
+        // (`pending_growths.len() <= 1`) for CPU/GPU pipelining.
+        let mut preload_dispatched = false;
+        if preload_allowed && preload_ready && art_thread.idle() && pending_growths.len() <= 1 && !schedule.pending() && !whole_wanted {
             let have_ref = &have;
             let wanted = |item: &crate::preload::Item| match item {
                 crate::preload::Item::Unit(f, colors) => have_ref.files.get(&f.path).is_some_and(|(_, c)| colors.is_subset(c)) && !have_ref.stills.contains_key(&f.path),
@@ -1998,7 +2079,9 @@ fn publish(
                 if let Some(text) = addition(&have, &mut described_units, &screen_art, &mut described_screen, &district_art, &mut described_districts, &mut fonts) {
                     let generation = presenter.prepare_assets(&scene::wire::Assets { context: format!("preload ({tier})"), ..compiler.wire(&folders, &text, true) });
                     let job = compiler.job(&folders, Work::Addition(text), pixels, generation, None, format!("preload ({tier})"), now);
-                    if !art_thread.send(crate::art::ArtJob { context: job.reason.clone(), ..job }) {
+                    if art_thread.send(crate::art::ArtJob { context: job.reason.clone(), ..job }) {
+                        preload_dispatched = true;
+                    } else {
                         log::error!("the art thread is gone");
                         render_errors::report(render_errors::Kind::ArtHandOver, "the art thread is gone", format_args!("art {generation}"));
                     }
@@ -2444,11 +2527,23 @@ fn publish(
         last = published.then_some(state);
         // (Held back: again soon, the renderer is about to take the last.)
         wait = if published { POLL } else { BUSY_RETRY };
-        // (The world held back for the menu: next, at once.)
-        if preview_deferred {
+        // (The world held back for the menu, or preload chunks continuing
+        // without sleeping POLL between consecutive chunks: next, at once.)
+        if preview_deferred || preload_dispatched || (preload_allowed && !preload.finished() && !pending_growths.is_empty()) {
             wait = Duration::ZERO;
         }
     }
+}
+
+fn own_title_multiplayer(menus: &menu::Menus, menu: &menu::Menu, viewport: (u32, u32)) -> Option<[i32; 4]> {
+    menus
+        .interactables(menu, viewport)
+        .into_iter()
+        .find(|t| {
+            let [x, y, w, h] = t.rect;
+            menus.hit(menu, viewport, x + w / 2, y + h / 2) == Some("multiplayer")
+        })
+        .map(|t| t.rect)
 }
 
 /// The description entries of what is wanted (`have`, the screen art,
@@ -2981,13 +3076,15 @@ fn hook_game_window(hidden_window: bool) {
         Ok(None) => log::warn!("edge scroll: the game does not import GetFocus"),
         Err(e) => log::warn!("edge scroll: hooking GetFocus: {e}"),
     }
-    // Shift and Ctrl held in the viewer: the game (Shift+click queues a
-    // build in the city screen) and C3X ask GetAsyncKeyState, which never
-    // sees keys forwarded from another window.
-    match inproc::keyboard::hook_async_key_state(inproc::pe::main_module()) {
-        Ok(Some(hook)) => std::mem::forget(hook),
-        Ok(None) => log::warn!("modifiers: the game does not import GetAsyncKeyState"),
-        Err(e) => log::warn!("modifiers: hooking GetAsyncKeyState: {e}"),
+    // Shift and Ctrl held in the viewer: normally installed early in DllMain
+    // (`game_window::early`) so post-R28 C3X captures it in rdata_snapshot;
+    // install here only as a late-injection fallback.
+    if inproc::keyboard::async_key_state_patch().is_none() {
+        match inproc::keyboard::hook_async_key_state(inproc::pe::main_module()) {
+            Ok(Some(hook)) => std::mem::forget(hook),
+            Ok(None) => log::warn!("modifiers: the game does not import GetAsyncKeyState"),
+            Err(e) => log::warn!("modifiers: hooking GetAsyncKeyState: {e}"),
+        }
     }
     std::thread::spawn(move || {
         // Our jgl: its window follows the viewer's pointer itself

@@ -30,7 +30,7 @@ fn preference_rulers_follow_handle_centres_and_stay_inside_each_slider() {
                     if *rect == [cx, mark, 1, len])), "{control}: tick at {value}");
             }
             assert!(draws.iter().any(|d| matches!(d, Draw::Element(Element::Image { at, region, .. })
-                if region.source == "Art/SCROLL.PCX" && at.0 + kw / 2 == cx)), "{control}: handle at {value}");
+                if region.source.eq_ignore_ascii_case("Art/Scroll.PCX") && at.0 + kw / 2 == cx)), "{control}: handle at {value}");
             for draw in &draws {
                 if let Draw::Text(t) = draw {
                     if t.style.height != 9 { continue; }
@@ -253,7 +253,7 @@ fn preferences_tabs_fit_without_overlaps_and_accessibility_controls_sit_in_their
         let (l, t) = (a[0].min(b[0]), a[1].min(b[1]));
         [l, t, (a[0]+a[2]).max(b[0]+b[2]) - l, (a[1]+a[3]).max(b[1]+b[3]) - t]
     };
-    let background = |item: &Item| matches!(&item.kind, Kind::Image(art) if art == "cover" || art == "section");
+    let background = |item: &Item| matches!(&item.kind, Kind::Image(art) if art == "cover" || art == "cover_backing" || art == "section");
     for previewing in [false, true] {
         state.values.insert("dialog.previewing_base".into(), Value::On(previewing));
         for tab in ["resolution", "layout", "zoom", "clean_map", "accessibility"] {

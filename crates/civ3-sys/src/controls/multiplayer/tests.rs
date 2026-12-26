@@ -412,3 +412,36 @@ fn the_player_number_buttons_are_there_in_a_loaded_game_or_a_scenario_with_fixed
     m.byte(SETUP_FORM + S_FIXED_PLAYERS, 1);
     assert_eq!(check_setup(&m, "scenario, joined"), [Native::Ready, Native::Player(2)]);
 }
+
+#[test]
+fn steam_setup_dispatches_via_setup_and_checks_vtable_and_shifted_rects() {
+    let f = SETUP_FORM;
+    let mut m = Fake::default();
+    m.form(f, SETUP_STEAM, ORIGIN, (1024, 768));
+    m.rect(f + S_RENAME + 0x28, [0x17D, 0x18F, 0x28F, 0x1A6]);
+    m.rect(f + S_LAUNCH + 0x28, [0x29F, 0x18F, 0x38B, 0x1A6]);
+    m.rect(f + S_NAME + 0x28, [0x2A, 0x74, 0x13D, 0x90]);
+    m.rect(f + S_READY + 0x28, [0x3C9, 0x79, 0x3E1, 0x90]);
+    m.byte(f + S_FIXED_PLAYERS, 0);
+    m.byte(f + S_COUNTDOWN + 0x28, 0);
+    m.put(0x9B_2A80, 0);
+    m.put(0x9D_24E4, 2); // host
+
+    let host_buttons: Vec<_> = setup(&m, f).unwrap().into_iter().map(|(c, i, _)| (c, i)).collect();
+    assert_eq!(host_buttons, [(CELL_BUTTON, 1), (CELL_BUTTON, 0), (CELL_BUTTON, 3), (CELL_BUTTON, 2)]);
+
+    // Countdown hides Launch; state 3 hides Ready; fixed_players hides Rename.
+    m.byte(f + S_COUNTDOWN + 0x28, 1);
+    m.put(0x9B_2A80, 3);
+    m.byte(f + S_FIXED_PLAYERS, 1);
+    let restricted: Vec<_> = setup(&m, f).unwrap().into_iter().map(|(c, i, _)| (c, i)).collect();
+    assert_eq!(restricted, [(CELL_BUTTON, 3)]);
+
+    // Non-host has no Name or Launch.
+    m.put(0x9D_24E4, 1);
+    assert!(setup(&m, f).unwrap().is_empty());
+
+    // Wrong vtable is rejected by setup_steam.
+    m.put(f, LOBBY_STEAM);
+    assert!(setup_steam(&m, f).is_none());
+}

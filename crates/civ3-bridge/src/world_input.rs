@@ -213,7 +213,7 @@ fn native_tile(
 #[cfg(windows)]
 pub use live::{
     attach_window, barrier, click_popup_open, close_click_popup_now, endpoint_ready, game_window, hold_preselection, install, last_press, leave_world,
-    pointer_tile, popup_tile, post_button, post_dismiss, post_move, post_order, preselected, ready, wake, Press,
+    pointer_tile, popup_tile, post_button, post_dismiss, post_move, post_order, preselected, ready, wake, window_ready, Press,
 };
 
 #[cfg(test)]
@@ -480,6 +480,7 @@ mod live {
     struct Live {
         game: Civ3,
         message: u32,
+        virtual_map: bool,
     }
     static LIVE: OnceLock<Live> = OnceLock::new();
     /// Filled by the publisher, taken by the game's thread (no lock).
@@ -636,9 +637,12 @@ mod live {
         })
     }
 
-    pub fn install(game: Civ3) -> Result<(), String> {
+    pub fn install(game: Civ3) -> Result<bool, String> {
         if game.build != Build::PcGames {
-            return Err(format!("world input is not decoded for {:?}", game.build));
+            LIVE.set(Live { game, message: 0, virtual_map: false })
+                .map_err(|_| "world input installed twice".to_owned())?;
+            log::info!("world input: message interception enabled for {:?} (virtual map hooks are PCGames-only)", game.build);
+            return Ok(false);
         }
         let message = inproc::message::register("civ3-renderer/virtual-world-input/v1");
         if message == 0 {
@@ -648,12 +652,12 @@ mod live {
         let hook =
             native::install_tile_hook(game.addrs.main_screen_form).map_err(|e| e.to_string())?;
         let recenter = native::install_bring_tile_hook().map_err(|e| e.to_string())?;
-        LIVE.set(Live { game, message })
+        LIVE.set(Live { game, message, virtual_map: true })
             .map_err(|_| "world input installed twice".to_owned())?;
         std::mem::forget(hook);
         std::mem::forget(recenter);
         log::info!("world input: native hover, selection and targeting beyond the game camera");
-        Ok(())
+        Ok(true)
     }
 
     /// Register once when the hidden game window becomes available.
@@ -680,6 +684,9 @@ mod live {
             }
             if let Some(result) = crate::ui_wheel::handle_message(message) {
                 return Some(result);
+            }
+            if !live.virtual_map {
+                return None;
             }
             if message.id == live.message {
                 // (No borrow lasts into dispatch: native handlers may run a
@@ -721,14 +728,22 @@ mod live {
         Ok(interceptor)
     }
 
+    /// Whether the game window has our shared message interceptor attached
+    /// (true on both PCGames and Steam, enabling Preferences Accept, modifier
+    /// state tracking, and private UI messages).
+    pub fn window_ready(window: Window) -> bool {
+        WINDOW.get() == Some(&window) && inproc::message::is_intercepted(window)
+    }
+
     pub fn endpoint_ready() -> bool {
-        WINDOW
-            .get()
-            .is_some_and(|window| inproc::message::is_intercepted(*window))
+        LIVE.get().is_some_and(|l| l.virtual_map)
+            && WINDOW
+                .get()
+                .is_some_and(|window| inproc::message::is_intercepted(*window))
     }
 
     pub fn ready(window: Window) -> bool {
-        WINDOW.get() == Some(&window) && inproc::message::is_intercepted(window)
+        LIVE.get().is_some_and(|l| l.virtual_map) && window_ready(window)
     }
 
     /// Wakes the game's thread if it waits for a message (a screen's loop
