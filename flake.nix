@@ -58,6 +58,7 @@
               spirv-tools
             ] ++ pkgs.lib.optionals linux [
               pkgs.gcc
+              pkgs.procps
               mingw64.stdenv.cc
               mingw32.stdenv.cc
             ];
@@ -65,14 +66,6 @@
 
             shellHook = ''
               export PATH="$HOME/.cargo/bin:$PATH"
-              if [ -z "''${GIT_CONFIG_COUNT:-}" ] && ! ssh -T -o BatchMode=yes -o ConnectTimeout=5 git@github.com 2>&1 | grep -q "successfully authenticated"; then
-                export CARGO_NET_GIT_FETCH_WITH_CLI=true
-                export GIT_CONFIG_COUNT=2
-                export GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf
-                export GIT_CONFIG_VALUE_0=ssh://git@github.com/
-                export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf
-                export GIT_CONFIG_VALUE_1=git@github.com:
-              fi
             '' + pkgs.lib.optionalString linux ''
               export CC=gcc CXX=g++
               export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
@@ -222,9 +215,8 @@
             ''}";
           };
         }
-        // pkgs.lib.optionalAttrs linux {
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           build-linux = mkBuildApp "Build the Linux single-process Civ3Renderer bundle" "linux" "";
-          build-macos-dlls = mkBuildApp "Cross-build the 32-bit Windows DLLs, shaders, and DirectPlay files for macOS" "macos-dlls" "";
 
           build-linux-deb = {
             type = "app";
@@ -235,6 +227,9 @@
               exec bash ./tools/build-linux-deb "$@"
             ''}";
           };
+        }
+        // pkgs.lib.optionalAttrs linux {
+          build-macos-dlls = mkBuildApp "Cross-build the 32-bit Windows DLLs, shaders, and DirectPlay files for macOS" "macos-dlls" "";
 
           install-wsl = {
             type = "app";

@@ -6,7 +6,7 @@ Every section below gives exact commands you can copy and paste in order.
 
 ## Windows
 
-You can use the interactive PowerShell setup script (which explains every action upfront, asks whether you have administrator privileges, lets you pick a rootless Docker container or NixOS-WSL, shows live TUI progress, and optionally creates Desktop and Start Menu shortcuts), or follow one of the manual procedures below.
+You can use the interactive PowerShell setup script (which explains every action upfront, asks whether you have administrator privileges, builds inside a Podman or Docker container, shows live TUI progress, and optionally creates Desktop and Start Menu shortcuts), or follow one of the manual procedures below.
 
 ### Guided PowerShell installer (Podman / Docker container + Rust TUI)
 
@@ -19,7 +19,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\civ3r-install.ps1
 
 What this script does:
 1. Explains its planned actions and asks whether you have Administrator privileges.
-2. Checks for Podman (preferred) or Docker, offers installation via `winget` if missing, and starts a persistent `nixos/nix` build container.
+2. Checks for Podman (preferred) or Docker, offers installation via `winget` or GitHub releases if missing, and starts a persistent `docker.io/nixos/nix:latest` build container.
 3. Launches the shared Rust installer TUI from [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui) (remembering your last settings, supporting local or remote SSH installs, and self-updating on future runs).
 4. Copies the compiled bundle out, installs into your Civilization III (with C3X) folder, optionally creates Desktop and Start Menu shortcuts, reports disk usage, and lets you keep (~100x faster updates) or delete the container.
 
@@ -66,7 +66,7 @@ If you prefer not to run the script, follow one of the manual setups below.
    grep -q 'experimental-features' ~/.config/nix/nix.conf 2>/dev/null || printf 'experimental-features = nix-command flakes\n' >> ~/.config/nix/nix.conf
    ```
 
-   If `nix store ping` fails on the very first boot of NixOS-WSL, exit WSL (`exit`), run `wsl --terminate NixOS` in PowerShell, and re-enter with `wsl -d NixOS`.
+   If `nix store info` fails on the very first boot of NixOS-WSL, exit WSL (`exit`), run `wsl --terminate NixOS` in PowerShell, and re-enter with `wsl -d NixOS`.
 
 5. Inside NixOS-WSL, clone Civ3Renderer onto the native Linux filesystem (`~/Civ3Renderer`, never under `/mnt/c/`):
 
@@ -113,17 +113,17 @@ If Docker Desktop is installed, you can compile inside a fresh `nixos/nix` conta
    docker info --format "{{.ServerVersion}}"
    ```
 
-2. Create a build volume and start a `nixos/nix` container:
+2. Create a build volume and start a `docker.io/nixos/nix:latest` container (replace `docker` with `podman` if using Podman):
 
    ```powershell
    docker volume create civ3r-nix-work
-   docker run -d --name civ3r-nix-builder -v civ3r-nix-work:/work nixos/nix:latest sleep infinity
+   docker run -d --name civ3r-nix-builder -v civ3r-nix-work:/work docker.io/nixos/nix:latest sleep infinity
    ```
 
 3. Enable flakes (with `sandbox = false` for unprivileged containers), clone Civ3Renderer, and compile:
 
    ```powershell
-   docker exec civ3r-nix-builder sh -c 'mkdir -p /etc/nix /work/home /work/cargo /work/rustup && printf "experimental-features = nix-command flakes\nsandbox = false\n" >> /etc/nix/nix.conf'
+   docker exec civ3r-nix-builder sh -c 'mkdir -p /etc/nix /work/home /work/cargo /work/rustup && { echo experimental-features = nix-command flakes; echo sandbox = false; } >> /etc/nix/nix.conf'
    docker exec -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup civ3r-nix-builder sh -c 'nix shell nixpkgs#git -c git clone https://github.com/sirati/Civ3Renderer.git /work/Civ3Renderer'
    docker exec -e HOME=/work/home -e CARGO_HOME=/work/cargo -e RUSTUP_HOME=/work/rustup -w /work/Civ3Renderer civ3r-nix-builder nix run .#build-windows
    ```
@@ -197,11 +197,11 @@ This script from [Civ3Renderer-installer](https://github.com/sirati/Civ3Renderer
 
 ### Manual Option A: NixOS Docker / Podman container (easiest cleanup, optional `.deb`)
 
-1. Start a `nixos/nix` container with a build volume (replace `docker` with `podman` if using Podman):
+1. Start a `docker.io/nixos/nix:latest` container with a build volume (replace `docker` with `podman` if using Podman):
 
    ```sh
    docker volume create civ3r-nix-work
-   docker run -d --name civ3r-nix-builder -v civ3r-nix-work:/work nixos/nix:latest sleep infinity
+   docker run -d --name civ3r-nix-builder -v civ3r-nix-work:/work docker.io/nixos/nix:latest sleep infinity
    ```
 
 2. Enable flakes inside the container, clone Civ3Renderer, compile, and package a `.deb`:
@@ -306,9 +306,9 @@ curl -fsSL "https://raw.githubusercontent.com/sirati/Civ3Renderer-installer/main
 bash /tmp/civ3r-install.sh
 ```
 
-The script explains upfront what it will do, asks whether you have administrator privileges, checks for Podman (preferred) or Docker (or native macOS Nix, required for native macOS Metal builds), forwards your SSH agent, runs [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui), reports disk usage, and lets you keep or remove any container afterwards.
+The script explains upfront what it will do, asks whether you have administrator privileges, and lets you choose either a rootless Podman (preferred) or Docker container hybrid build or native macOS Nix. In hybrid mode, the Linux container cross-compiles the 32-bit Windows DLLs, shaders, and DirectPlay files (`build-macos-dlls`) while macOS compiles the native Metal launcher and renderer locally using Xcode Command Line Tools and Rust. The script runs [Civ3Renderer-installer-tui](https://github.com/sirati/Civ3Renderer-installer-tui), reports disk usage, and lets you keep or remove any container afterwards.
 
-### Manual Option A: Native macOS Nix (required for native macOS Metal builds)
+### Manual Option A: Native macOS Nix (all-in-one native macOS build)
 
 Modern macOS has a read-only root filesystem, so native Nix creates an APFS volume at `/nix` and runs in daemon mode (requires macOS administrator privileges once during installation).
 
@@ -346,15 +346,15 @@ Modern macOS has a read-only root filesystem, so native Nix creates an APFS volu
 
 ### Manual Option B: NixOS Docker / Podman container on macOS (rootless, easy cleanup)
 
-If you do not want to create a `/nix` APFS volume on macOS and already have a container runtime (Docker Desktop, OrbStack, Colima, or Podman), you can run Nix inside a fresh `nixos/nix` Linux container without root on macOS.
+If you do not want to create a `/nix` APFS volume on macOS and already have a container runtime (Docker Desktop, OrbStack, Colima, or Podman), you can run Nix inside a fresh `docker.io/nixos/nix:latest` Linux container without root on macOS.
 
-> Note: A Linux container can compile the **Windows** (or Linux) bundle and does not touch `/nix` on macOS. Compiling the native **macOS** Metal/AppKit bundle (`build-macos`) requires Native macOS Nix above.
+> Note: A Linux container can compile the **Windows** (`build-windows`) or **Linux** (`build-linux`) bundle without touching `/nix` on macOS. For native **macOS** Metal builds, the container can also cross-build the 32-bit Windows companion DLLs, shaders, and DirectPlay files (`build-macos-dlls`) while macOS compiles the native Metal binaries locally with Xcode Command Line Tools and Rust (the guided installer above automates this hybrid flow). Running everything in a single `nix run .#build-macos` command uses Native macOS Nix above.
 
-1. Start a `nixos/nix` container with a build volume (replace `docker` with `podman` if using Podman):
+1. Start a `docker.io/nixos/nix:latest` container with a build volume (replace `docker` with `podman` if using Podman):
 
    ```sh
    docker volume create civ3r-nix-work
-   docker run -d --name civ3r-nix-builder -v civ3r-nix-work:/work nixos/nix:latest sleep infinity
+   docker run -d --name civ3r-nix-builder -v civ3r-nix-work:/work docker.io/nixos/nix:latest sleep infinity
    ```
 
 2. Enable flakes inside the container, clone Civ3Renderer, and compile the Windows bundle:

@@ -12,7 +12,7 @@
 - [Civilization III map rendering](civ3-map-rendering.md): reverse-engineered terrain, fog, unit, city, and label drawing rules.
 - [Generic crate boundaries](generic-crates.md): keeping `tilerenderer` and `tilerenderer-gameengine` free of game-specific code.
 - [Smooth lists](smooth-lists.md): pixel-scrolled list views in the bridge and viewer.
-- [Native audio design](native-audio-design.md): lock-free audio engine and `sound.dll` shim design.
-- [Audio hooks](audio-hooks.md): Miles/DirectSound hook contracts.
-- [Audio troubleshooting](audio-troubleshooting.md): diagnosing native audio issues.
+- [Native audio design](audio-engine.md#5-implementation-architecture): lock-free audio engine and `sound.dll` shim design.
+- [Audio hooks and exports](audio-engine.md#2-exports-and-loading-protocol-x-pcgames-sounddll): `sound.dll` exports, object vtables, and DirectSound contracts.
+- [Audio installation and recovery](audio-engine.md#53-installation-and-recovery): installing, verifying, and troubleshooting native audio.
 - [DirectPlay](wow64-windows.md#multiplayer-directplay-in-every-install): DirectPlay 8 packaging and registration for LAN/Direct IP multiplayer.

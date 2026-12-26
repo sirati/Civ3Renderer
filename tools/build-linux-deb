@@ -41,11 +41,12 @@ while [ $# -gt 0 ]; do
 done
 
 repo=$(pwd)
+script_dir=$(cd "$(dirname "$0")" && pwd)
 dist=${dist:-"$repo/dist/linux"}
 out=${out:-"$repo/dist/civ3renderer_${version}_${arch}.deb"}
 
 [ -d "$dist" ] || { echo "build-linux-deb: missing Linux bundle at '$dist' (run 'nix run .#build-linux' first)" >&2; exit 1; }
-for req in IFC23.dll sound.dll dllpath/i386-windows/civ3r_native.dll dllpath/x86_64-unix/civ3r_native.so; do
+for req in bin/IFC23.dll bin/sound.dll bin/steam_api.dll native/i386-windows/civ3r_native.dll native/x86_64-unix/civ3r_native.so; do
   [ -f "$dist/$req" ] || { echo "build-linux-deb: '$dist' is missing '$req'" >&2; exit 1; }
 done
 
@@ -58,9 +59,21 @@ ctrl="$tmp/control"
 mkdir -p "$stage/opt/civ3renderer" "$stage/usr/bin" "$stage/usr/share/applications" "$ctrl"
 
 cp -R "$dist/." "$stage/opt/civ3renderer/"
-if [ -f "$repo/tools/play" ]; then
-  cp "$repo/tools/play" "$stage/opt/civ3renderer/civ3r-play"
-  chmod 0755 "$stage/opt/civ3renderer/civ3r-play"
+play_src="$script_dir/play"
+[ -f "$play_src" ] || play_src="$repo/tools/play"
+[ -f "$play_src" ] || { echo "build-linux-deb: missing tools/play helper" >&2; exit 1; }
+cp "$play_src" "$stage/opt/civ3renderer/civ3r-play"
+chmod 0755 "$stage/opt/civ3renderer/civ3r-play"
+
+dp_helper="$script_dir/install-directplay"
+[ -f "$dp_helper" ] || dp_helper="$repo/tools/install-directplay"
+if [ -f "$dp_helper" ]; then
+  mkdir -p "$stage/opt/civ3renderer/tools"
+  cp "$dp_helper" "$stage/opt/civ3renderer/tools/install-directplay"
+  chmod 0755 "$stage/opt/civ3renderer/tools/install-directplay"
+elif [ -d "$dist/directplay" ]; then
+  echo "build-linux-deb: missing tools/install-directplay helper required for bundled DirectPlay" >&2
+  exit 1
 fi
 
 cat > "$stage/usr/bin/civ3renderer" <<'EOF'

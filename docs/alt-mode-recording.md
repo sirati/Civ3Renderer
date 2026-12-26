@@ -6,7 +6,7 @@ The setting is **Record Alt mode interactions (for tuning)** on the Accessibilit
 
 ## Where the files go
 
-The files sit in the game's folder, next to `civ3-bridge.log`, named `alt-mode-<Unix seconds>-<pid>-<part>.altrec`. `CIV3R_ALTREC_DIR` overrides the folder. A separate viewer process (`civ3r-viewer`) records only when that variable is set.
+The files sit in the game's folder, next to `civ3-bridge.log`, named `alt-mode-<Unix seconds>-<pid>-<part>.altrec`. `CIV3R_ALTREC_DIR` overrides the folder.
 
 A file is appended to while the session runs. Past 8 MiB the writer closes it and starts the next part. Each part starts with the rate and the last target snapshot, so it can be read on its own. After every write the writer deletes the oldest `alt-mode-*.altrec` files in the folder until all of them together are at most 64 MiB. It never deletes the file being written or any other file.
 

@@ -38,6 +38,7 @@ die() { echo "civ3r-play: $*" >&2; exit 1; }
 
 os=$(uname -s)
 repo=$(pwd)
+script_dir=$(cd "$(dirname "$0")" && pwd)
 
 game_arg=""
 dist=""
@@ -80,6 +81,14 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+has_c3x_install() {
+  local dir=$1
+  [ -n "$(find "$dir" -maxdepth 2 -type f -iname 'default.c3x_config.ini' 2>/dev/null | head -n 1 || true)" ] && return 0
+  [ -n "$(find "$dir" -maxdepth 1 -type d -iname 'c3x*' 2>/dev/null | head -n 1 || true)" ] && return 0
+  LC_ALL=C grep -qaF '.c3xdat' "$dir/Civ3Conquests.exe" 2>/dev/null && return 0
+  return 1
+}
+
 resolve_game_dirs() {
   local input=$1
   [ -d "$input" ] || die "game directory does not exist: $input"
@@ -93,7 +102,7 @@ resolve_game_dirs() {
   else
     die "Civ3Conquests.exe not found in '$input' or '$input/Conquests'"
   fi
-  if [ ! -f "$CONQUESTS_DIR/default.c3x_config.ini" ] && [ ! -d "$CONQUESTS_DIR/c3x" ]; then
+  if ! has_c3x_install "$CONQUESTS_DIR"; then
     echo "civ3r-play: warning: C3X files (default.c3x_config.ini) not detected in '$CONQUESTS_DIR'" >&2
   fi
 }
@@ -142,7 +151,7 @@ if [ "$os" = Darwin ]; then
   [ -d "$dist/directplay" ] && export CIV3R_DIRECTPLAY_DIR="$dist/directplay"
   export WGPU_BACKEND=${WGPU_BACKEND:-metal}
 
-  exec "$launcher" --in-process --game "$CONQUESTS_DIR" --wine "$wine_bin" "${mac_extra_args[@]}"
+  exec "$launcher" --in-process --game "$CONQUESTS_DIR" --wine "$wine_bin" ${mac_extra_args[@]+"${mac_extra_args[@]}"}
 fi
 
 # ── Linux ─────────────────────────────────────────────────────────────────────
@@ -285,8 +294,20 @@ if [ "$(cat "$reg_marker" 2>/dev/null || true)" != "$desired_reg" ]; then
 fi
 
 if [ -d "$dist/directplay" ] && [ ! -f "$WINEPREFIX/civ3r-directplay" ]; then
+  install_dp=""
+  for candidate in \
+    "$dist/tools/install-directplay" \
+    "$script_dir/install-directplay" \
+    "$script_dir/tools/install-directplay" \
+    "$repo/tools/install-directplay"; do
+    if [ -x "$candidate" ]; then
+      install_dp=$candidate
+      break
+    fi
+  done
+  [ -n "$install_dp" ] || die "install-directplay helper not found (checked '$dist/tools', '$script_dir', and '$repo/tools')"
   echo "civ3r-play: installing Microsoft DirectPlay into prefix..."
-  WINE="$wine_bin" "$repo/tools/install-directplay" "$dist/directplay"
+  WINE="$wine_bin" "$install_dp" "$dist/directplay"
 fi
 
 wayland_info=${CIV3R_WAYLAND_INFO:-$(command -v wayland-info 2>/dev/null || true)}

@@ -108,7 +108,15 @@ else
   die "Civ3Conquests.exe not found in '$game_wsl' or '$game_wsl/Conquests'"
 fi
 
-if [ ! -f "$conquests_dir/default.c3x_config.ini" ] && [ ! -d "$conquests_dir/c3x" ]; then
+has_c3x_install() {
+  local dir=$1
+  [ -n "$(find "$dir" -maxdepth 2 -type f -iname 'default.c3x_config.ini' 2>/dev/null | head -n 1 || true)" ] && return 0
+  [ -n "$(find "$dir" -maxdepth 1 -type d -iname 'c3x*' 2>/dev/null | head -n 1 || true)" ] && return 0
+  LC_ALL=C grep -qaF '.c3xdat' "$dir/Civ3Conquests.exe" 2>/dev/null && return 0
+  return 1
+}
+
+if ! has_c3x_install "$conquests_dir"; then
   echo "install-windows-wsl: warning: C3X files (default.c3x_config.ini) not detected in '$conquests_dir'" >&2
 fi
 
@@ -146,12 +154,21 @@ echo "==> Copying Windows runtime files out of WSL to $runtime_wsl..."
 mkdir -p "$runtime_wsl"
 cp -R --no-preserve=mode "$dist/." "$runtime_wsl/"
 
+ps_ran=0
+ps_failed=0
 if [ "$no_register" = 0 ] && command -v powershell.exe >/dev/null 2>&1; then
   echo "==> Running Windows installer via PowerShell..."
   ps_script_win=$(to_win_path "$runtime_wsl/install-windows.ps1")
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ps_script_win" \
-    -GameDir "$conquests_win" -RuntimeDir "$runtime_win"
-else
+  if powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ps_script_win" \
+    -GameDir "$conquests_win" -RuntimeDir "$runtime_win"; then
+    ps_ran=1
+  else
+    ps_failed=1
+    echo "install-windows-wsl: warning: powershell.exe failed; falling back to direct DLL copy..." >&2
+  fi
+fi
+
+if [ "$ps_ran" = 0 ]; then
   echo "==> Installing DLLs into $conquests_dir..."
   backup_dll "$conquests_dir" "IFC23.dll" "ifc23_orig.dll"
   backup_dll "$conquests_dir" "sound.dll" "sound_orig.dll"
@@ -163,7 +180,7 @@ else
     cp -f "$dist/steam_api.dll" "$conquests_dir/steam_api.dll"
   fi
 
-  printf '@echo off\r\nset "CIV3R_CONQUESTS=%s"\r\n' "$conquests_win" > "$runtime_wsl/civ3r-paths.cmd"
+  printf '@echo off\r\nchcp 65001 >nul 2>&1\r\nset "CIV3R_CONQUESTS=%s"\r\n' "$conquests_win" > "$runtime_wsl/civ3r-paths.cmd"
   printf '@echo off\r\ncall "%%~dp0civ3r-wow64.cmd" %%*\r\n' > "$runtime_wsl/Play Civilization III (Civ3Renderer).cmd"
 
   cat <<EOF
@@ -174,6 +191,10 @@ Civ3Renderer copied to Windows.
   Launch with: $runtime_win\\Play Civilization III (Civ3Renderer).cmd
 EOF
   if [ "$no_register" = 0 ]; then
-    echo "Note: powershell.exe was not found; for LAN/Direct IP multiplayer, run install-windows.ps1 once on Windows to register DirectPlay." >&2
+    if [ "$ps_failed" = 1 ]; then
+      echo "Note: powershell.exe failed over WSL interop; for LAN/Direct IP multiplayer, run install-windows.ps1 once on Windows to register DirectPlay." >&2
+    else
+      echo "Note: powershell.exe was not found; for LAN/Direct IP multiplayer, run install-windows.ps1 once on Windows to register DirectPlay." >&2
+    fi
   fi
 fi

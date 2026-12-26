@@ -27,6 +27,35 @@ if (Test-Path -LiteralPath (Join-Path $ResolvedGame "Conquests\Civ3Conquests.exe
 $HasC3x = (Test-Path -LiteralPath (Join-Path $ConquestsDir "default.c3x_config.ini")) -or
           (Test-Path -LiteralPath (Join-Path $ConquestsDir "c3x"))
 if (-not $HasC3x) {
+    $C3xSubdir = Get-ChildItem -LiteralPath $ConquestsDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($_.Name -ilike "c3x*") -or
+            (Test-Path -LiteralPath (Join-Path $_.FullName "default.c3x_config.ini"))
+        } | Select-Object -First 1
+    if ($C3xSubdir) {
+        $HasC3x = $true
+    }
+}
+if (-not $HasC3x) {
+    $ExePath = Join-Path $ConquestsDir "Civ3Conquests.exe"
+    if (Test-Path -LiteralPath $ExePath) {
+        try {
+            $HeaderBytes = New-Object byte[] 4096
+            $Stream = [System.IO.File]::OpenRead($ExePath)
+            try {
+                $ReadLen = $Stream.Read($HeaderBytes, 0, $HeaderBytes.Length)
+            } finally {
+                $Stream.Dispose()
+            }
+            $HeaderAscii = [System.Text.Encoding]::ASCII.GetString($HeaderBytes, 0, $ReadLen)
+            if ($HeaderAscii.Contains(".c3xdat")) {
+                $HasC3x = $true
+            }
+        } catch {
+        }
+    }
+}
+if (-not $HasC3x) {
     Write-Warning "C3X files (default.c3x_config.ini) were not detected in '$ConquestsDir'. Make sure C3X is installed before running Civ3Renderer."
 }
 
@@ -98,42 +127,39 @@ if ($SrcPath.TrimEnd('\') -ine $DstPath.TrimEnd('\')) {
     }
 }
 
-$PathsCmd = "@echo off`r`nset `"CIV3R_CONQUESTS=$ConquestsDir`"`r`n"
-[System.IO.File]::WriteAllText((Join-Path $RuntimeDir "civ3r-paths.cmd"), $PathsCmd, [System.Text.Encoding]::ASCII)
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$PathsCmd = "@echo off`r`nchcp 65001 >nul 2>&1`r`nset `"CIV3R_CONQUESTS=$ConquestsDir`"`r`n"
+[System.IO.File]::WriteAllText((Join-Path $RuntimeDir "civ3r-paths.cmd"), $PathsCmd, $Utf8NoBom)
 
 $PlayCmd = "@echo off`r`ncall `"%~dp0civ3r-wow64.cmd`" %*`r`n"
 $LauncherPath = Join-Path $RuntimeDir "Play Civilization III (Civ3Renderer).cmd"
-[System.IO.File]::WriteAllText($LauncherPath, $PlayCmd, [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($LauncherPath, $PlayCmd, $Utf8NoBom)
 
 $WineHost = Join-Path $RuntimeDir "runtime\wine-host.exe"
-$RegSvr = Join-Path $RuntimeDir "runtime\stock-wine\regsvr32.exe"
+$SysRoot = if ([string]::IsNullOrWhiteSpace($env:SystemRoot)) { "C:\Windows" } else { $env:SystemRoot }
+$RegSvr = Join-Path $SysRoot "SysWOW64\regsvr32.exe"
 $DpSrc = Join-Path $RuntimeDir "directplay"
 $DpDst = Join-Path $RuntimeDir "runtime\native-wine\i386-windows"
 
-if ((Test-Path -LiteralPath $WineHost) -and (Test-Path -LiteralPath $DpSrc)) {
+if (Test-Path -LiteralPath $DpSrc) {
     New-Item -ItemType Directory -Path $DpDst -Force | Out-Null
     Copy-Item -Path (Join-Path $DpSrc "*") -Destination $DpDst -Force
 
     $DpRegistered = Test-Path -LiteralPath "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\{286F484D-375E-4458-A272-B138E2F80A6A}"
-    if ((-not $NoRegister) -and (-not $DpRegistered) -and (Test-Path -LiteralPath $RegSvr)) {
-        Write-Host "Registering DirectPlay 8 DLLs in the 32-bit registry view..."
-        $prevPath = $env:WINEDLLPATH
-        $prevOverrides = $env:WINEDLLOVERRIDES
-        try {
-            $env:WINEDLLPATH = Join-Path $RuntimeDir "runtime\native-wine"
-            $env:WINEDLLOVERRIDES = "dplaysvr.exe,dplayx,dpmodemx,dpnet,dpnhpast,dpnhupnp,dpnsvr.exe,dpwsockx=n,b"
+    if ((-not $NoRegister) -and (-not $DpRegistered)) {
+        if (Test-Path -LiteralPath $RegSvr) {
+            Write-Host "Registering DirectPlay 8 DLLs in the 32-bit registry view..."
             foreach ($dll in @("dplayx.dll", "dpnet.dll", "dpnhpast.dll", "dpnhupnp.dll")) {
                 $dllPath = Join-Path $DpDst $dll
                 if (Test-Path -LiteralPath $dllPath) {
-                    & $WineHost --wine-components $RegSvr /s $dllPath
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Warning "regsvr32 returned $LASTEXITCODE for $dll (LAN/Direct IP multiplayer may need Administrator rights to register DirectPlay)."
+                    $proc = Start-Process -FilePath $RegSvr -ArgumentList "/s `"$dllPath`"" -WorkingDirectory $DpDst -Wait -PassThru
+                    if ($proc.ExitCode -ne 0) {
+                        Write-Warning "regsvr32 returned $($proc.ExitCode) for $dll (LAN/Direct IP multiplayer may need Administrator rights to register DirectPlay)."
                     }
                 }
             }
-        } finally {
-            $env:WINEDLLPATH = $prevPath
-            $env:WINEDLLOVERRIDES = $prevOverrides
+        } else {
+            Write-Warning "32-bit regsvr32.exe was not found at '$RegSvr'; DirectPlay 8 DLLs were not registered."
         }
     }
 }

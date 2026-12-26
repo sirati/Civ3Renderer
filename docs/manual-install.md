@@ -5,16 +5,16 @@ If you prefer not to use the guided [Civ3Renderer-installer](https://github.com/
 ## Prerequisites
 
 - An existing **Civilization III: Complete** (Conquests) installation with **C3X** already installed.
-- **Nix** with flakes enabled. If you do not have Nix yet, follow [Setting up Nix](nix-setup.md) first (Windows via NixOS-WSL or Docker, Linux, NixOS, or macOS).
+- **Nix** with flakes enabled. If you do not have Nix yet, follow [Setting up Nix](nix-setup.md) first (Windows via NixOS-WSL or Podman/Docker, Linux, NixOS, or macOS).
 
 ## Clone
 
 ```sh
-git clone https://github.com/sirati/Civ3Renderer.git ~/Civ3Renderer
+nix shell nixpkgs#git -c git clone https://github.com/sirati/Civ3Renderer.git ~/Civ3Renderer
 cd ~/Civ3Renderer
 ```
 
-On Windows WSL2, keep the clone on the native Linux filesystem (`~/Civ3Renderer`), never under `/mnt/c/`.
+Using `nix shell nixpkgs#git` works on fresh NixOS-WSL images and containers where `git` is not preinstalled (if `git` is already installed, plain `git clone` works as well). On Windows WSL2, keep the clone on the native Linux filesystem (`~/Civ3Renderer`), never under `/mnt/c/`.
 
 ## Compile
 
