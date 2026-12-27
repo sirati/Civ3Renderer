@@ -89,7 +89,7 @@ pub fn menus_from(frame: &Frame) -> usize {
     let screen = frame.forms.first().map(|f| (f.2, f.3));
     let mut buttons = false;
     let first_menu = frame.forms.iter().position(|&(vtable, _, origin, size)| {
-        if MAIN_SCREEN_VTABLES.contains(&vtable) {
+        if MAIN_SCREEN_VTABLES.contains(&vtable) || vtable == crate::loading_cursor::FORM {
             return false;
         }
         let full = !buttons && Some((origin, size)) == screen;
@@ -242,5 +242,91 @@ mod tests {
             with_popup.form_draws.push((9, 10..11));
             assert_eq!(menus_from(&with_popup), 10, "popup {popup_vt:#x} must still split into MENU_VIEW");
         }
+    }
+
+    #[test]
+    fn scenario_load_bar_before_main_gui_keeps_hud_out_of_menus_and_splits_popups() {
+        let full = (1920, 1200);
+        let fill = |rect: [i32; 4]| ScreenDraw::Fill { rect, rgb: [100, 100, 100], alpha: 255, clip: [0, 0, full.0, full.1] };
+        let visible = |d: &ScreenDraw| matches!(d, ScreenDraw::Fill { clip, .. } if clip[2] > clip[0] && clip[3] > clip[1]);
+
+        let bar_origin = (780, 588);
+        let bar_size = (360, 24);
+        let mut forms = vec![
+            (0x66_B3D8, 0x9F_8934, (0, 0), full),
+            (0x67_1218, 0x9F_D80C, (0, 0), full),
+            (crate::loading_cursor::FORM, 0xA1_1674, bar_origin, bar_size),
+            (0x66_B570, 0x9F_DD84, (0, 0), full),
+        ];
+        let mut draws = vec![
+            // Main_Screen_Form full-screen draw (index 0)
+            fill([0, 0, full.0, full.1]),
+            // Loading bar draws (indices 1..3)
+            fill([bar_origin.0, bar_origin.1, bar_size.0, bar_size.1]),
+            fill([bar_origin.0, bar_origin.1, 120, bar_size.1]),
+            // Main_GUI minimap and bottom-right info box (indices 3..5)
+            fill([5, 1092, 230, 108]),
+            fill([1621, 1063, 299, 137]),
+        ];
+        let mut form_draws = vec![
+            (0x9F_8934, 0..1),
+            (0xA1_1674, 1..3),
+            (0x9F_DD84, 3..5),
+        ];
+        // 15 HUD buttons (0x66_56C0) after Main_GUI.
+        for i in 0..15 {
+            let canvas = 0xA0_68B4 + i as u32 * 0x100;
+            let origin = (21 + i * 38, 12);
+            forms.push((0x66_56C0, canvas, origin, (36, 30)));
+            let start = draws.len();
+            draws.push(fill([origin.0, origin.1, 36, 30]));
+            form_draws.push((canvas, start..start + 1));
+        }
+        let frame = Frame { overlay_draws: 0..0, draws, forms, form_draws, underlay_draws: vec![] };
+        let total = frame.draws.len();
+
+        // (a) split_bar followed by menus_from: empty menu_ui, full Main_GUI + buttons
+        // in frame_ui, bar + hourglass in loading_bar.
+        let (rest, bar, rect) = crate::loading_cursor::split_bar(&frame).expect("loading bar splits off");
+        assert_eq!(rect, [bar_origin.0 - 36, bar_origin.1, bar_size.0 + 36, bar_size.1]);
+        assert_eq!(menus_from(&rest), rest.draws.len());
+        let (frame_ui, menu_ui) = split(&rest, menus_from(&rest));
+        assert!(menu_ui.draws.is_empty(), "no HUD draws may spill into MENU_VIEW");
+        let frame_visible: Vec<usize> = frame_ui.draws.iter().enumerate().filter(|(_, d)| visible(d)).map(|(i, _)| i).collect();
+        let expected_frame: Vec<usize> = std::iter::once(0).chain(3..total).collect();
+        assert_eq!(frame_visible, expected_frame, "Main_GUI and all 15 buttons remain in frame_ui");
+        assert!((0..frame_ui.draws.len()).all(|i| crate::loading_cursor::at_draw(&frame_ui, i).is_none()), "no hourglass left in frame_ui");
+        let bar_visible: Vec<usize> = bar.draws.iter().enumerate().filter(|(_, d)| visible(d)).map(|(i, _)| i).collect();
+        assert_eq!(bar_visible, vec![1, 2], "loading_bar holds only the bar draws");
+        assert!(crate::loading_cursor::at_draw(&bar, 1).is_some(), "hourglass attaches to loading_bar");
+
+        // (b) Direct menus_from on the unsplit frame skips 0x67_24F8 and keeps Main_GUI + buttons.
+        assert_eq!(menus_from(&frame), total, "unsplit menus_from must skip loading bar 0x67_24F8");
+
+        // (c) Real popups after Main_GUI + buttons still split cleanly into menu_ui.
+        for popup_vt in [0x66_6408u32, 0x66_8A40u32] {
+            let mut with_popup = frame.clone();
+            let popup_start = with_popup.draws.len();
+            with_popup.forms.push((popup_vt, 0xB0_0000, (700, 420), (520, 300)));
+            with_popup.draws.push(fill([700, 420, 520, 300]));
+            with_popup.form_draws.push((0xB0_0000, popup_start..popup_start + 1));
+
+            assert_eq!(menus_from(&with_popup), popup_start, "unsplit popup {popup_vt:#x} splits cleanly");
+            let (rest_p, bar_p, _) = crate::loading_cursor::split_bar(&with_popup).expect("bar splits with popup");
+            assert_eq!(menus_from(&rest_p), popup_start, "post-split_bar popup {popup_vt:#x} splits cleanly");
+            let (hud_p, menus_p) = split(&rest_p, menus_from(&rest_p));
+            assert_eq!(hud_p.draws.len(), popup_start);
+            assert_eq!(menus_p.draws.len(), 1);
+            assert!(visible(&menus_p.draws[0]));
+            assert!(crate::loading_cursor::at_draw(&bar_p, 1).is_some());
+        }
+
+        // Non-full-screen Base_Form (0x67_1218) panels after Main_GUI (e.g. advisor head) still split.
+        let mut with_panel = frame.clone();
+        let panel_start = with_panel.draws.len();
+        with_panel.forms.push((0x67_1218, 0xB1_0000, (850, 200), (148, 109)));
+        with_panel.draws.push(fill([850, 200, 148, 109]));
+        with_panel.form_draws.push((0xB1_0000, panel_start..panel_start + 1));
+        assert_eq!(menus_from(&with_panel), panel_start);
     }
 }

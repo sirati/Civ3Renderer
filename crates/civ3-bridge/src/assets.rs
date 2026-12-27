@@ -445,11 +445,11 @@ mod tests {
         for (n, state, accent) in [(1, hs::Responsiveness::Busy, hs::BUSY_COLOR), (2, hs::Responsiveness::Stuck, hs::STUCK_COLOR)] {
             let (window, at) = ((800, 600), [0, 0, 149 * n, 54 * n]);
             let a = hs::Anchor::Beside(at, (n as u32, 1));
-            let (camera, sprites) = hs::compose(&compiled, state, a, window, 0.0, 0).unwrap();
+            let (cameras, sprites) = hs::compose(&compiled, state, a, window, 0.0, 0).unwrap();
             let mut world = compiled.world(1, 1, false, false);
             world.color = tile_render::ColorModel::Direct;
             world.free = sprites;
-            let picture = tile_render::reference::render_views(&world, &compiled.atlas, &[camera], window, 0, [0; 4]);
+            let picture = tile_render::reference::render_views(&world, &compiled.atlas, &cameras, window, 0, [0; 4]);
             // Camera origin is not the panel's origin: the overlay may
             // use a window camera and absolute screen commands. Check the
             // rendered geometry, including any optional cursor ornament.
@@ -476,7 +476,7 @@ mod tests {
             previous_height = bottom - y;
             let mut without_text = world.clone();
             without_text.free.retain(|s| s.text.is_none());
-            let background = tile_render::reference::render_views(&without_text, &compiled.atlas, &[camera], window, 0, [0; 4]);
+            let background = tile_render::reference::render_views(&without_text, &compiled.atlas, &cameras, window, 0, [0; 4]);
             let text_pixels = picture.pixels.iter().zip(&background.pixels).filter(|(a, b)| a != b).count();
             assert!(text_pixels > 20 * n as usize, "the warning has readable text, not just a frame and cursor");
         }

@@ -52,6 +52,7 @@ pub fn split_bar(frame: &Frame) -> Option<(Frame, Frame, [i32; 4])> {
     }
     let others: Vec<usize> = (0..frame.draws.len()).filter(|i| !mine.contains(i)).collect();
     let mut rest = crate::interface_parts::without(frame, &mine);
+    rest.forms.retain(|f| f.1 != canvas);
     rest.form_draws.retain(|(c, _)| *c != canvas);
     let mut bar = crate::interface_parts::without(frame, &others);
     bar.form_draws.retain(|(c, _)| *c == canvas);

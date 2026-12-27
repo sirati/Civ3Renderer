@@ -1330,20 +1330,10 @@ fn publish(
         let selection_before_ui = crate::preview::selected().number;
         // The game's interface, mirrored (else its text only), and the city
         // screen state it was presented with (`crate::city_screen`).
-        let (mut ui, presented, native_ui, sources) = ui_trace::snapshot().map_or_else(
-            || (None, None, None, ui_trace::SnapshotSources::default()),
-            |snapshot| (Some(snapshot.frame), snapshot.presented, Some(snapshot.native), snapshot.sources),
+        let (mut ui, presented, native_ui, sources, ui_skipping) = ui_trace::snapshot().map_or_else(
+            || (None, None, None, ui_trace::SnapshotSources::default(), None),
+            |snapshot| (Some(snapshot.frame), snapshot.presented, Some(snapshot.native), snapshot.sources, snapshot.skipping),
         );
-        // The order buttons lit as the game's targeting mode says, however
-        // the command was given (`crate::lit_orders`); they have no looks.
-        let lit_orders: Vec<u64> = match (ui.as_mut(), civ3_sys::controls::sites(game.build)) {
-            (Some(f), Some(sites)) => {
-                let live = civ3_sys::controls::Live;
-                let lit = civ3_sys::lit_orders::Mode::read(&live, sites.main_gui).map(|mode| civ3_sys::lit_orders::lit(&live, sites.main_gui, mode)).unwrap_or_default();
-                crate::lit_orders::apply(f, &lit, |sprites| sources.get(sprites)).into_iter().map(u64::from).collect()
-            }
-            _ => Vec::new(),
-        };
         if let (Some(p), Some(f)) = (&mut profile, &ui) {
             p.count("ui frame draws", f.draws.len());
         }
@@ -1559,7 +1549,23 @@ fn publish(
             interface_hold.reset();
             hold_suppress_retry = false;
         }
-        ui_trace::set_skipping(matches!(shown, Shown::Map(..)));
+        let want_skipping = matches!(shown, Shown::Map(..));
+        ui_trace::set_skipping(want_skipping);
+        if ui_skipping != Some(want_skipping) {
+            if let Some(recomposed) = sources.recompose(want_skipping) {
+                ui = Some(recomposed);
+            }
+        }
+        // The order buttons lit as the game's targeting mode says, however
+        // the command was given (`crate::lit_orders`); they have no looks.
+        let lit_orders: Vec<u64> = match (ui.as_mut(), civ3_sys::controls::sites(game.build)) {
+            (Some(f), Some(sites)) => {
+                let live = civ3_sys::controls::Live;
+                let lit = civ3_sys::lit_orders::Mode::read(&live, sites.main_gui).map(|mode| civ3_sys::lit_orders::lit(&live, sites.main_gui, mode)).unwrap_or_default();
+                crate::lit_orders::apply(f, &lit, |sprites| sources.get(sprites)).into_iter().map(u64::from).collect()
+            }
+            _ => Vec::new(),
+        };
         let mut inputs = inputs;
         first_run_round.pending = prefs.first_run_pending();
         first_run_round.ready &= matches!(shown, Shown::Title(_)) && !directplay.is_open();
@@ -1922,6 +1928,17 @@ fn publish(
             (Some(f), Some((_, draws))) => Some(crate::interface_parts::without(&f, draws)),
             (v, _) => v,
         };
+        // The game's loading bar while it shows (loading a game, between
+        // turns), a part of its own: split off before `menus_from` so a bar
+        // composed ahead of `Main_GUI` never pushes the map HUD into menus;
+        // the viewer keeps it clear of popups over it (`scene::Interface::loading_bar`).
+        let (visible_ui, loading_bar) = match visible_ui {
+            Some(f) => match crate::loading_cursor::split_bar(&f) {
+                Some((rest, bar, rect)) => (Some(rest), Some((bar, rect))),
+                None => (Some(f), None),
+            },
+            None => (None, None),
+        };
         // The game's frame (its main screen's panels and buttons) and the
         // menus over it (screens and popups), which a viewer may scale
         // differently: between games (and over a previewed scenario) all of
@@ -1939,20 +1956,6 @@ fn publish(
             }
             (Some(f), Shown::Title(_) | Shown::Preview(..)) => (None, Some(f.clone())),
             (None, _) => (None, None),
-        };
-        // The game's loading bar while it shows (loading a game, between
-        // turns), a part of its own: the viewer keeps it clear of the
-        // popups over it (`scene::Interface::loading_bar`).
-        let (frame_ui, menu_ui, loading_bar) = match (frame_ui, menu_ui) {
-            (f, Some(m)) if crate::loading_cursor::split_bar(&m).is_some() => {
-                let (rest, bar, rect) = crate::loading_cursor::split_bar(&m).unwrap_or_default();
-                (f, Some(rest), Some((bar, rect)))
-            }
-            (Some(f), m) => match crate::loading_cursor::split_bar(&f) {
-                Some((rest, bar, rect)) => (Some(rest), m, Some((bar, rect))),
-                None => (Some(f), m, None),
-            },
-            (f, m) => (f, m, None),
         };
         let bar_items = loading_bar.as_ref().map(|(f, _)| bar_memo.get((f.clone(), unit_colors), || ui_screen::items(f, files.roots(), generated, unit_colors))).unwrap_or_default();
         // The reports the game did not wait for (`crate::async_popups`),

@@ -876,8 +876,8 @@ fn view() -> Option<std::sync::Arc<UiView>> {
     VIEW.load()
 }
 
-fn compose(view: &UiView) -> Frame {
-    match requested_skipping() {
+fn compose_with(view: &UiView, skipping: Option<bool>) -> Frame {
+    match skipping {
         Some(on) => {
             let mut model = view.model.snapshot();
             model.set_skipping(on);
@@ -885,6 +885,11 @@ fn compose(view: &UiView) -> Frame {
         }
         None => view.model.committed_frame(),
     }
+}
+
+fn compose(view: &UiView) -> (Frame, Option<bool>) {
+    let skipping = requested_skipping();
+    (compose_with(view, skipping), skipping)
 }
 
 /// The mirror model's size (see `UiModel::stats`).
@@ -928,6 +933,10 @@ impl SnapshotSources {
         let Some(view) = &self.0 else { return vec![None; sprites.len()] };
         sprites.iter().map(|&sprite| if sprite == 0 { None } else { view.model.sprite_source(sprite).cloned() }).collect()
     }
+
+    pub fn recompose(&self, skipping: bool) -> Option<Frame> {
+        self.0.as_ref().map(|view| compose_with(view, Some(skipping)))
+    }
 }
 
 pub(crate) struct Snapshot {
@@ -935,14 +944,16 @@ pub(crate) struct Snapshot {
     pub presented: Option<crate::city_screen::Presented>,
     pub native: std::sync::Arc<NativeUi>,
     pub sources: SnapshotSources,
+    pub skipping: Option<bool>,
 }
 
 /// One immutable Present for commands, native hit geometry and look recipes.
 pub(crate) fn snapshot() -> Option<Snapshot> {
-    view().map(|view| Snapshot {
-        frame: compose(&view), presented: view.presented, native: view.native.clone(), sources: SnapshotSources(Some(view)),
+    view().map(|view| {
+        let (frame, skipping) = compose(&view);
+        Snapshot { frame, presented: view.presented, native: view.native.clone(), sources: SnapshotSources(Some(view)), skipping }
     }).or_else(|| {
-        CAPTURE.ready().then(|| Snapshot { frame: Frame::default(), presented: None, native: Default::default(), sources: Default::default() })
+        CAPTURE.ready().then(|| Snapshot { frame: Frame::default(), presented: None, native: Default::default(), sources: Default::default(), skipping: None })
     })
 }
 
@@ -2223,6 +2234,51 @@ mod present_snapshot_tests {
         );
         assert!(changed);
         assert_eq!(got.native.modal_stack, modal2);
+    }
+
+    #[test]
+    fn recomposing_on_map_entry_drops_main_screen_full_fill_and_unit_overlay() {
+        let (msf, units, main_gui, bar) = (0x9F_8934, 0x9F_D80C, 0x9F_DD84, 0xA1_1674);
+        let full = (1920, 1200);
+        let clip = [0, 0, full.0, full.1];
+        let mut model = UiModel::new(vec![], vec![units]).with_underlays(vec![msf], vec!["fogofwar.pcx".into()]).with_screen(999);
+        model.set_skipping(false);
+        for canvas in [msf, units, main_gui] {
+            model.apply(Event::Size { image: canvas, size: full });
+        }
+        model.apply(Event::Size { image: bar, size: (360, 24) });
+        model.apply(Event::Fill { canvas: msf, rect: [0, 0, full.0, full.1], rgb: [0, 0, 0], alpha: 255, clip: None });
+        model.apply(Event::Fill { canvas: units, rect: [10, 10, 20, 20], rgb: [200, 0, 0], alpha: 255, clip: None });
+        model.apply(Event::Fill { canvas: bar, rect: [0, 0, 360, 24], rgb: [255, 255, 255], alpha: 255, clip: None });
+        model.apply(Event::Fill { canvas: main_gui, rect: [5, 1092, 230, 108], rgb: [180, 160, 120], alpha: 255, clip: None });
+        model.apply(Event::PaintBegin);
+        model.apply(Event::Composite { canvas: msf, vtable: 0x66_B3D8, origin: (0, 0), size: full, clip, keyed: false });
+        model.apply(Event::CompositeEnd);
+        model.apply(Event::Composite { canvas: units, vtable: 0x67_1218, origin: (0, 0), size: full, clip, keyed: true });
+        model.apply(Event::CompositeEnd);
+        model.apply(Event::Composite { canvas: bar, vtable: crate::loading_cursor::FORM, origin: (780, 588), size: (360, 24), clip, keyed: false });
+        model.apply(Event::CompositeEnd);
+        model.apply(Event::Composite { canvas: main_gui, vtable: 0x66_B570, origin: (0, 0), size: full, clip, keyed: true });
+        model.apply(Event::CompositeEnd);
+        model.apply(Event::PaintEnd);
+        model.apply(Event::Present { rect: None });
+
+        let mut capture = CommittedCapture::default();
+        let (view, _) = capture.view(&model, true, None, std::time::Instant::now(), |m| native(1, m));
+        let sources = SnapshotSources(Some(std::sync::Arc::new(view)));
+
+        // Before flipping skipping (Title/Preview -> Map lag): MSF black fill and unit overlay appear.
+        let unskipped = sources.recompose(false).unwrap();
+        assert!(unskipped.draws.iter().any(|d| matches!(d, crate::ui::ScreenDraw::Fill { rect: [0, 0, 1920, 1200], rgb: [0, 0, 0], .. })));
+        assert!(unskipped.form_draws.iter().any(|(c, _)| *c == units));
+
+        // Recomposing for Shown::Map drops the full-screen MSF fill and skips Units_Control
+        // while keeping the loading bar and Main_GUI HUD intact.
+        let skipped = sources.recompose(true).unwrap();
+        assert!(!skipped.draws.iter().any(|d| matches!(d, crate::ui::ScreenDraw::Fill { rect: [0, 0, 1920, 1200], .. })));
+        assert!(!skipped.form_draws.iter().any(|(c, _)| *c == units));
+        assert!(skipped.form_draws.iter().any(|(c, r)| *c == bar && !r.is_empty()));
+        assert!(skipped.form_draws.iter().any(|(c, r)| *c == main_gui && !r.is_empty()));
     }
 }
 
