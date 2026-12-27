@@ -76,6 +76,8 @@ impl ArtStop {
 pub enum Built {
     /// A whole description (with the pixels if asked for).
     Whole(Arc<Compiled>),
+    /// A differential overlay on top of an immutable resident GPU base.
+    Overlay(Arc<render_desc::CompiledOverlay>),
     /// A growth of the art compiled before (with the new pixels if asked
     /// for).
     Growth(Arc<Growth>),
@@ -99,6 +101,15 @@ pub struct ArtDone {
 /// cache writer epoch, last known page counts, and how it grows.
 type State = Option<(u64, Compiled, u64, (u32, u32), ArtGrowing)>;
 
+/// Immutable base snapshot whose GPU pages stay resident across overlay switches
+/// in in-process (`pixels = true`) mode.
+pub struct ResidentBase {
+    pub generation: u64,
+    pub page_size: u32,
+    pub tables: Compiled,
+    pub growing: Growing,
+}
+
 /// Persistent [`Civ3Loader`] kept on the art thread across jobs with matching roots.
 type LoaderCache = Option<(Vec<PathBuf>, Civ3Loader)>;
 
@@ -111,7 +122,13 @@ fn loader_for<'a>(cache: &'a mut LoaderCache, files: civ3_assets::GameFiles) -> 
 }
 
 impl ArtJob {
-    fn run(self, state: &mut State, loader_cache: &mut LoaderCache) -> ArtDone {
+    fn run(
+        self,
+        state: &mut State,
+        resident_base: &mut Option<ResidentBase>,
+        viewer_assets: Option<&tile_viewer::Assets>,
+        loader_cache: &mut LoaderCache,
+    ) -> ArtDone {
         let started = Instant::now();
         // (A whole description no longer wanted before it starts: given up at
         // once; what was there is not what additions are made for.)
@@ -124,50 +141,112 @@ impl ArtJob {
         let built = match &self.work {
             Work::Whole(text) => {
                 let stop = self.stop.clone();
-                let built = crate::assets::compile_growing_with_loader_async(
-                    text,
-                    loader,
-                    self.pixels,
-                    self.max_page,
-                    civ3_ui::viewer::atlas_cache_dir(),
-                    &|| stop.as_ref().is_some_and(ArtStop::superseded),
-                );
-                // The last load or atlas packing may finish after the art
-                // folders changed, without another loader call to stop it.
-                let built = if self.stop.as_ref().is_some_and(ArtStop::superseded) {
-                    Err(render_desc::DescError::Image { name: self.name.clone(), message: crate::assets::STOPPED.to_owned() })
-                } else {
-                    built
-                };
-                // Only clear the resident state when superseded (`STOPPED`).
-                // On a non-`STOPPED` compile error, keep the preceding table
-                // intact so the publisher can roll back and continue growing it.
-                if built.as_ref().is_err_and(|e| e.to_string().contains(crate::assets::STOPPED)) {
-                    *state = None;
-                }
-                built.map(|(c, growing, _, pending)| {
-                    let pages = growing.pages();
-                    let tables = c.without_pixels();
-                    let compiled = Arc::new(c);
-                    let (epoch, art_growing) = match (pending, CacheWriter::global(None)) {
-                        (Some(p), Some(writer)) => {
-                            let ag = writer.enqueue_whole(
-                                p.dir,
-                                p.path,
-                                p.key_u64,
-                                p.paths,
-                                Arc::clone(&compiled),
-                                growing,
-                                p.max_files,
-                                "civ3-bridge",
+                let mut overlay_result: Option<Result<Built, render_desc::DescError>> = None;
+                if self.pixels
+                    && let Some(base) = resident_base.as_ref()
+                    && viewer_assets.is_some_and(|a| a.uploaded_generation() >= base.generation)
+                {
+                    let stop_fn = || stop.as_ref().is_some_and(ArtStop::superseded);
+                    let stop_loader = render_desc::StopWhen::new(loader.clone(), &stop_fn);
+                    match render_desc::Description::parse(text) {
+                        Ok(desc) if render_desc::page_size(desc.largest_sprite(), self.max_page) == base.page_size => {
+                            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                            let compiled_ov = desc.compile_overlay_from_base(
+                                &base.tables,
+                                &base.growing,
+                                &stop_loader,
+                                self.max_page,
+                                threads,
                             );
-                            (writer.current_epoch(), ag)
+                            let compiled_ov = if self.stop.as_ref().is_some_and(ArtStop::superseded) {
+                                Err(render_desc::DescError::Image { name: self.name.clone(), message: crate::assets::STOPPED.to_owned() })
+                            } else {
+                                compiled_ov
+                            };
+                            match compiled_ov {
+                                Ok(mut ov) if ov.overlay.base_pages > 0 || ov.overlay.base_index_pages > 0 => {
+                                    ov.base_generation = base.generation;
+                                    let tables = ov.compiled.without_pixels();
+                                    let growing = std::mem::replace(&mut ov.growing, civ3_ui::cache_writer::empty_growing(loader));
+                                    let pages = growing.pages();
+                                    let epoch = CacheWriter::global(None).map_or(0, CacheWriter::bump_epoch);
+                                    *state = Some((self.generation, tables, epoch, pages, ArtGrowing::Ready(growing)));
+                                    overlay_result = Some(Ok(Built::Overlay(Arc::new(ov))));
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    if e.to_string().contains(crate::assets::STOPPED) {
+                                        *state = None;
+                                    }
+                                    overlay_result = Some(Err(e));
+                                }
+                            }
                         }
-                        _ => (CacheWriter::global(None).map_or(0, CacheWriter::current_epoch), ArtGrowing::Ready(growing)),
+                        Ok(_) => {}
+                        Err(e) => overlay_result = Some(Err(e)),
+                    }
+                }
+                if let Some(res) = overlay_result {
+                    res
+                } else {
+                    let built = crate::assets::compile_growing_with_loader_async(
+                        text,
+                        loader,
+                        self.pixels,
+                        self.max_page,
+                        civ3_ui::viewer::atlas_cache_dir(),
+                        &|| stop.as_ref().is_some_and(ArtStop::superseded),
+                    );
+                    // The last load or atlas packing may finish after the art
+                    // folders changed, without another loader call to stop it.
+                    let built = if self.stop.as_ref().is_some_and(ArtStop::superseded) {
+                        Err(render_desc::DescError::Image { name: self.name.clone(), message: crate::assets::STOPPED.to_owned() })
+                    } else {
+                        built
                     };
-                    *state = Some((self.generation, tables, epoch, pages, art_growing));
-                    Built::Whole(compiled)
-                })
+                    // Only clear the resident state when superseded (`STOPPED`).
+                    // On a non-`STOPPED` compile error, keep the preceding table
+                    // intact so the publisher can roll back and continue growing it.
+                    if built.as_ref().is_err_and(|e| e.to_string().contains(crate::assets::STOPPED)) {
+                        *state = None;
+                    }
+                    built.map(|(c, growing, _, pending)| {
+                        let pages = growing.pages();
+                        let page_size = c.atlas.page_size;
+                        let tables = c.without_pixels();
+                        if self.pixels {
+                            if let Some(base_growing) = civ3_ui::cache_writer::clone_base_growing(&tables, &growing, loader) {
+                                *resident_base = Some(ResidentBase {
+                                    generation: self.generation,
+                                    page_size,
+                                    tables: tables.without_pixels(),
+                                    growing: base_growing,
+                                });
+                            } else {
+                                *resident_base = None;
+                            }
+                        }
+                        let compiled = Arc::new(c);
+                        let (epoch, art_growing) = match (pending, CacheWriter::global(None)) {
+                            (Some(p), Some(writer)) => {
+                                let ag = writer.enqueue_whole(
+                                    p.dir,
+                                    p.path,
+                                    p.key_u64,
+                                    p.paths,
+                                    Arc::clone(&compiled),
+                                    growing,
+                                    p.max_files,
+                                    "civ3-bridge",
+                                );
+                                (writer.current_epoch(), ag)
+                            }
+                            _ => (CacheWriter::global(None).map_or(0, CacheWriter::current_epoch), ArtGrowing::Ready(growing)),
+                        };
+                        *state = Some((self.generation, tables, epoch, pages, art_growing));
+                        Built::Whole(compiled)
+                    })
+                }
             }
             Work::Addition(text) => match state.as_mut() {
                 Some((whole_gen, compiled, epoch, pages, art_growing))
@@ -244,6 +323,18 @@ impl ArtThread {
     /// `state`: the art compiled so far (its whole-table generation, tables,
     /// and how it grows).
     pub fn start(state: Option<(u64, Compiled, Growing)>) -> std::io::Result<ArtThread> {
+        Self::start_with_overlay(state, None, None)
+    }
+
+    /// Like [`ArtThread::start`], also supplying an immutable [`ResidentBase`]
+    /// and the in-process viewer's [`tile_viewer::Assets`] handle so scenario
+    /// switches in in-process mode compile differentially via
+    /// `compile_overlay_from_base`.
+    pub fn start_with_overlay(
+        state: Option<(u64, Compiled, Growing)>,
+        mut resident_base: Option<ResidentBase>,
+        viewer_assets: Option<tile_viewer::Assets>,
+    ) -> std::io::Result<ArtThread> {
         let mut state: State = state.map(|(generation, c, g)| {
             let pages = g.pages();
             let epoch = CacheWriter::global(None).map_or(0, CacheWriter::current_epoch);
@@ -261,7 +352,7 @@ impl ArtThread {
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                let done = job.run(&mut state, &mut loader_cache);
+                let done = job.run(&mut state, &mut resident_base, viewer_assets.as_ref(), &mut loader_cache);
                 let sent = done_tx.send(done).is_ok();
                 crate::presenter::WAKE.ring();
                 if !sent {
@@ -340,15 +431,16 @@ mod tests {
     #[test]
     fn a_failed_replacement_keeps_previous_table_for_rollback_and_rejects_mismatched_base() {
         let mut state = None;
+        let mut base = None;
         let mut loader_cache = None;
-        assert!(matches!(job(Work::Whole(BASE.into()), 1).run(&mut state, &mut loader_cache).built, Ok(Built::Whole(_))));
-        assert!(job(Work::Whole("invalid toml [".into()), 2).run(&mut state, &mut loader_cache).built.is_err());
+        assert!(matches!(job(Work::Whole(BASE.into()), 1).run(&mut state, &mut base, None, &mut loader_cache).built, Ok(Built::Whole(_))));
+        assert!(job(Work::Whole("invalid toml [".into()), 2).run(&mut state, &mut base, None, &mut loader_cache).built.is_err());
         assert!(state.is_some(), "non-STOPPED failure preserves previous state for recovery");
         // An addition targeting the failed replacement whole (2) adds nothing.
-        let mismatched = ArtJob { base_generation: Some(2), ..job(Work::Addition("[images.b]\nsource = \"solid:9,9,9,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@x\"\n".into()), 3) }.run(&mut state, &mut loader_cache);
+        let mismatched = ArtJob { base_generation: Some(2), ..job(Work::Addition("[images.b]\nsource = \"solid:9,9,9,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@x\"\n".into()), 3) }.run(&mut state, &mut base, None, &mut loader_cache);
         assert!(matches!(mismatched.built, Ok(Built::Growth(g)) if g.is_empty()));
         // An addition targeting the recovered previous whole (1) grows it cleanly.
-        let recovered = ArtJob { base_generation: Some(1), ..job(Work::Addition("[images.b]\nsource = \"solid:9,9,9,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@x\"\n".into()), 4) }.run(&mut state, &mut loader_cache);
+        let recovered = ArtJob { base_generation: Some(1), ..job(Work::Addition("[images.b]\nsource = \"solid:9,9,9,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@x\"\n".into()), 4) }.run(&mut state, &mut base, None, &mut loader_cache);
         assert!(matches!(recovered.built, Ok(Built::Growth(g)) if g.atlas.blits.len() == 1));
     }
 

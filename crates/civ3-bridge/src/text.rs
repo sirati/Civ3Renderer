@@ -177,6 +177,10 @@ pub struct Fonts {
     /// The fonts the art has (see [`Fonts::addition`]); pruning does not
     /// take them out of it.
     described: BTreeSet<FontKey>,
+    /// Canonical `cache_stem` tags whose shared dual-mask ClearType sheet
+    /// (`TextDual@<stem>`) is already present in the art (shared across all
+    /// non-backdrop colours and alias weights such as `0` and `400`).
+    described_dual: BTreeSet<String>,
     /// Fonts genuinely rendered on screen (not speculatively preloaded).
     /// Only these are persisted into `seen-art.txt` or carried across
     /// `ArtFolders` switches into `whole_text`.
@@ -240,6 +244,26 @@ impl Fonts {
             if self.fonts.contains_key(&key) {
                 continue;
             }
+            // Reuse already-loaded `FontMetrics` for the same `FontStyle`
+            // without re-reading TOML or queueing a background load. When this
+            // style is already in the atlas as a dual-mask sheet (and this run
+            // has no backdrop), no new atlas compile is needed either.
+            let stem = Self::dual_tag(&key.0);
+            if let Some(metrics) = self
+                .fonts
+                .iter()
+                .find_map(|((s, _, _), f)| (Self::dual_tag(s) == stem).then_some(f).and_then(|f| match f {
+                    Some(LoadedFont::Metrics(m)) => Some(m.clone()),
+                    _ => None,
+                }))
+            {
+                let already_in_atlas = key.2.is_none() && self.described_dual.contains(&stem);
+                self.insert(key, Ok(LoadedFont::Metrics(metrics)));
+                if !already_in_atlas {
+                    added = true;
+                }
+                continue;
+            }
             if let Some(l) = &mut self.loader {
                 if l.pending.insert(key.clone()) && l.requests.send((files.roots().to_vec(), key.clone())).is_err() {
                     l.pending.remove(&key);
@@ -247,8 +271,11 @@ impl Fonts {
                 continue;
             }
             let font = civ3_assets::fonts::load_metrics(files, &key.0).map(LoadedFont::Metrics);
+            let already_in_atlas = key.2.is_none() && self.described_dual.contains(&stem);
             self.insert(key, font);
-            added = true;
+            if !already_in_atlas {
+                added = true;
+            }
         }
         added
     }
@@ -336,40 +363,94 @@ impl Fonts {
         self.fonts.retain(|k, _| rendered.contains(k));
         self.used.retain(|k, _| rendered.contains(k));
         self.described.retain(|k| rendered.contains(k));
+        self.described_dual.retain(|stem| rendered.iter().any(|(rs, _, b)| b.is_none() && Self::dual_tag(rs) == *stem));
     }
 
     /// Snapshot of which fonts are already described (for rollback when a
     /// replacement whole description fails).
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    pub(crate) fn described_snapshot(&self) -> BTreeSet<FontKey> {
-        self.described.clone()
+    pub(crate) fn described_snapshot(&self) -> (BTreeSet<FontKey>, BTreeSet<String>) {
+        (self.described.clone(), self.described_dual.clone())
     }
 
     /// Restores the described-font set after a failed replacement whole.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    pub(crate) fn restore_described(&mut self, snapshot: BTreeSet<FontKey>) {
-        self.described = snapshot;
+    pub(crate) fn restore_described(&mut self, snapshot: (BTreeSet<FontKey>, BTreeSet<String>)) {
+        self.described = snapshot.0;
+        self.described_dual = snapshot.1;
     }
 
     /// Whether the font of `style` in `color` (on `backdrop`) is loaded.
     pub fn has_style(&self, style: &FontStyle, color: [u8; 3], backdrop: Option<[u8; 3]>) -> bool {
         let style = FontStyle { height: civ3_assets::fonts::available_height(style), ..style.clone() };
+        let stem = Self::dual_tag(&style);
+        if backdrop.is_none()
+            && (self.described_dual.contains(&stem)
+                || self.fonts.iter().any(|((s, _, b), f)| b.is_none() && Self::dual_tag(s) == stem && matches!(f, Some(LoadedFont::Metrics(_)))))
+        {
+            return true;
+        }
         self.fonts.get(&(style.clone(), color, backdrop)).is_some_and(Option::is_some) || self.described.iter().any(|(s, c, b)| *s == style && *c == color && *b == backdrop)
+    }
+
+    fn is_described(&self, key: &FontKey, font: &LoadedFont) -> bool {
+        match font {
+            LoadedFont::Metrics(_) if key.2.is_none() => self.described_dual.contains(&Self::dual_tag(&key.0)),
+            _ => self.described.contains(key),
+        }
     }
 
     /// Whether a font is loaded that the art does not have yet.
     pub fn has_new(&self) -> bool {
-        self.fonts.iter().any(|(k, f)| f.is_some() && !self.described.contains(k))
+        self.fonts.iter().any(|(k, f)| f.as_ref().is_some_and(|f| !self.is_described(k, f)))
     }
 
     /// The description entries of the fonts loaded that the art does not
     /// have yet, as an addition to it (see [`Fonts::description`]); from now
     /// on the art has them.
     pub fn addition(&mut self) -> String {
-        let new: BTreeMap<FontKey, Option<LoadedFont>> =
-            self.fonts.iter().filter(|(k, f)| f.is_some() && !self.described.contains(*k)).map(|(k, f)| (k.clone(), f.clone())).collect();
-        self.described.extend(new.keys().cloned());
+        let new: BTreeMap<FontKey, Option<LoadedFont>> = self
+            .fonts
+            .iter()
+            .filter(|(k, f)| f.as_ref().is_some_and(|f| !self.is_described(k, f)))
+            .map(|(k, f)| (k.clone(), f.clone()))
+            .collect();
+        for (k, f) in &new {
+            self.described.insert(k.clone());
+            if matches!(f, Some(LoadedFont::Metrics(_))) && k.2.is_none() {
+                self.described_dual.insert(Self::dual_tag(&k.0));
+            }
+        }
         Self::entries(&new, false)
+    }
+
+    /// Populates `out` directly with all currently loaded fonts plus outline
+    /// faces for a whole [`render_desc::Description`] (fast wire `#!rd-fast-v2`).
+    pub fn whole_into(&mut self, out: &mut render_desc::Description) {
+        for &(face, file) in &OUTLINE_FACES {
+            out.fonts.insert(face.to_owned(), render_desc::FontDesc { source: file.to_owned(), index: 0 });
+        }
+        let mut add = render_desc::Addition::default();
+        let all: Vec<(FontKey, LoadedFont)> = self
+            .fonts
+            .iter()
+            .filter_map(|(k, f)| f.as_ref().map(|f| (k.clone(), f.clone())))
+            .collect();
+        self.described.clear();
+        self.described_dual.clear();
+        for (k, f) in &all {
+            self.described.insert(k.clone());
+            if matches!(f, LoadedFont::Metrics(_)) && k.2.is_none() {
+                self.described_dual.insert(Self::dual_tag(&k.0));
+            }
+        }
+        Self::emit_into(all, &mut add);
+        out.images.extend(add.images);
+        out.sheets.extend(add.sheets);
+        out.font_sheets.extend(add.font_sheets);
+        out.sets.extend(add.sets);
+        out.fonts.extend(add.fonts);
+        out.palettes.extend(add.palettes);
     }
 
     /// Populates `out` directly with the same font entries as
@@ -381,18 +462,91 @@ impl Fonts {
             .iter()
             .filter_map(|(k, f)| {
                 let f = f.as_ref()?;
-                (!self.described.contains(k)).then(|| (k.clone(), f.clone()))
+                (!self.is_described(k, f)).then(|| (k.clone(), f.clone()))
             })
             .collect();
         if new.is_empty() {
             return false;
         }
-        for (k, _) in &new {
+        for (k, f) in &new {
             self.described.insert(k.clone());
+            if matches!(f, LoadedFont::Metrics(_)) && k.2.is_none() {
+                self.described_dual.insert(Self::dual_tag(&k.0));
+            }
         }
-        for (n, ((style, [r, g, b], backdrop), font)) in new.into_iter().enumerate() {
-            let tag = Self::tag(&(style.clone(), [r, g, b], backdrop));
-            let FontStyle { face, height, weight, italic } = style;
+        Self::emit_into(new, out);
+        true
+    }
+
+    fn emit_into(entries: Vec<(FontKey, LoadedFont)>, out: &mut render_desc::Addition) {
+        let mut seen_dual = BTreeSet::new();
+        for (n, ((style, [r, g, b], backdrop), font)) in entries.into_iter().enumerate() {
+            let FontStyle { face, height, weight, italic } = style.clone();
+            if matches!(&font, LoadedFont::Metrics(_)) && backdrop.is_none() {
+                let stem = Self::dual_tag(&style);
+                if !seen_dual.insert(stem.clone()) {
+                    continue;
+                }
+                let LoadedFont::Metrics(metrics) = &font else { unreachable!() };
+                let img_name = format!("text{n}");
+                out.images.insert(
+                    img_name.clone(),
+                    render_desc::ImageDesc {
+                        source: format!("font-dual:{face}/{height}/{weight}/{}", italic as u8),
+                        options: toml::Table::new(),
+                    },
+                );
+                let mut glyphs = Vec::with_capacity(metrics.glyphs.len());
+                for c in charset() {
+                    let Some(glyph) = metrics.glyphs.get(&c) else { continue };
+                    glyphs.push([
+                        c as i32,
+                        glyph.sheet_x as i32,
+                        glyph.sheet_y as i32,
+                        glyph.width as i32,
+                        glyph.height as i32,
+                        glyph.left,
+                        -metrics.ascent,
+                    ]);
+                }
+                out.font_sheets.insert(
+                    img_name.clone(),
+                    render_desc::FontSheetDesc {
+                        image: img_name,
+                        group: Some(format!("TextDual@{stem}")),
+                        scaling: render_desc::SheetScaling::Keep,
+                        sampling: render_desc::Sampling::SubpixelDualMask,
+                        glyphs,
+                    },
+                );
+                let (top, thick) = font.underline();
+                let advances = font.unique_advances();
+                if thick > 0
+                    && let Some(&max_a) = advances.iter().max()
+                {
+                    let line_name = format!("text{n}_line");
+                    out.images.insert(
+                        line_name.clone(),
+                        render_desc::ImageDesc {
+                            source: format!("solid:255,255,255,255:{max_a}x{thick}"),
+                            options: toml::Table::new(),
+                        },
+                    );
+                    let glyphs = advances.into_iter().map(|a| [a, 0, 0, a, thick, 0, top]).collect();
+                    out.font_sheets.insert(
+                        line_name.clone(),
+                        render_desc::FontSheetDesc {
+                            image: line_name,
+                            group: Some(format!("TextLineDual@{stem}")),
+                            scaling: render_desc::SheetScaling::Keep,
+                            sampling: render_desc::Sampling::Nearest,
+                            glyphs,
+                        },
+                    );
+                }
+                continue;
+            }
+            let tag = Self::tag(&(style, [r, g, b], backdrop));
             let on = backdrop.map_or(String::new(), |[r, g, b]| format!("/on={r},{g},{b}"));
             let img_name = format!("text{n}");
             match &font {
@@ -480,16 +634,26 @@ impl Fonts {
                 );
             }
         }
-        true
     }
 
     /// Glyph pixels (RGBA bytes) of the fonts the art does not have yet.
     pub fn new_bytes(&self) -> u64 {
+        let mut seen_dual = BTreeSet::new();
         self.fonts
             .iter()
-            .filter(|(k, _)| !self.described.contains(*k))
-            .filter_map(|(_, f)| f.as_ref())
-            .map(LoadedFont::estimated_bytes)
+            .filter_map(|(k, f)| {
+                let f = f.as_ref()?;
+                if self.is_described(k, f) {
+                    return None;
+                }
+                if matches!(f, LoadedFont::Metrics(_)) && k.2.is_none() {
+                    if !seen_dual.insert(Self::dual_tag(&k.0)) {
+                        return None;
+                    }
+                    return Some(f.estimated_bytes().saturating_mul(2));
+                }
+                Some(f.estimated_bytes())
+            })
             .sum()
     }
 
@@ -543,21 +707,22 @@ impl Fonts {
         }
         let want = key(run);
         let exact = self.fonts.get(&want).and_then(Option::as_ref);
-        let tag = Self::tag(&want);
         let first = exact.and_then(|font| run.text.chars().find(|&c| font.contains(c)));
-        let atlas = exact.is_some_and(|font| !legacy_run(run, font, &want.0, want.1, &self.roots)) && first.is_none_or(|c| compiled.set(&format!("Text@{tag}/{}", c as u32)).is_some());
+        let groups = exact.and_then(|font| Self::resolve_atlas_groups(&want, font, first, compiled));
+        let atlas = exact.is_some_and(|font| !legacy_run(run, font, &want.0, want.1, &self.roots)) && groups.is_some();
         let present = |name: &str| compiled.set_available(name);
         if atlas {
             let font = exact.unwrap();
+            let (glyph_group, line_group, _) = groups.unwrap();
             let face = compiled.font(&run.face).map(|(_, face)| face);
             return run.text.chars().all(|c| {
                 let Some(advance) = font.advance(c) else { return outline_char(c).is_whitespace() && !run.underline };
                 // A loaded outline face makes ui_screen draw this path at
                 // scaled zooms too. Missing cmap entries would draw glyph 0.
                 let visible = !outline_char(c).is_whitespace();
-                (!visible || present(&format!("Text@{tag}/{}", c as u32)))
+                (!visible || present(&format!("{glyph_group}/{}", c as u32)))
                     && (!visible || face.is_none_or(|f| f.glyph(outline_char(c)).is_some()))
-                    && (!run.underline || advance <= 0 || font.underline().1 <= 0 || present(&format!("TextLine@{tag}/{advance}")))
+                    && (!run.underline || advance <= 0 || font.underline().1 <= 0 || present(&format!("{line_group}/{advance}")))
             });
         }
         let Some((_, face)) = compiled.font(&run.face) else { return false };
@@ -772,26 +937,106 @@ impl Fonts {
         format!("{}#{r:02x}{g:02x}{b:02x}{on}", civ3_assets::fonts::cache_stem(style))
     }
 
-    /// Render description entries: glyph sprites `Text@<font>/<code>`
+    /// Style-only tag for colour-independent dual-mask ClearType sheets
+    /// (`TextDual@<stem>` / `TextLineDual@<stem>`).
+    fn dual_tag(style: &FontStyle) -> String {
+        civ3_assets::fonts::cache_stem(style)
+    }
+
+    /// Resolves `(glyph_group, line_group, is_dual)` in `compiled` for `key`,
+    /// preferring the colour-shared `TextDual@<stem>` sheet for non-backdrop
+    /// metrics fonts and falling back to per-colour `Text@<tag>`.
+    fn resolve_atlas_groups(
+        key: &FontKey,
+        font: &LoadedFont,
+        first: Option<char>,
+        compiled: &Compiled,
+    ) -> Option<(String, String, bool)> {
+        if key.2.is_none() && matches!(font, LoadedFont::Metrics(_)) {
+            let stem = Self::dual_tag(&key.0);
+            let dual_glyph = format!("TextDual@{stem}");
+            if first.is_none_or(|c| compiled.set(&format!("{dual_glyph}/{}", c as u32)).is_some()) {
+                return Some((dual_glyph, format!("TextLineDual@{stem}"), true));
+            }
+        }
+        let tag = Self::tag(key);
+        let glyph = format!("Text@{tag}");
+        if first.is_none_or(|c| compiled.set(&format!("{glyph}/{}", c as u32)).is_some()) {
+            return Some((glyph, format!("TextLine@{tag}"), false));
+        }
+        None
+    }
+
+    /// Render description entries: glyph sprites `TextDual@<style>/<code>`
+    /// (colour-independent dual-mask ClearType) or `Text@<font>/<code>`
     /// anchored at the pen on the baseline.
     pub fn description(&mut self) -> String {
-        self.described.extend(self.fonts.iter().filter(|(_, f)| f.is_some()).map(|(k, _)| k.clone()));
+        for (k, f) in &self.fonts {
+            if let Some(f) = f {
+                self.described.insert(k.clone());
+                if matches!(f, LoadedFont::Metrics(_)) && k.2.is_none() {
+                    self.described_dual.insert(Self::dual_tag(&k.0));
+                }
+            }
+        }
         Self::entries(&self.fonts, true)
     }
 
     /// The entries of `fonts`, with the faces drawn from outlines
     /// (`outlines`) or without. Uses compact `[font_sheets.*]` tables for
-    /// metrics-loaded fonts instead of 224 individual `[sheets.*]` tables.
+    /// metrics-loaded fonts (colour-shared `font-dual:` with
+    /// `sampling = "subpixel_dual_mask"` when `backdrop == None`).
     fn entries(fonts: &BTreeMap<FontKey, Option<LoadedFont>>, outlines: bool) -> String {
         let mut out = String::from("\n# Text glyphs (generated).\n");
         // The faces text is drawn with from outlines at other zooms.
         for (face, file) in OUTLINE_FACES.iter().filter(|_| outlines) {
             let _ = writeln!(out, "[fonts.\"{face}\"]\nsource = \"{file}\"\n");
         }
+        let mut seen_dual = BTreeSet::new();
         for (n, ((style, [r, g, b], backdrop), font)) in fonts.iter().enumerate() {
             let Some(font) = font else { continue };
-            let tag = Self::tag(&(style.clone(), [*r, *g, *b], *backdrop));
             let FontStyle { face, height, weight, italic } = style;
+            if matches!(font, LoadedFont::Metrics(_)) && backdrop.is_none() {
+                let stem = Self::dual_tag(style);
+                if !seen_dual.insert(stem.clone()) {
+                    continue;
+                }
+                let LoadedFont::Metrics(metrics) = font else { unreachable!() };
+                let _ = writeln!(out, "[images.text{n}]\nsource = \"font-dual:{face}/{height}/{weight}/{}\"\n", *italic as u8);
+                let _ = writeln!(out, "[font_sheets.text{n}]\nimage = \"text{n}\"\ngroup = \"TextDual@{stem}\"\nscaling = \"keep\"\nsampling = \"subpixel_dual_mask\"\nglyphs = [");
+                for c in charset() {
+                    let Some(glyph) = metrics.glyphs.get(&c) else { continue };
+                    let _ = writeln!(
+                        out,
+                        "  [{}, {}, {}, {}, {}, {}, {}],",
+                        c as u32,
+                        glyph.sheet_x,
+                        glyph.sheet_y,
+                        glyph.width,
+                        glyph.height,
+                        glyph.left,
+                        -metrics.ascent,
+                    );
+                }
+                out.push_str("]\n\n");
+                let (top, thick) = font.underline();
+                let advances = font.unique_advances();
+                if thick > 0
+                    && let Some(&max_a) = advances.iter().max()
+                {
+                    let _ = writeln!(out, "[images.text{n}_line]\nsource = \"solid:255,255,255,255:{max_a}x{thick}\"\n");
+                    let _ = writeln!(
+                        out,
+                        "[font_sheets.text{n}_line]\nimage = \"text{n}_line\"\ngroup = \"TextLineDual@{stem}\"\nscaling = \"keep\"\nglyphs = ["
+                    );
+                    for a in advances {
+                        let _ = writeln!(out, "  [{a}, 0, 0, {a}, {thick}, 0, {top}],");
+                    }
+                    out.push_str("]\n\n");
+                }
+                continue;
+            }
+            let tag = Self::tag(&(style.clone(), [*r, *g, *b], *backdrop));
             let on = backdrop.map_or(String::new(), |[r, g, b]| format!("/on={r},{g},{b}"));
             match font {
                 LoadedFont::Metrics(metrics) => {
@@ -894,24 +1139,25 @@ impl Fonts {
             self.outline_fallback(r, clip, compiled, after_pass, out);
             return;
         }
-        let tag = Self::tag(&key);
         // Its glyphs not in the art yet: from the outlines meanwhile.
         let first = r.text.chars().find(|&c| font.contains(c));
-        if first.is_some_and(|c| compiled.set(&format!("Text@{tag}/{}", c as u32)).is_none()) {
+        let Some((glyph_group, line_group, is_dual)) = Self::resolve_atlas_groups(&key, font, first, compiled) else {
             self.outline_fallback(r, clip, compiled, after_pass, out);
             return;
-        }
+        };
         // (At the game's pens: the run ends where the game measured it.)
         let mut advances: Vec<i32> = r.text.chars().filter_map(|c| font.advance(c)).collect();
         self.fit(r, &mut advances);
         let mut pen = r.x;
         for ((c, raw_advance), advance) in r.text.chars().filter_map(|c| font.advance(c).map(|a| (c, a))).zip(advances) {
             // Glyphs hold coverage per colour channel (ClearType); the
-            // underline is a plain bar.
+            // underline is a plain bar (white bar tinted via `Subpixel` for
+            // dual-mask fonts, pre-coloured bar with `Alpha` otherwise).
             // Over a backdrop the glyphs are the finished pixels.
             let glyph_blend = if r.backdrop.is_some() { tile_render::Blend::Alpha } else { tile_render::Blend::Subpixel { color: r.color } };
-            let line = r.underline.then(|| (format!("TextLine@{tag}/{raw_advance}"), tile_render::Blend::Alpha));
-            for (name, blend) in [Some((format!("Text@{tag}/{}", c as u32), glyph_blend)), line].into_iter().flatten() {
+            let line_blend = if is_dual { tile_render::Blend::Subpixel { color: r.color } } else { tile_render::Blend::Alpha };
+            let line = r.underline.then(|| (format!("{line_group}/{raw_advance}"), line_blend));
+            for (name, blend) in [Some((format!("{glyph_group}/{}", c as u32), glyph_blend)), line].into_iter().flatten() {
                 let Some((set, _)) = compiled.set(&name) else { continue };
                 out.push(scene::FreeSprite {
                     set: set.raw(),
@@ -1141,12 +1387,36 @@ mod prune_tests {
         assert_eq!(fonts.prune(std::time::Duration::from_secs(60)), 0);
         assert!(fonts.has_new());
         let added = fonts.addition();
-        assert!(added.contains("source = \"font-sheet:Lucida Sans/12/1,2,3"));
+        assert!(added.contains("source = \"font-dual:Lucida Sans/12/400/0\""));
+        assert!(added.contains("sampling = \"subpixel_dual_mask\""));
         assert!(added.contains("[font_sheets.text0]"));
         assert!(fonts.described.contains(&key));
+        assert!(fonts.described_dual.contains(&Fonts::dual_tag(&key.0)));
+        // A second colour AND an alias weight (weight 0 vs 400 sharing the same
+        // `cache_stem`) both reuse the dual-mask sheet with zero new atlas entries.
+        let other_color = (key.0.clone(), [240, 200, 120], None);
+        let alias_weight = (
+            FontStyle { weight: 0, ..key.0.clone() },
+            [12, 34, 56],
+            None,
+        );
+        for extra in [&other_color, &alias_weight] {
+            fonts.insert(
+                extra.clone(),
+                Ok(LoadedFont::Metrics(civ3_assets::fonts::FontMetrics {
+                    ascent: 12,
+                    underline: (1, 1),
+                    sheet_size: (16, 12),
+                    glyphs: Default::default(),
+                })),
+            );
+        }
+        assert!(!fonts.has_new());
         // Prewarming does not retain unused glyph pixels forever.
         fonts.used.insert(key.clone(), std::time::Instant::now() - std::time::Duration::from_secs(120));
-        assert_eq!(fonts.prune(std::time::Duration::from_secs(60)), 1);
+        fonts.used.insert(other_color.clone(), std::time::Instant::now() - std::time::Duration::from_secs(120));
+        fonts.used.insert(alias_weight.clone(), std::time::Instant::now() - std::time::Duration::from_secs(120));
+        assert_eq!(fonts.prune(std::time::Duration::from_secs(60)), 3);
         assert!(!fonts.fonts.contains_key(&key));
     }
 
@@ -1555,6 +1825,113 @@ pub(crate) mod readiness_tests {
                     let pb = c_compact.atlas.pages[b.page as usize].get(b.atlas_x + x, b.atlas_y + y);
                     assert_eq!(pa, pb, "pixel mismatch for {name} at ({x}, {y})");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn dual_mask_cleartype_fonts_match_legacy_font_sheet_bit_for_bit() {
+        let install = std::env::var("CIV3_INSTALL").unwrap_or_default();
+        let files = GameFiles::complete(&install);
+        let style = FontStyle { face: "Lucida Sans".into(), height: 12, weight: 0, italic: false };
+        let Ok(metrics) = civ3_assets::fonts::load_metrics(&files, &style) else {
+            return eprintln!("no Lucida Sans font cache, skipped");
+        };
+        let resolved_style = FontStyle { height: civ3_assets::fonts::available_height(&style), ..style };
+        let test_colors: [[u8; 3]; 5] = [
+            [0, 0, 0],         // pure dark
+            [255, 255, 255],   // pure light
+            [248, 224, 192],   // Civ3 parchment light
+            [32, 96, 212],     // mixed mid/blue
+            [187, 45, 13],     // warm red
+        ];
+
+        // 1. Compile ONE shared dual-mask sheet via `Fonts::description()` covering all 5 colours.
+        let mut dual_fonts = Fonts::default();
+        dual_fonts.roots = files.roots().to_vec();
+        for &color in &test_colors {
+            dual_fonts.fonts.insert((resolved_style.clone(), color, None), Some(LoadedFont::Metrics(metrics.clone())));
+        }
+        let dual_toml = format!("grid = {{ layout = \"orthogonal\", step = [1, 1] }}\n{}", dual_fonts.description());
+        assert_eq!(dual_toml.matches("source = \"font-dual:").count(), 1, "all colours must share one font-dual sheet");
+        assert!(dual_toml.contains("sampling = \"subpixel_dual_mask\""));
+        let loader = civ3_assets::loader::Civ3Loader::new(files.clone());
+        let dual_compiled = render_desc::Description::parse(&dual_toml).unwrap().compile(&loader, 1024).unwrap();
+        // Verify sizes() matches load() for font-dual: without decoding PNGs.
+        let dual_src = format!("font-dual:{}/{}/{}/{}", resolved_style.face, resolved_style.height, resolved_style.weight, resolved_style.italic as u8);
+        let dual_loaded = render_desc::ImageLoader::load(&loader, &dual_src, &toml::Table::new()).unwrap();
+        assert_eq!(
+            render_desc::ImageLoader::sizes(&loader, &dual_src, &toml::Table::new()).unwrap(),
+            vec![(dual_loaded[0].width, dual_loaded[0].height)]
+        );
+
+        // 2. Compile legacy per-colour `font-sheet:` sheets for the exact same 5 colours.
+        let mut legacy_toml = String::from("grid = { layout = \"orthogonal\", step = [1, 1] }\n");
+        for (n, &[r, g, b]) in test_colors.iter().enumerate() {
+            let tag = Fonts::tag(&(resolved_style.clone(), [r, g, b], None));
+            let _ = writeln!(
+                legacy_toml,
+                "[images.leg{n}]\nsource = \"font-sheet:{}/{}/{r},{g},{b}/{}/{}\"\n[font_sheets.leg{n}]\nimage = \"leg{n}\"\ngroup = \"Text@{tag}\"\nscaling = \"keep\"\nglyphs = [",
+                resolved_style.face, resolved_style.height, resolved_style.weight, resolved_style.italic as u8
+            );
+            for c in charset() {
+                let Some(gl) = metrics.glyphs.get(&c) else { continue };
+                let _ = writeln!(legacy_toml, "  [{}, {}, {}, {}, {}, {}, {}],", c as u32, gl.sheet_x, gl.sheet_y, gl.width, gl.height, gl.left, -metrics.ascent);
+            }
+            legacy_toml.push_str("]\n");
+            let (top, thick) = metrics.underline;
+            let advances: BTreeSet<i32> = metrics.glyphs.values().map(|g| g.advance).filter(|&a| a > 0).collect();
+            if thick > 0 && let Some(&max_a) = advances.iter().max() {
+                let _ = writeln!(legacy_toml, "[images.leg{n}_line]\nsource = \"solid:{r},{g},{b},255:{max_a}x{thick}\"\n[font_sheets.leg{n}_line]\nimage = \"leg{n}_line\"\ngroup = \"TextLine@{tag}\"\nscaling = \"keep\"\nglyphs = [");
+                for a in advances {
+                    let _ = writeln!(legacy_toml, "  [{a}, 0, 0, {a}, {thick}, 0, {top}],");
+                }
+                legacy_toml.push_str("]\n");
+            }
+        }
+        let legacy_compiled = render_desc::Description::parse(&legacy_toml).unwrap().compile(&loader, 1024).unwrap();
+
+        // 3. Render dark, light, and coloured text runs (with and without underlines)
+        // in both Direct and Quantized RGB555 colour models through `tile_render::reference`
+        // and verify 0 differing pixels!
+        let sample = "Civilization III: 0123456789 AaBbGgQqWwYy!?";
+        for color_model in [tile_render::ColorModel::Direct, tile_render::ColorModel::Quantized { bits: 5 }] {
+            for clear in [[20, 30, 40, 255], [220, 200, 175, 255]] {
+                let mut dual_world = dual_compiled.world(1, 1, false, false);
+                let mut legacy_world = legacy_compiled.world(1, 1, false, false);
+                dual_world.color = color_model;
+                legacy_world.color = color_model;
+                for (row, &color) in test_colors.iter().enumerate() {
+                    let run = TextRun {
+                        x: 8,
+                        y: 20 + row as i32 * 24,
+                        color,
+                        face: resolved_style.face.clone(),
+                        height: -resolved_style.height,
+                        weight: resolved_style.weight,
+                        italic: resolved_style.italic,
+                        underline: row % 2 == 1,
+                        text: sample.into(),
+                        backdrop: None,
+                    };
+                    let mut dual_sprites = Vec::new();
+                    dual_fonts.run_sprites(&run, None, &dual_compiled, u32::MAX, &mut dual_sprites);
+                    let mut legacy_sprites = Vec::new();
+                    dual_fonts.run_sprites(&run, None, &legacy_compiled, u32::MAX, &mut legacy_sprites);
+                    assert!(!dual_sprites.is_empty());
+                    assert_eq!(dual_sprites.len(), legacy_sprites.len());
+                    for s in &dual_sprites {
+                        dual_world.free.push(tile_viewer::placed_sprite(&dual_compiled, s, None, None));
+                    }
+                    for s in &legacy_sprites {
+                        legacy_world.free.push(tile_viewer::placed_sprite(&legacy_compiled, s, None, None));
+                    }
+                }
+                let camera = tile_render::Camera::new((360, 140));
+                let img_dual = tile_render::reference::render(&dual_world, &dual_compiled.atlas, &camera, 0, clear);
+                let img_legacy = tile_render::reference::render(&legacy_world, &legacy_compiled.atlas, &camera, 0, clear);
+                let diffs = img_dual.pixels.iter().zip(&img_legacy.pixels).filter(|(a, b)| a != b).count();
+                assert_eq!(diffs, 0, "dual-mask ClearType differed from legacy font-sheet on {diffs} pixels (model={color_model:?}, clear={clear:?})");
             }
         }
     }

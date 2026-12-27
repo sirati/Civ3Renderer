@@ -23,6 +23,14 @@ pub fn reserve_index_pages(used: u64, ahead: u64, budget: u64, page: u64) -> u32
     wanted_pages.min(used_pages.saturating_add(8))
 }
 
+/// Compact zero-pixel sprite table blob returned by `civ3r-native`'s
+/// `CALL_TAKE_TABLES`, eliminating duplicate 32-bit guest compilation.
+pub struct NativeTables {
+    pub generation: u64,
+    pub kind: u32,
+    pub bytes: Vec<u8>,
+}
+
 /// The publisher's bell: rung when there is something new to show (the
 /// game presented a changed frame, input arrived, a preview stage is
 /// ready); the publisher waits for it between its rounds, at most its poll
@@ -268,6 +276,35 @@ impl Presenter {
         self.prepared
     }
 
+    /// Whether this presenter's remote native side hands back encoded
+    /// pixel-free sprite tables via `CALL_TAKE_TABLES`, eliminating duplicate
+    /// 32-bit guest compilation.
+    pub fn provides_tables(&mut self) -> bool {
+        match &mut self.sink {
+            Sink::Native(n) => n.provides_tables(),
+            Sink::InProcess { .. } | Sink::External(_) => false,
+        }
+    }
+
+    /// Takes the next ready encoded table blob from `civ3r-native`
+    /// (`CALL_TAKE_TABLES`), or `None` when none is ready or unsupported.
+    pub fn take_tables(&mut self) -> Option<NativeTables> {
+        match &mut self.sink {
+            Sink::Native(n) => n.take_tables(),
+            Sink::InProcess { .. } | Sink::External(_) => None,
+        }
+    }
+
+    /// Returns a cloned handle to the in-process viewer's [`tile_viewer::Assets`]
+    /// so the in-process art thread can verify GPU base upload before compiling
+    /// differential overlays.
+    pub fn in_process_assets(&self) -> Option<tile_viewer::Assets> {
+        match &self.sink {
+            Sink::InProcess { assets, .. } => Some(assets.clone()),
+            Sink::Native(_) | Sink::External(_) => None,
+        }
+    }
+
     /// Scenes from now on refer to the assets of `generation` (prepared,
     /// `compiled` on this side); the renderer draws them with these assets
     /// only. An in-process renderer gets them (pixels and all) now.
@@ -284,6 +321,24 @@ impl Presenter {
         self.generation = generation;
         if let Sink::InProcess { assets, .. } = &mut self.sink {
             assets.set(compiled.clone(), generation);
+        }
+        true
+    }
+
+    /// Like [`Presenter::adopt_assets`], publishing a differential
+    /// [`render_desc::CompiledOverlay`] directly to an in-process viewer so
+    /// immutable GPU base pages are reused with zero re-upload.
+    pub fn adopt_overlay(&mut self, overlay: &Arc<render_desc::CompiledOverlay>, generation: u64) -> bool {
+        if let Err(why) = self.tables.adopt(generation) {
+            log::info!("art: overlay generation {generation} not adopted: {why}");
+            if Tables::refusal_is_error(why) {
+                render_errors::report(render_errors::Kind::ArtNotAdopted, why, format_args!("overlay art {generation}"));
+            }
+            return false;
+        }
+        self.generation = generation;
+        if let Sink::InProcess { assets, .. } = &mut self.sink {
+            assets.set_overlay_with_fallback(overlay.clone(), None, generation, 0, 0);
         }
         true
     }
@@ -680,6 +735,10 @@ pub struct Native {
     lib: wine_unixlib::pe::UnixLib,
     #[cfg(all(windows, target_arch = "x86"))]
     upload_status: Option<bool>,
+    #[cfg(all(windows, target_arch = "x86"))]
+    take_tables_supported: Option<bool>,
+    #[cfg(all(windows, target_arch = "x86"))]
+    tables_buf: Vec<u8>,
     fullscreen: bool,
     input: Vec<u8>,
     log: Vec<u8>,
@@ -701,10 +760,75 @@ impl Native {
     pub fn load(fullscreen: bool) -> Result<Native, String> {
         let lib = wine_unixlib::pe::UnixLib::load("civ3r_native.dll").map_err(|s| format!("civ3r_native.dll: status {s:#x}"))?;
         let mut limits = civ3r_native::Limits::default();
-        if lib.call(civ3r_native::CALL_LIMITS, &mut limits) == 0 && limits._pad & civ3r_native::LIMIT_PUSH != 0 {
+        let limits_ok = lib.call(civ3r_native::CALL_LIMITS, &mut limits) == 0;
+        if limits_ok && limits._pad & civ3r_native::LIMIT_PUSH != 0 {
             let _ = PUSH.set(Push::Native(lib));
         }
-        Ok(Native { lib, upload_status: None, fullscreen, input: vec![0; 64 * 1024], log: vec![0; 16 * 1024], quit_reported: false, arriving: None })
+        let take_tables_supported = limits_ok.then_some(limits._pad & civ3r_native::LIMIT_TAKE_TABLES != 0);
+        Ok(Native {
+            lib,
+            upload_status: None,
+            take_tables_supported,
+            tables_buf: vec![0; 256 * 1024],
+            fullscreen,
+            input: vec![0; 64 * 1024],
+            log: vec![0; 16 * 1024],
+            quit_reported: false,
+            arriving: None,
+        })
+    }
+
+    /// Whether the loaded native library advertises `LIMIT_TAKE_TABLES`.
+    pub fn provides_tables(&mut self) -> bool {
+        #[cfg(all(windows, target_arch = "x86"))]
+        {
+            *self.take_tables_supported.get_or_insert_with(|| {
+                let mut limits = civ3r_native::Limits::default();
+                self.lib.call(civ3r_native::CALL_LIMITS, &mut limits) == 0
+                    && limits._pad & civ3r_native::LIMIT_TAKE_TABLES != 0
+            })
+        }
+        #[cfg(not(all(windows, target_arch = "x86")))]
+        false
+    }
+
+    /// Takes the next ready encoded table blob via `CALL_TAKE_TABLES`.
+    pub fn take_tables(&mut self) -> Option<NativeTables> {
+        #[cfg(all(windows, target_arch = "x86"))]
+        {
+            if !self.provides_tables() {
+                return None;
+            }
+            loop {
+                let mut args = civ3r_native::TakeTables {
+                    out: wine_unixlib::pe::buffer_mut(&mut self.tables_buf),
+                    ..Default::default()
+                };
+                match self.lib.call(civ3r_native::CALL_TAKE_TABLES, &mut args) {
+                    0 => {
+                        if args.kind == civ3r_native::TAKE_TABLES_NONE {
+                            return None;
+                        }
+                        let generation = args.generation_lo as u64 | (args.generation_hi as u64) << 32;
+                        let len = (args.len as usize).min(self.tables_buf.len());
+                        return Some(NativeTables {
+                            generation,
+                            kind: args.kind,
+                            bytes: self.tables_buf[..len].to_vec(),
+                        });
+                    }
+                    wine_unixlib::STATUS_BUFFER_TOO_SMALL => {
+                        self.tables_buf.resize(args.len as usize, 0);
+                    }
+                    status => {
+                        log::warn!("native viewer: take_tables: status {status:#x}");
+                        return None;
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(windows, target_arch = "x86")))]
+        None
     }
 
     /// The input thread's mailbox, started at the first call if the library
@@ -1135,7 +1259,7 @@ mod table_tests {
             };
             done += 1;
             match d.built {
-                Ok(Built::Whole(_)) | Ok(Built::Growth(_)) => {
+                Ok(Built::Whole(_)) | Ok(Built::Overlay(_)) | Ok(Built::Growth(_)) => {
                     if tables.adopt(d.generation).is_ok() {
                         adopted.push(d.generation);
                     }

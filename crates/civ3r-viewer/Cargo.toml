@@ -17,34 +17,34 @@ crossbeam-channel = "0.5"
 
 [dependencies.render-errors]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131"
+rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [dependencies.application-icon]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.handoff]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131"
+rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [dependencies.viewer-transport]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.civ3-assets]
 path = "../civ3-assets"
 
 [dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"

@@ -1252,12 +1252,27 @@ mod tests {
         let table: toml::Table = description(&art).parse().unwrap();
         let images = table["images"].as_table().unwrap();
         let sheets = table["sheets"].as_table().unwrap();
+        // Resolve a sheet's `(source_path, [origin_x, origin_y])`, following
+        // whole-image alias sheets (`sprite = "screen_whole_.../0"`).
+        let resolve = |sheet: &toml::Value| -> Option<(&str, [i64; 2])> {
+            let origin = sheet.get("origin").and_then(toml::Value::as_array)?;
+            let ox = origin[0].as_integer()?;
+            let oy = origin[1].as_integer()?;
+            if let Some(img) = sheet.get("image").and_then(toml::Value::as_str) {
+                return Some((images[img]["source"].as_str()?, [ox, oy]));
+            }
+            let base_sprite = sheet.get("sprite").and_then(toml::Value::as_str)?;
+            let base_group = base_sprite.strip_suffix("/0").unwrap_or(base_sprite);
+            let base = sheets.values().find(|s| s.get("group").and_then(toml::Value::as_str) == Some(base_group))?;
+            let img = base.get("image").and_then(toml::Value::as_str)?;
+            let bo = base.get("origin").and_then(toml::Value::as_array)?;
+            Some((images[img]["source"].as_str()?, [bo[0].as_integer()? + ox, bo[1].as_integer()? + oy]))
+        };
         let tagged = |source: &str, rect: [i64; 4]| {
             sheets.values().any(|sheet| {
-                let path = images[sheet["image"].as_str().unwrap()]["source"].as_str().unwrap();
-                let Some(origin) = sheet.get("origin").and_then(toml::Value::as_array) else { return false };
+                let Some((path, [ox, oy])) = resolve(sheet) else { return false };
                 let cell = sheet["cell"].as_array().unwrap();
-                path.eq_ignore_ascii_case(source) && [origin[0].as_integer().unwrap(), origin[1].as_integer().unwrap(), cell[0].as_integer().unwrap(), cell[1].as_integer().unwrap()] == rect
+                path.eq_ignore_ascii_case(source) && [ox, oy, cell[0].as_integer().unwrap(), cell[1].as_integer().unwrap()] == rect
                     && sheet.get("sampling").and_then(toml::Value::as_str) == Some("ui-background")
             })
         };
@@ -1274,7 +1289,7 @@ mod tests {
             ("art/diplomacy/talk_offer.pcx", [297, 50, 438, 517]),
         ] { assert!(tagged(source, rect), "missing complete background piece: {source} {rect:?}"); }
         for source in ["art/interface/menuButtons.pcx", "art/x_title buttons.pcx", "art/civilopedia/icons/unitsmall.pcx", "art/exitBox-backgroundStates.pcx"] {
-            let found: Vec<_> = sheets.values().filter(|sheet| images[sheet["image"].as_str().unwrap()]["source"].as_str().unwrap().eq_ignore_ascii_case(source)).collect();
+            let found: Vec<_> = sheets.values().filter(|sheet| resolve(sheet).is_some_and(|(p, _)| p.eq_ignore_ascii_case(source))).collect();
             assert!(!found.is_empty(), "must exercise actual preloaded foreground art: {source}");
             assert!(found.iter().all(|sheet| sheet.get("sampling").is_none()), "foreground received filtering: {source}");
         }
@@ -1950,11 +1965,13 @@ mod readiness_tests {
         }
     }
 
-    /// A loader whose first load of `flaky.pcx` fails (an addition lost).
+    /// A loader whose first load of `flaky.pcx` is cancelled (an addition lost).
     struct Flaky(std::sync::atomic::AtomicU32);
     impl render_desc::ImageLoader for Flaky {
         fn load(&self, name: &str, options: &toml::Table) -> Result<Vec<tile_render::RgbaImage>, String> {
-            if name == "flaky.pcx" && self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { return Err("read failed".into()) }
+            if name == "flaky.pcx" && self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(render_desc::CANCELLED.into());
+            }
             render_desc::ImageLoader::load(&Images, name, options)
         }
     }

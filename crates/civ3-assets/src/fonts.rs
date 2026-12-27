@@ -872,6 +872,129 @@ pub fn load_sheet(files: &GameFiles, font: &FontStyle, color: [u8; 3]) -> Result
     Ok(RgbaImage { width: sheet_w, height: sheet_h, pixels })
 }
 
+/// Loads all glyphs of `font` as a single vertically stacked dual-mask RGBA
+/// sheet (`width = sheet_w`, `height = 2 * sheet_h`): the top half (`0..sheet_h`)
+/// holds the dark-ink ClearType coverage mask and the bottom half
+/// (`sheet_h..2 * sheet_h`) holds the light-ink coverage mask, matching
+/// [`load_metrics`] glyph coordinates and `tile_render::SAMPLING_SUBPIXEL_DUAL_MASK`.
+pub fn load_dual_sheet(files: &GameFiles, font: &FontStyle) -> Result<RgbaImage, String> {
+    if !from_sheets() {
+        let dark = load(files, font, [0, 0, 0])?;
+        let light = load(files, font, [255, 255, 255])?;
+        let cw = dark
+            .glyphs
+            .values()
+            .chain(light.glyphs.values())
+            .map(|g| g.image.width)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let ch = dark
+            .glyphs
+            .values()
+            .chain(light.glyphs.values())
+            .map(|g| g.image.height)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut max_row = 0u32;
+        for (k, c) in charset().enumerate() {
+            if dark.glyphs.contains_key(&c) || light.glyphs.contains_key(&c) {
+                max_row = max_row.max((k as u32) / 16);
+            }
+        }
+        let sheet_w = 16 * cw;
+        let sheet_h = (max_row + 1) * ch;
+        let mut out = RgbaImage::new(sheet_w, sheet_h.saturating_mul(2));
+        for (k, c) in charset().enumerate() {
+            let ox = ((k as u32) % 16) * cw;
+            let oy = ((k as u32) / 16) * ch;
+            if let Some(g) = dark.glyphs.get(&c) {
+                for y in 0..g.image.height {
+                    let dst = ((oy + y) * sheet_w + ox) as usize;
+                    let src = (y * g.image.width) as usize;
+                    out.pixels[dst..dst + g.image.width as usize]
+                        .copy_from_slice(&g.image.pixels[src..src + g.image.width as usize]);
+                }
+            }
+            if let Some(g) = light.glyphs.get(&c) {
+                for y in 0..g.image.height {
+                    let dst = ((sheet_h + oy + y) * sheet_w + ox) as usize;
+                    let src = (y * g.image.width) as usize;
+                    out.pixels[dst..dst + g.image.width as usize]
+                        .copy_from_slice(&g.image.pixels[src..src + g.image.width as usize]);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let resolved = FontStyle { height: available_height(font), ..font.clone() };
+    let sheet = cached_decoded_sheet(&resolved)?;
+    let cw = sheet.meta.cell.0.max(1);
+    let ch = sheet.meta.cell.1.max(1);
+    let first = sheet.meta.first;
+    let max_row = sheet
+        .meta
+        .glyphs
+        .values()
+        .filter_map(|e| e.code.checked_sub(first))
+        .map(|i| i / 16)
+        .max()
+        .unwrap_or(0);
+    let sheet_w = 16 * cw;
+    let sheet_h = (max_row + 1) * ch;
+    let total_h = sheet_h.saturating_mul(2);
+    let mut pixels = vec![[0u8; 4]; (sheet_w * total_h) as usize];
+    let dark_w = sheet.dark.width();
+    let light_w = sheet.light.width();
+    let dark_h = sheet.dark.height();
+    let light_h = sheet.light.height();
+    let dark_raw = sheet.dark.as_raw();
+    let light_raw = sheet.light.as_raw();
+    let dark_stride = dark_w as usize * 4;
+    let light_stride = light_w as usize * 4;
+    let dst_stride = sheet_w as usize;
+    let half_offset = (sheet_h as usize) * dst_stride;
+    for e in sheet.meta.glyphs.values() {
+        let w = e.raw_width;
+        if w == 0 || ch == 0 {
+            continue;
+        }
+        let Some(i) = e.code.checked_sub(first) else { continue };
+        let ox = (i % 16) * cw;
+        let oy = (i / 16) * ch;
+        if ox.saturating_add(w) <= dark_w
+            && oy.saturating_add(ch) <= dark_h
+            && ox.saturating_add(w) <= light_w
+            && oy.saturating_add(ch) <= light_h
+            && ox.saturating_add(w) <= sheet_w
+            && oy.saturating_add(ch) <= sheet_h
+        {
+            let ox_bytes = ox as usize * 4;
+            let w_usize = w as usize;
+            for y in 0..ch as usize {
+                let sy = oy as usize + y;
+                let d_row = &dark_raw[sy * dark_stride + ox_bytes..];
+                let l_row = &light_raw[sy * light_stride + ox_bytes..];
+                let dark_dst_start = sy * dst_stride + ox as usize;
+                let light_dst_start = half_offset + dark_dst_start;
+                for x in 0..w_usize {
+                    let p = x * 4;
+                    let (d0, d1, d2) = (d_row[p], d_row[p + 1], d_row[p + 2]);
+                    if (d0 | d1 | d2) != 0 {
+                        pixels[dark_dst_start + x] = [d0, d1, d2, d0.max(d1).max(d2)];
+                    }
+                    let (l0, l1, l2) = (l_row[p], l_row[p + 1], l_row[p + 2]);
+                    if (l0 | l1 | l2) != 0 {
+                        pixels[light_dst_start + x] = [l0, l1, l2, l0.max(l1).max(l2)];
+                    }
+                }
+            }
+        }
+    }
+    Ok(RgbaImage { width: sheet_w, height: total_h, pixels })
+}
+
 /// Lazily computes the tight non-transparent pixel bounding box `[l, t, r, b]`
 /// (exclusive `r`, `b`) of one character `ch` in `font` and `color`.
 ///

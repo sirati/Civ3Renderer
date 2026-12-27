@@ -677,15 +677,13 @@ impl Needed {
         for (n, (path, file)) in self.plain.iter().enumerate() {
             let image = format!("flc{n}");
             let _ = writeln!(out, "[images.{image}]\nsource = {}\n", toml_str(path));
-            for k in 0..file.chunks {
-                let _ = writeln!(
-                    out,
-                    "[sheets.\"{image}_{k}\"]\nimage = \"{image}\"\nframe = {k}\ncell = [{}, {}]\ngroup = {}\nfirst_index = {k}\n",
-                    file.size.0,
-                    file.size.1,
-                    toml_str(&format!("Flc@{path}"))
-                );
-            }
+            let _ = writeln!(
+                out,
+                "[sheets.\"{image}\"]\nimage = \"{image}\"\nall_frames = true\ncell = [{}, {}]\ngroup = {}\n",
+                file.size.0,
+                file.size.1,
+                toml_str(&format!("Flc@{path}"))
+            );
         }
         // Effects (§10.14): in the file's own colours, smoke translucent,
         // their shadows apart (as a unit's); the frame's sprite is drawn.
@@ -906,19 +904,16 @@ impl Needed {
                 image.clone(),
                 render_desc::ImageDesc { source: path.clone(), options: toml::Table::new() },
             );
-            for k in 0..file.chunks {
-                out.sheets.insert(
-                    format!("{image}_{k}"),
-                    render_desc::SheetDesc {
-                        image: image.clone(),
-                        frame: k as usize,
-                        cell: [file.size.0, file.size.1],
-                        group: Some(format!("Flc@{path}")),
-                        first_index: k,
-                        ..Default::default()
-                    },
-                );
-            }
+            out.sheets.insert(
+                image.clone(),
+                render_desc::SheetDesc {
+                    image,
+                    all_frames: true,
+                    cell: [file.size.0, file.size.1],
+                    group: Some(format!("Flc@{path}")),
+                    ..Default::default()
+                },
+            );
         }
         for (n, (path, file)) in self.effects.iter().enumerate() {
             let push_sheet = |out: &mut render_desc::Addition, image: &str, group: &str| {

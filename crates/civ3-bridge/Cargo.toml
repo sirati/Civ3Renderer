@@ -26,7 +26,7 @@ toml = "0.9"
 
 [dependencies.render-errors]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131"
+rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [dependencies.inproc]
 git = "https://github.com/sirati/inproc-rs.git"
@@ -34,7 +34,7 @@ rev = "c6b2bac2ef33712075eeab8f5b1fb2f5be34ba2f"
 
 [dependencies.handoff]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131"
+rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [dependencies.tokio]
 version = "1"
@@ -55,26 +55,26 @@ path = "../gdi-text"
 
 [dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.viewer-transport]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.menu]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"
 
 [dependencies.tile-game]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.civ3-world]
 path = "../civ3-world"
@@ -104,7 +104,7 @@ workspace = true
 
 [dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.thiserror]
 workspace = true
@@ -117,7 +117,7 @@ workspace = true
 
 [dependencies.viewer-settings]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [target]
 

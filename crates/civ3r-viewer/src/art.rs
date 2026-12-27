@@ -36,6 +36,17 @@ struct PendingGrowthWrite {
     delta: render_desc::cache::GrowingDelta,
 }
 
+struct ResidentBase {
+    generation: u64,
+    page_size: u32,
+    tables: render_desc::Compiled,
+    growing: render_desc::Growing,
+}
+
+fn overlay_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 fn compile_whole_with_loader_async(
     description: &str,
     loader: &Civ3Loader,
@@ -306,6 +317,7 @@ pub fn worker(
         .name("viewer-art".into())
         .spawn(move || {
             let mut art: Option<(render_desc::Compiled, u64, ArtGrowing)> = None;
+            let mut resident_base: Option<ResidentBase> = None;
             let mut loader_cache: LoaderCache = None;
             let mut announced = false;
             let mut queue = jobs.queue();
@@ -373,72 +385,144 @@ pub fn worker(
                             started.elapsed().as_millis()
                         );
                     } else {
-                        let (compiled, growing, from_cache, pending) = compile_whole_with_loader_async(
-                            &a.description,
-                            loader,
-                            max_page,
-                            civ3_ui::viewer::atlas_cache_dir(),
-                            &stop,
-                        )
-                        .map_err(|e| {
-                            failed = Some(e.render_error());
-                            e.to_string()
-                        })?;
-                        let tables = compiled.without_pixels();
-                        let compiled = Arc::new(compiled);
-                        let accepted = jobs.with_current(a.generation, || {
-                            // Only this thread sets it when uninitialized.
-                            if let Some(assets) = state.assets.get() {
-                                assets.set_with_reserve(
-                                    Arc::clone(&compiled),
-                                    a.generation,
-                                    0,
-                                    a.reserve,
-                                );
-                            } else {
-                                let assets = tile_viewer::Assets::new(Arc::clone(&compiled));
-                                assets.set_with_reserve(Arc::clone(&compiled), a.generation, 0, a.reserve);
-                                let _ = state.assets.set(assets);
-                            }
-                        });
-                        if accepted {
-                            let writer = CacheWriter::global(None);
-                            let (epoch, art_growing) = match (pending, writer) {
-                                (Some(p), Some(w)) => {
-                                    let ag = w.enqueue_whole(
-                                        p.dir,
-                                        p.path,
-                                        p.key_u64,
-                                        p.paths,
-                                        compiled,
-                                        growing,
-                                        ATLAS_CACHE_MAX_FILES,
-                                        "civ3r-viewer",
+                        let gpu_uploaded = state.assets.get().map_or(0, tile_viewer::Assets::uploaded_generation);
+                        let mut overlay_done = false;
+                        if let Some(base) = resident_base.as_ref()
+                            && gpu_uploaded >= base.generation
+                        {
+                            let desc = render_desc::Description::parse(&a.description).map_err(|e| {
+                                failed = Some(e.render_error());
+                                e.to_string()
+                            })?;
+                            if render_desc::page_size(desc.largest_sprite(), max_page) == base.page_size {
+                                let stop_loader = render_desc::StopWhen::new(loader.clone(), &stop);
+                                let mut overlay = desc
+                                    .compile_overlay_from_base(
+                                        &base.tables,
+                                        &base.growing,
+                                        &stop_loader,
+                                        max_page,
+                                        overlay_threads(),
+                                    )
+                                    .map_err(|e| {
+                                        failed = Some(e.render_error());
+                                        e.to_string()
+                                    })?;
+                                if overlay.overlay.base_pages > 0 || overlay.overlay.base_index_pages > 0 {
+                                    overlay.base_generation = base.generation;
+                                    let tables = overlay.compiled.without_pixels();
+                                    let growing = std::mem::replace(
+                                        &mut overlay.growing,
+                                        civ3_ui::cache_writer::empty_growing(loader),
                                     );
-                                    (w.current_epoch(), ag)
-                                }
-                                (_, w) => (
-                                    w.map_or(0, CacheWriter::bump_epoch),
-                                    ArtGrowing::Ready(growing),
-                                ),
-                            };
-                            art = Some((tables, epoch, art_growing));
-                            if !announced {
-                                announced = true;
-                                if let Some(tx) = &initial {
-                                    let assets = state.assets.get().unwrap().clone();
-                                    if tx.send(Ok(assets)).is_err() {
-                                        return Err("viewer stopped before startup".into());
+                                    let overlay_arc = Arc::new(overlay);
+                                    let accepted = jobs.with_current(a.generation, || {
+                                        if let Some(assets) = state.assets.get() {
+                                            assets.set_overlay_with_fallback(
+                                                Arc::clone(&overlay_arc),
+                                                None,
+                                                a.generation,
+                                                0,
+                                                a.reserve,
+                                            );
+                                        }
+                                    });
+                                    if accepted {
+                                        let epoch = CacheWriter::global(None)
+                                            .map_or(0, CacheWriter::bump_epoch);
+                                        art = Some((tables, epoch, ArtGrowing::Ready(growing)));
                                     }
+                                    log::info!(
+                                        "native art {} overlay-prepared in {} ms (base {})",
+                                        a.generation,
+                                        started.elapsed().as_millis(),
+                                        base.generation,
+                                    );
+                                    overlay_done = true;
                                 }
                             }
                         }
-                        log::info!(
-                            "native art {} {} in {} ms",
-                            a.generation,
-                            if from_cache { "loaded from cache" } else { "prepared" },
-                            started.elapsed().as_millis()
-                        );
+                        if !overlay_done {
+                            let (compiled, growing, from_cache, pending) = compile_whole_with_loader_async(
+                                &a.description,
+                                loader,
+                                max_page,
+                                civ3_ui::viewer::atlas_cache_dir(),
+                                &stop,
+                            )
+                            .map_err(|e| {
+                                failed = Some(e.render_error());
+                                e.to_string()
+                            })?;
+                            let tables = compiled.without_pixels();
+                            let page_size = compiled.atlas.page_size;
+                            let compiled = Arc::new(compiled);
+                            let accepted = jobs.with_current(a.generation, || {
+                                // Only this thread sets it when uninitialized.
+                                if let Some(assets) = state.assets.get() {
+                                    assets.set_with_reserve(
+                                        Arc::clone(&compiled),
+                                        a.generation,
+                                        0,
+                                        a.reserve,
+                                    );
+                                } else {
+                                    let assets = tile_viewer::Assets::new(Arc::clone(&compiled));
+                                    assets.set_with_reserve(Arc::clone(&compiled), a.generation, 0, a.reserve);
+                                    let _ = state.assets.set(assets);
+                                }
+                            });
+                            if accepted {
+                                if let Some(base_growing) =
+                                    civ3_ui::cache_writer::clone_base_growing(&tables, &growing, loader)
+                                {
+                                    resident_base = Some(ResidentBase {
+                                        generation: a.generation,
+                                        page_size,
+                                        tables: tables.without_pixels(),
+                                        growing: base_growing,
+                                    });
+                                } else {
+                                    resident_base = None;
+                                }
+                                let writer = CacheWriter::global(None);
+                                let (epoch, art_growing) = match (pending, writer) {
+                                    (Some(p), Some(w)) => {
+                                        let ag = w.enqueue_whole(
+                                            p.dir,
+                                            p.path,
+                                            p.key_u64,
+                                            p.paths,
+                                            compiled,
+                                            growing,
+                                            ATLAS_CACHE_MAX_FILES,
+                                            "civ3r-viewer",
+                                        );
+                                        (w.current_epoch(), ag)
+                                    }
+                                    (_, w) => (
+                                        w.map_or(0, CacheWriter::bump_epoch),
+                                        ArtGrowing::Ready(growing),
+                                    ),
+                                };
+                                art = Some((tables, epoch, art_growing));
+                                if !announced {
+                                    announced = true;
+                                    if let Some(tx) = &initial {
+                                        let assets = state.assets.get().unwrap().clone();
+                                        if tx.send(Ok(assets)).is_err() {
+                                            return Err("viewer stopped before startup".into());
+                                        }
+                                    }
+                                }
+                            }
+                            log::info!(
+                                "native art {} {} in {} ms",
+                                a.generation,
+                                if from_cache { "loaded from cache" } else { "prepared" },
+                                started.elapsed().as_millis()
+                            );
+                        }
                     }
                     Ok(())
                 })();

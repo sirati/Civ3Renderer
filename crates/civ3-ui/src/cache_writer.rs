@@ -17,6 +17,46 @@ use render_desc::{Compiled, Growing, Growth};
 /// Default maximum pending cache write jobs kept in the bounded queue.
 pub const DEFAULT_MAX_PENDING: usize = 8;
 
+/// Background cache compression thread cap so async `.rdcache` / `.rdgrow`
+/// writes never contend with interactive rendering or art compilation.
+pub const CACHE_WRITER_THREADS: usize = 2;
+
+/// Creates an empty placeholder [`Growing`] (0 pages, 0 sprites) so a caller
+/// can extract `CompiledOverlay::growing` before wrapping the overlay in `Arc`
+/// for `tile_viewer::Assets`.
+pub fn empty_growing(loader: &dyn render_desc::ImageLoader) -> Growing {
+    render_desc::Description::parse("grid = { layout = \"orthogonal\", step = [1, 1] }")
+        .expect("empty placeholder description parses")
+        .compile_growing(loader, 64, false)
+        .expect("empty placeholder compiles")
+        .1
+}
+
+/// Snapshots a `pixels = true` base [`Growing`] (preserving exact `shelves`,
+/// `base_sheets`, `base_font_sheets`, `texels`, and `rows`) without copying
+/// any atlas pixel pages, so an immutable resident base survives later
+/// growths on the live `Growing`.
+pub fn clone_base_growing(
+    tables: &Compiled,
+    growing: &Growing,
+    loader: &dyn render_desc::ImageLoader,
+) -> Option<Growing> {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "civ3r-base-grow-{}-{seq}.rdcache",
+        std::process::id()
+    ));
+    let key = 0xB45E_0000_0000_0000u64 ^ seq;
+    let cloned = (|| {
+        render_desc::cache::write_cache_stamped_with_threads(&path, key, &[], tables, growing, 1).ok()?;
+        let (_, g) = render_desc::cache::read_cache_stamped_with_threads(&path, key, loader, 1, |_| true)?;
+        Some(g)
+    })();
+    let _ = std::fs::remove_file(&path);
+    cloned
+}
+
 /// Holds a [`Growing`] either directly on the art thread or temporarily lent to
 /// [`CacheWriter`] while a `.rdcache` file is being serialized off-thread.
 pub enum ArtGrowing {
@@ -331,12 +371,13 @@ fn worker_loop(
                     continue;
                 }
                 if let Some(g) = growing.as_ref() {
-                    if let Err(e) = render_desc::cache::write_cache_stamped(
+                    if let Err(e) = render_desc::cache::write_cache_stamped_with_threads(
                         &path,
                         key_u64,
                         &stamps,
                         &compiled,
                         g,
+                        CACHE_WRITER_THREADS,
                     ) {
                         log::warn!("{label}: writing atlas cache {}: {e}", path.display());
                     } else {
@@ -354,12 +395,13 @@ fn worker_loop(
                 if aborted.load(Ordering::Acquire) || epoch < whole_epoch.load(Ordering::Acquire) {
                     continue;
                 }
-                if let Err(e) = render_desc::cache::write_growth_cache(
+                if let Err(e) = render_desc::cache::write_growth_cache_with_threads(
                     &path,
                     key_u64,
                     &stamps,
                     &growth,
                     &delta,
+                    CACHE_WRITER_THREADS,
                 ) {
                     log::warn!("{label}: writing growth cache {}: {e}", path.display());
                 } else {
@@ -367,8 +409,10 @@ fn worker_loop(
                 }
             }
         }
-        if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
-            disconnected = true;
+        match rx.try_recv() {
+            Ok(next) => queue.push_back(next),
+            Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 }

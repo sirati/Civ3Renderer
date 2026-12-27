@@ -447,7 +447,6 @@ mod tests {
         assert_eq!(keyboard_filter(KEYS, 0, |_| (None, Some(1))), KEYS);
     }
 
-    use super::*;
     use std::collections::VecDeque;
 
     #[derive(Default)]

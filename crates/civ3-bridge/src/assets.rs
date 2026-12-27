@@ -158,10 +158,13 @@ pub fn compile_growing_with_loader_async(
                 civ3_ui::viewer::validate_file_stamps,
             )
         } else {
-            render_desc::cache::read_cache_metadata_stamped(
+            // Single-threaded guest metadata fallback avoids spawning 16 worker
+            // threads that contend on 32-bit Wine's `PrivateHeap` spinlock.
+            render_desc::cache::read_cache_metadata_stamped_with_threads(
                 cache_path,
                 key_u64,
                 &stop_loader,
+                1,
                 civ3_ui::viewer::validate_file_stamps,
             )
         };
@@ -174,7 +177,11 @@ pub fn compile_growing_with_loader_async(
     }
 
     let desc = Description::parse(text)?;
-    let (compiled, growing) = desc.compile_growing_parallel(&stop_loader, max_page, pixels)?;
+    let (compiled, growing) = if pixels {
+        desc.compile_growing_parallel(&stop_loader, max_page, true)?
+    } else {
+        desc.compile_growing_with_threads(&stop_loader, max_page, false, 1)?
+    };
     let pending = if pixels && !stop() {
         cache_target.and_then(|(dir, path, key_u64)| {
             civ3_assets::loader::collect_description_files(&desc, &loader.files).map(|paths| {
@@ -204,12 +211,13 @@ pub fn compile_growing_with_cache(
         compile_growing_with_loader_async(text, &loader, pixels, max_page, cache_dir, stop)?;
     if let Some(pending) = pending {
         let stamps = civ3_ui::viewer::collect_file_stamps(&pending.paths);
-        if let Err(e) = render_desc::cache::write_cache_stamped(
+        if let Err(e) = render_desc::cache::write_cache_stamped_with_threads(
             &pending.path,
             pending.key_u64,
             &stamps,
             &compiled,
             &growing,
+            civ3_ui::cache_writer::CACHE_WRITER_THREADS,
         ) {
             log::warn!("writing atlas cache {}: {e}", pending.path.display());
         } else {
@@ -282,10 +290,11 @@ pub fn grow_cached_with_loader_async(
                 civ3_ui::viewer::validate_file_stamps,
             )
         } else {
-            render_desc::cache::read_growth_cache_metadata(
+            render_desc::cache::read_growth_cache_metadata_with_threads(
                 cache_path,
                 key_u64,
                 &stop_loader,
+                1,
                 civ3_ui::viewer::validate_file_stamps,
             )
         };
@@ -314,8 +323,10 @@ pub fn grow_cached_with_loader_async(
                 return Ok((growth, false, pending));
             }
         }
+        let growth = growing.grow_addition_parallel(compiled, parsed, &stop_loader)?;
+        return Ok((growth, false, None));
     }
-    let growth = growing.grow_addition_parallel(compiled, parsed, &stop_loader)?;
+    let growth = growing.grow_addition_with_threads(compiled, parsed, &stop_loader, 1)?;
     Ok((growth, false, None))
 }
 
@@ -342,12 +353,13 @@ pub fn grow_cached_with_dir(
     )?;
     if let Some(pending) = pending {
         let stamps = civ3_ui::viewer::collect_file_stamps(&pending.paths);
-        if let Err(e) = render_desc::cache::write_growth_cache(
+        if let Err(e) = render_desc::cache::write_growth_cache_with_threads(
             &pending.path,
             pending.key_u64,
             &stamps,
             &growth,
             &pending.delta,
+            civ3_ui::cache_writer::CACHE_WRITER_THREADS,
         ) {
             log::warn!("writing growth cache {}: {e}", pending.path.display());
         } else {

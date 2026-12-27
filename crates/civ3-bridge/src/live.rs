@@ -313,15 +313,15 @@ struct Compiler {
     /// Reuse resolved roots and listings until scenario search paths change.
     files: handoff::Latest<(ArtFolders, civ3_assets::GameFiles)>,
     name: String,
-    text: String,
+    /// Parsed static base description (`civ3.toml`, cursors, rings, prefs,
+    /// targeting, unit HUD, outline faces), cloned and encoded via `#!rd-fast-v2`
+    /// so `whole_text` never formats or re-parses multi-MB TOML.
+    base_desc: render_desc::Description,
     /// An explicit environment override, parsed once. Some(None) disables
     /// rings; None leaves the decision to accepted settings.
     ring_override: Option<Option<crate::rings::Rings>>,
     /// The largest atlas page the renderer takes (`assets::compile_as`).
     max_page: u32,
-    /// The largest sprite the art may grow by: a picture of the game's
-    /// whole screen (the pages are made for it from the start).
-    largest: u32,
 }
 
 impl Compiler {
@@ -334,10 +334,28 @@ impl Compiler {
         files
     }
 
-    /// The whole description: everything the game showed so far (also
-    /// what a renderer compiling its own copy needs: the art roots).
+    /// The whole description encoded in compact `#!rd-fast-v2` wire format:
+    /// everything the game showed so far without formatting or re-parsing TOML.
     fn whole_text(&self, units: &units::Needed, fonts: &mut text::Fonts, screen: &menu::screen::ScreenArt, districts: &crate::district_art::DistrictArt) -> String {
-        format!("largest = {}\n{}{}{}{}{}", self.largest, self.text, units.description(), fonts.description(), ui_screen::description(screen), districts.description())
+        let mut desc = self.base_desc.clone();
+        fonts.whole_into(&mut desc);
+        let mut add = render_desc::Addition::default();
+        if !units.is_empty() {
+            units.addition_into(&mut add);
+        }
+        if !screen.is_empty() {
+            ui_screen::addition_into(screen, &mut add);
+        }
+        if !districts.is_empty() {
+            districts.addition_into(&mut add);
+        }
+        desc.images.extend(add.images);
+        desc.sheets.extend(add.sheets);
+        desc.font_sheets.extend(add.font_sheets);
+        desc.sets.extend(add.sets);
+        desc.fonts.extend(add.fonts);
+        desc.palettes.extend(add.palettes);
+        desc.encode_fast()
     }
 
     /// What a renderer compiling its own copy of the art needs: `text` (a
@@ -461,7 +479,17 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
     // Keep atlas pages at the default 2048x2048 ceiling instead of inflating
     // every page to the host desktop width (e.g. 3328 -> 2.64x larger pages).
     let largest = 0;
-    let compiler = Compiler { install, files: handoff::Latest::new(), name, text, ring_override, max_page, largest };
+    // Parse the static base description (including unit HUD and outline faces)
+    // once at startup so every subsequent `whole_text` serializes directly via
+    // `#!rd-fast-v2` with zero TOML formatting/parsing overhead.
+    text += &units::Needed::default().description();
+    let static_toml = format!("largest = {largest}\n{text}");
+    let mut base_desc = render_desc::Description::parse(&static_toml)
+        .map_err(|e| LiveError::Desc(name.clone(), e.to_string()))?;
+    for &(face, file) in &text::OUTLINE_FACES {
+        base_desc.fonts.insert(face.to_owned(), render_desc::FontDesc { source: file.to_owned(), index: 0 });
+    }
+    let compiler = Compiler { install, files: handoff::Latest::new(), name, base_desc, ring_override, max_page };
     let folders = ArtFolders::of(&game);
     // Playing in the viewer's own views while a menu is open
     // (`crate::modal`, `CIV3R_MODAL_INPUT=off`: not).
@@ -545,13 +573,59 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
     hook_game_window(crate::game_window::hidden());
     let first = compiler.whole_text(&units::Needed::default(), &mut text::Fonts::default(), &Default::default(), &Default::default());
     let wire = compiler.wire(&folders, &first, false);
-    // Announce to remote renderers BEFORE local tables-only compilation so
-    // both sides compile (or load from the binary atlas cache) concurrently.
+    // Announce to remote renderers BEFORE local compilation so native starts
+    // immediately. When `civ3r-native` advertises `LIMIT_TAKE_TABLES`, receive
+    // its compact encoded table blob directly instead of duplicating a 32-bit
+    // FEX compile.
     let initial_generation = presenter.prepare_assets(&wire);
     let started = std::time::Instant::now();
-    let (compiled, growing) = assets::compile_growing_cached(&first, compiler.files(&folders), pixels, compiler.max_page, &|| false)
-        .map_err(|e| LiveError::Desc(compiler.name.clone(), e.to_string()))?;
-    log::info!("live renderer: {} in {} ms ({folders:?})", art_summary(&compiled, pixels), started.elapsed().as_millis());
+    let mut received_from_native: Option<(Compiled, render_desc::Growing)> = None;
+    if presenter.provides_tables() {
+        let loader = civ3_assets::loader::Civ3Loader::new(compiler.files(&folders));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            presenter.forward_log();
+            if let Some(t) = presenter.take_tables() {
+                if t.generation < initial_generation {
+                    continue;
+                }
+                if t.generation == initial_generation && t.kind == civ3r_native::TAKE_TABLES_WHOLE {
+                    match render_desc::cache::decode_compiled_tables(&t.bytes, &loader) {
+                        Ok(pair) => {
+                            received_from_native = Some(pair);
+                            break;
+                        }
+                        Err(e) => {
+                            log::warn!("live renderer: decoding native startup tables failed ({e}); falling back to local compile");
+                            break;
+                        }
+                    }
+                } else {
+                    log::warn!("live renderer: native startup art {} returned kind {}; falling back to local compile", t.generation, t.kind);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if received_from_native.is_none() {
+            log::warn!("live renderer: timed out or failed receiving native startup tables; falling back to local single-threaded compile");
+        }
+    }
+    let (compiled, growing, from_native) = match received_from_native {
+        Some((c, g)) => (c, g, true),
+        None => {
+            let (c, g) = assets::compile_growing_cached(&first, compiler.files(&folders), pixels, compiler.max_page, &|| false)
+                .map_err(|e| LiveError::Desc(compiler.name.clone(), e.to_string()))?;
+            (c, g, false)
+        }
+    };
+    log::info!(
+        "live renderer: {} {} in {} ms ({folders:?})",
+        art_summary(&compiled, pixels),
+        if from_native { "(via CALL_TAKE_TABLES)" } else { "(compiled)" },
+        started.elapsed().as_millis()
+    );
+    let initial_page_size = compiled.atlas.page_size;
     let compiled = Arc::new(compiled);
     log::info!("renderer {}", presenter.describe());
     presenter.adopt_assets(&compiled, initial_generation);
@@ -563,7 +637,29 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
         Err(arc) => arc.without_pixels(),
     };
     let compiled = compiled_tables;
-    let art_thread = ArtThread::start(Some((initial_generation, art_tables, growing))).map_err(LiveError::Install)?;
+    let initial_base = if pixels {
+        let loader = civ3_assets::loader::Civ3Loader::new(compiler.files(&folders));
+        civ3_ui::cache_writer::clone_base_growing(&art_tables, &growing, &loader).map(|base_growing| {
+            crate::art::ResidentBase {
+                generation: initial_generation,
+                page_size: initial_page_size,
+                tables: art_tables.without_pixels(),
+                growing: base_growing,
+            }
+        })
+    } else {
+        None
+    };
+    let art_thread = if from_native {
+        ArtThread::start(None).map_err(LiveError::Install)?
+    } else {
+        ArtThread::start_with_overlay(
+            Some((initial_generation, art_tables, growing)),
+            initial_base,
+            presenter.in_process_assets(),
+        )
+        .map_err(LiveError::Install)?
+    };
     let timing = crate::art_schedule::Timing::GROWING;
     // The game quitting closes the viewer before it frees its world.
     crate::session_end::install(game);
@@ -851,6 +947,17 @@ fn publish(
     // `TILE_VIEWER_PROFILE=1`), logged every 5 s.
     let mut profile = (tile_viewer::profile::env_on("CIV3R_PROFILE") || tile_viewer::profile::env_on("TILE_VIEWER_PROFILE"))
         .then(|| tile_viewer::profile::Profile::new("publisher", Duration::from_secs(5)));
+    // Jobs sent to `civ3r-native` whose compact encoded tables arrive back via
+    // `CALL_TAKE_TABLES` (skipping duplicate 32-bit guest compilation).
+    struct NativeArtJob {
+        token: Option<u64>,
+        reason: String,
+        wanted: std::time::Instant,
+        stop: Option<crate::art::ArtStop>,
+    }
+    let mut native_jobs: std::collections::BTreeMap<u64, NativeArtJob> = std::collections::BTreeMap::new();
+    let mut native_loader: Option<(ArtFolders, civ3_assets::loader::Civ3Loader)> = None;
+    let use_native_tables = presenter.provides_tables();
     // How many controls had looks last (for the log).
     let mut last_looks = (0, 0, 0, 0);
     // The longest pause before the next round (the bell, `presenter::WAKE`,
@@ -899,6 +1006,9 @@ fn publish(
         }
         // (Sooner when a stage of the previewed scenario is ready.)
         // (Not longer than the host's status may go unsent.)
+        if !native_jobs.is_empty() {
+            wait = wait.min(Duration::from_millis(2));
+        }
         previews.wait(std::mem::replace(&mut wait, POLL).min(HOST_EVERY));
         round_began = Some(std::time::Instant::now());
         // Once the game quits, nothing more of it is read: the viewer is
@@ -966,8 +1076,79 @@ fn publish(
             remembered_at = std::time::Instant::now();
             remembered.note(REMEMBERED_HEADER, &format!("{}{}", rendered_screen.to_lines(), fonts.rendered_lines()));
         }
-        // Art built: from now on the scenes use it.
+        // Art built: from now on the scenes use it (either from the local art
+        // thread or decoded from `civ3r-native` via `CALL_TAKE_TABLES`).
+        let mut completed_art: Vec<crate::art::ArtDone> = Vec::new();
         while let Some(done) = art_thread.try_done() {
+            completed_art.push(done);
+        }
+        if use_native_tables {
+            while let Some(t) = presenter.take_tables() {
+                let decode_started = std::time::Instant::now();
+                if t.kind == civ3r_native::TAKE_TABLES_WHOLE {
+                    // A newer whole supersedes any older pending native jobs.
+                    let stale: Vec<u64> = native_jobs.range(..t.generation).map(|(&g, _)| g).collect();
+                    let now = std::time::Instant::now();
+                    for g in stale {
+                        whole_folders.remove(&g);
+                        if let Some(old) = native_jobs.remove(&g)
+                            && let Some(token) = old.token
+                        {
+                            schedule.done(now, token);
+                            previews.art_done(token);
+                        }
+                    }
+                }
+                let meta = native_jobs.remove(&t.generation);
+                let (token, reason, wanted, stop) = match meta {
+                    Some(m) => (m.token, m.reason, m.wanted, m.stop),
+                    None => (None, "native tables".into(), decode_started, None),
+                };
+                if native_loader.as_ref().is_none_or(|(f, _)| *f != folders) {
+                    native_loader = Some((folders.clone(), civ3_assets::loader::Civ3Loader::new(compiler.files(&folders))));
+                }
+                let loader = &native_loader.as_ref().expect("populated above").1;
+                let (built, pages, sprites) = match t.kind {
+                    civ3r_native::TAKE_TABLES_WHOLE => match render_desc::cache::decode_compiled_tables(&t.bytes, loader) {
+                        Ok((c, g)) => {
+                            let pages = g.pages();
+                            let sprites = c.atlas.sprites.len();
+                            (Ok(Built::Whole(Arc::new(c))), pages, sprites)
+                        }
+                        Err(e) => (Err(format!("decoding native whole tables {}: {e}", t.generation)), (0, 0), 0),
+                    },
+                    civ3r_native::TAKE_TABLES_GROWTH => match render_desc::cache::decode_growth_tables(&t.bytes, loader) {
+                        Ok((g, _delta)) => {
+                            let pages = (g.atlas.pages, g.atlas.index_pages);
+                            let sprites = compiled.atlas.sprites.len() + g.atlas.sprites.len();
+                            (Ok(Built::Growth(Arc::new(g))), pages, sprites)
+                        }
+                        Err(e) => (Err(format!("decoding native growth tables {}: {e}", t.generation)), (0, 0), 0),
+                    },
+                    _ => {
+                        let stopped = presenter.assets_superseded(t.generation)
+                            || stop.as_ref().is_some_and(crate::art::ArtStop::superseded);
+                        let msg = if stopped {
+                            crate::assets::STOPPED.to_owned()
+                        } else {
+                            format!("native art {} failed", t.generation)
+                        };
+                        (Err(msg), (0, 0), 0)
+                    }
+                };
+                completed_art.push(crate::art::ArtDone {
+                    generation: t.generation,
+                    token,
+                    built,
+                    took: decode_started.elapsed(),
+                    reason,
+                    wanted,
+                    pages,
+                    sprites,
+                });
+            }
+        }
+        for done in completed_art {
             let now = std::time::Instant::now();
             let built_folders = whole_folders.remove(&done.generation);
             match done.built {
@@ -997,6 +1178,44 @@ fn publish(
                     }
                     // The viewer has the pixels; this side needs the rest only.
                     compiled = c.without_pixels();
+                    art_generation += 1;
+                    map_art_generation += 1;
+                    mapper = Mapper::new(&compiled);
+                    menus = menus_of(&compiled);
+                    for (_, _, token) in pending_growths.drain(..) {
+                        if let Some(token) = token {
+                            schedule.done(now, token);
+                            previews.art_done(token);
+                        }
+                    }
+                    if let Some(token) = done.token {
+                        schedule.done(now, token);
+                        previews.art_done(token);
+                    }
+                }
+                Ok(Built::Overlay(ov)) => {
+                    log::info!(
+                        "art: overlay description built in {} ms for {} (base {}): {} sprites; {} ms after it was first wanted",
+                        done.took.as_millis(),
+                        done.reason,
+                        ov.base_generation,
+                        ov.compiled.sprite_names.len(),
+                        now.duration_since(done.wanted).as_millis()
+                    );
+                    if whole_fallback.as_ref().is_some_and(|(g, _)| *g == done.generation) {
+                        whole_fallback = None;
+                    }
+                    if !presenter.adopt_overlay(&ov, done.generation) {
+                        if let Some(token) = done.token {
+                            schedule.done(now, token);
+                        }
+                        new_art = true;
+                        continue;
+                    }
+                    if let Some(folders) = built_folders {
+                        compiled_folders = folders;
+                    }
+                    compiled = ov.compiled.without_pixels();
                     art_generation += 1;
                     map_art_generation += 1;
                     mapper = Mapper::new(&compiled);
@@ -1065,7 +1284,7 @@ fn publish(
                     }
                 }
             }
-            if pixels {
+            if pixels || done.pages != (0, 0) {
                 let page = crate::presenter::atlas_page_area(&compiled);
                 atlas_used = done.pages.0 as u64 * 4 * page + done.pages.1 as u64 * page;
             }
@@ -1304,7 +1523,7 @@ fn publish(
                 let own_art = use_preview_art && compiled_folders == ArtFolders { scenario, search, mod_dir: folders.mod_dir.clone() };
                 let ready = own_art && p.art_ready(&compiled, &fonts);
                 let asking = !use_preview_art || p.needed.as_ref().is_some_and(|n| !have.covers(n));
-                let building = whole_wanted || schedule.pending() || schedule.running() || !pending_growths.is_empty() || !art_thread.idle();
+                let building = whole_wanted || schedule.pending() || schedule.running() || !pending_growths.is_empty() || !art_thread.idle() || !native_jobs.is_empty();
                 let loading = crate::preview::loading(ready, p.needed.is_none(), asking, building);
                 PreviewShown { loading, ..PreviewShown::of(p, p.drawn(use_preview_art, &compiled, &fonts), ready, use_preview_art) }
             })),
@@ -1405,7 +1624,7 @@ fn publish(
         // (For the first run, next round: the title's Preferences row, and
         // whether the title is up with nothing loading or over it.)
         if prefs.first_run_pending() {
-            let building = whole_wanted || schedule.pending() || schedule.running() || !pending_growths.is_empty() || !art_thread.idle();
+            let building = whole_wanted || schedule.pending() || schedule.running() || !pending_growths.is_empty() || !art_thread.idle() || !native_jobs.is_empty();
             first_run_round.target = native_title.and_then(|_| crate::setup_controls::preferences(&controls));
             first_run_round.ready = input.viewport != (0, 0) && !building && modal.is_none() && !prefs.is_open() && !directplay.is_open();
         }
@@ -2004,7 +2223,7 @@ fn publish(
         // Visible art described before that has not arrived although
         // nothing is being built (an addition that failed or was given
         // up): asked for again at once, a few times.
-        if !whole_wanted && !schedule.screen_pending() && !schedule.running() && art_thread.idle() && pending_growths.is_empty() {
+        if !whole_wanted && !schedule.screen_pending() && !schedule.running() && art_thread.idle() && native_jobs.is_empty() && pending_growths.is_empty() {
             let missing = ui_screen::unready_art(mandatory.clone().filter(|i| !absent_art.covers(i)), &compiled);
             let again = art_retry.due(&missing, std::time::Instant::now());
             if !again.is_empty() {
@@ -2161,7 +2380,9 @@ fn publish(
                         }
                     }
                     let stop = matches!(work, Work::Whole(_)).then(|| crate::art::ArtStop { started: folders_changed.load(std::sync::atomic::Ordering::Acquire), now: folders_changed.clone() });
-                    if !art_thread.send(crate::art::ArtJob { stop, context: art_context.clone(), ..compiler.job(&folders, work, pixels, generation, base_generation, Some(token), reason, wanted) }) {
+                    if use_native_tables {
+                        native_jobs.insert(generation, NativeArtJob { token: Some(token), reason, wanted, stop });
+                    } else if !art_thread.send(crate::art::ArtJob { stop, context: art_context.clone(), ..compiler.job(&folders, work, pixels, generation, base_generation, Some(token), reason, wanted) }) {
                         whole_folders.remove(&generation);
                         if !append {
                             if presenter.recover_failed_whole(generation) {
@@ -2189,7 +2410,7 @@ fn publish(
         // wanted now goes first). Allow up to 2 growths ahead of GPU upload
         // (`pending_growths.len() <= 2`) for CPU/GPU pipelining and coalescing.
         let mut preload_dispatched = false;
-        if preload_allowed && preload_ready && art_thread.idle() && pending_growths.len() <= 2 && !schedule.pending() && !whole_wanted {
+        if preload_allowed && preload_ready && art_thread.idle() && native_jobs.len() <= 1 && pending_growths.len() <= 2 && !schedule.pending() && !whole_wanted {
             let have_ref = &have;
             let wanted = |item: &crate::preload::Item| match item {
                 crate::preload::Item::Unit(f, colors) => have_ref.files.get(&f.path).is_some_and(|(_, c)| colors.is_subset(c)) && !have_ref.stills.contains_key(&f.path),
@@ -2219,13 +2440,23 @@ fn publish(
                 if let Some(text) = addition(&have, &mut described_units, &screen_art, &mut described_screen, &district_art, &mut described_districts, &mut fonts) {
                     let base_generation = Some(presenter.latest_whole());
                     let generation = presenter.prepare_assets(&scene::wire::Assets { context: format!("preload ({tier})"), ..compiler.wire(&folders, &text, true) });
-                    let job = compiler.job(&folders, Work::Addition(text), pixels, generation, base_generation, None, format!("preload ({tier})"), now);
-                    if art_thread.send(crate::art::ArtJob { context: job.reason.clone(), ..job }) {
+                    if use_native_tables {
+                        native_jobs.insert(generation, NativeArtJob {
+                            token: None,
+                            reason: format!("preload ({tier})"),
+                            wanted: now,
+                            stop: None,
+                        });
                         preload_dispatched = true;
                     } else {
-                        presenter.fail_growth(generation);
-                        log::error!("the art thread is gone");
-                        render_errors::report(render_errors::Kind::ArtHandOver, "the art thread is gone", format_args!("art {generation}"));
+                        let job = compiler.job(&folders, Work::Addition(text), pixels, generation, base_generation, None, format!("preload ({tier})"), now);
+                        if art_thread.send(crate::art::ArtJob { context: job.reason.clone(), ..job }) {
+                            preload_dispatched = true;
+                        } else {
+                            presenter.fail_growth(generation);
+                            log::error!("the art thread is gone");
+                            render_errors::report(render_errors::Kind::ArtHandOver, "the art thread is gone", format_args!("art {generation}"));
+                        }
                     }
                 }
             }

@@ -13,5 +13,5 @@ log.workspace = true
 symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "pcm", "mp3", "adpcm"] }
 cpal = { version = "=0.18.2", default-features = false }
 rubato = { version = "=5.1.0", default-features = false }
-handoff = { git = "https://github.com/sirati/tilerenderer.git", rev = "6c27ad0f750c45127dd50e806b6f604fab5bb131" }
+handoff = { git = "https://github.com/sirati/tilerenderer.git", rev = "e20a05ab4e41d72033327915162a2f5c563fa18c" }
 tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"] }

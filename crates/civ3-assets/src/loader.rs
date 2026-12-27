@@ -176,6 +176,9 @@ struct LoaderCaches {
     /// Shared file-dimension cache keyed by `(resolved_path, len, mtime)` so
     /// repeated `sizes()` calls do zero disk file reads.
     dims_cache: RwLock<HashMap<PathBuf, (FileStamp, (u32, u32, usize))>>,
+    /// Cached raw outline font bytes (e.g. `LSANS.TTF`) so repeated table
+    /// decodes and base snapshots avoid re-reading font files from disk.
+    font_cache: RwLock<HashMap<String, Arc<Vec<u8>>>>,
     lru_tick: AtomicU64,
 }
 
@@ -194,6 +197,7 @@ impl Civ3Loader {
                 pcx_stripes: Box::new(std::array::from_fn(|_| RwLock::new(()))),
                 palette_cache: RwLock::new(HashMap::new()),
                 dims_cache: RwLock::new(HashMap::new()),
+                font_cache: RwLock::new(HashMap::new()),
                 lru_tick: AtomicU64::new(1),
             }),
         }
@@ -635,6 +639,13 @@ pub fn font_sheet_of(files: &GameFiles, spec: &str) -> Result<RgbaImage, String>
     Ok(sheet)
 }
 
+/// The stacked `(dark, light)` dual-mask sheet image of a `font-dual:` source
+/// (`<face>/<height>[/<weight>/<italic>]`).
+pub fn font_dual_sheet_of(files: &GameFiles, spec: &str) -> Result<RgbaImage, String> {
+    let style = font_dual_spec(spec)?;
+    crate::fonts::load_dual_sheet(files, &style)
+}
+
 /// Glyph coverage `image` (per colour channel, see `gdi_text::paint`) of
 /// text in `color` blended onto `key` as the game's 15-bit canvases keep it,
 /// opaque where that differs from `key`: what a canvas cleared to its colour
@@ -736,6 +747,19 @@ fn font_spec(spec: &str) -> Result<(crate::fonts::FontStyle, [u8; 3], Option<[u8
     Ok((crate::fonts::FontStyle { face: face.to_owned(), height, weight, italic }, rgb_of(color)?, backdrop))
 }
 
+fn font_dual_spec(spec: &str) -> Result<crate::fonts::FontStyle, String> {
+    let err = || format!("font-dual source {spec:?}: expected <face>/<height>[/<weight>/<italic>]");
+    let mut parts = spec.split('/');
+    let face = parts.next().ok_or_else(err)?;
+    let height: i32 = parts.next().ok_or_else(err)?.parse().map_err(|_| err())?;
+    let weight: i32 = parts.next().map_or(Ok(0), |w| w.parse().map_err(|_| err()))?;
+    let italic = parts.next().is_some_and(|i| i == "1");
+    if parts.next().is_some() {
+        return Err(err());
+    }
+    Ok(crate::fonts::FontStyle { face: face.to_owned(), height, weight, italic })
+}
+
 impl ImageLoader for Civ3Loader {
     /// From the files' headers (FLC: and their chunks'), and font sheets'
     /// metrics: no pixels are made.
@@ -746,6 +770,10 @@ impl ImageLoader for Civ3Loader {
                 Some(n) => vec![(crate::rotate::frame_side(size), crate::rotate::frame_side(size)); n as usize],
                 None => vec![(size, size)],
             });
+        }
+        if let Some(spec) = source.strip_prefix("font-dual:") {
+            let metrics = crate::fonts::load_metrics(&self.files, &font_dual_spec(spec)?)?;
+            return Ok(vec![(metrics.sheet_size.0, metrics.sheet_size.1.saturating_mul(2))]);
         }
         if let Some(spec) = source.strip_prefix("font-sheet:") {
             let metrics = crate::fonts::load_metrics(&self.files, &font_spec(spec)?.0)?;
@@ -789,8 +817,14 @@ impl ImageLoader for Civ3Loader {
     /// game installs its LSANS.TTF from its own folder, next to the
     /// expansions').
     fn font(&self, source: &str) -> Result<Vec<u8>, String> {
+        if let Some(cached) = self.caches.font_cache.read().unwrap_or_else(|e| e.into_inner()).get(source) {
+            return Ok((**cached).clone());
+        }
         let path = self.files.resolve(source).or_else(|_| self.files.resolve(&format!("../{source}"))).map_err(|e| e.to_string())?;
-        crate::files::read_file(&path).map_err(|e| format!("{}: {e}", path.display()))
+        let bytes = crate::files::read_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let arc = Arc::new(bytes.clone());
+        self.caches.font_cache.write().unwrap_or_else(|e| e.into_inner()).insert(source.to_owned(), arc);
+        Ok(bytes)
     }
 
     /// The files `source` and the files its options name (palettes, masks)
@@ -798,7 +832,7 @@ impl ImageLoader for Civ3Loader {
     /// instead of the game's).
     fn identity(&self, source: &str, options: &toml::Table) -> String {
         let resolved = |rel: &str| self.files.resolve(rel).map_or_else(|_| rel.to_owned(), |p| p.to_string_lossy().into_owned());
-        let mut out = if source.starts_with("font:") || source.starts_with("font-sheet:") { source.to_owned() } else { resolved(source) };
+        let mut out = if source.starts_with("font:") || source.starts_with("font-sheet:") || source.starts_with("font-dual:") { source.to_owned() } else { resolved(source) };
         for key in ["palette", "palette2", "alpha_image"] {
             if let Some(path) = options.get(key).and_then(|v| v.as_str()) {
                 out.push('|');
@@ -834,7 +868,7 @@ impl ImageLoader for Civ3Loader {
         // (Alpha per pixel from a mask is no palette's. Replaced indices are
         // other indices than the file's, which the sprites of this source
         // share whatever their options: the colour image then, of its own.)
-        if source.starts_with("font:") || source.starts_with("font-sheet:") || options.contains_key("alpha_image") || options.contains_key("index_changes") || !(lower.ends_with(".pcx") || is_flc) {
+        if source.starts_with("font:") || source.starts_with("font-sheet:") || source.starts_with("font-dual:") || options.contains_key("alpha_image") || options.contains_key("index_changes") || !(lower.ends_with(".pcx") || is_flc) {
             return Ok(None);
         }
         let alpha = alpha_table(options)?;
@@ -924,7 +958,7 @@ impl ImageLoader for Civ3Loader {
     fn indexed_palettes(&self, source: &str, options: &toml::Table) -> Result<Option<Vec<Vec<[u8; 4]>>>, String> {
         let lower = source.to_lowercase();
         let is_flc = lower.ends_with(".flc") || lower.ends_with(".fli");
-        if source.starts_with("font:") || source.starts_with("font-sheet:") || options.contains_key("alpha_image") || options.contains_key("index_changes") || !(lower.ends_with(".pcx") || is_flc) {
+        if source.starts_with("font:") || source.starts_with("font-sheet:") || source.starts_with("font-dual:") || options.contains_key("alpha_image") || options.contains_key("index_changes") || !(lower.ends_with(".pcx") || is_flc) {
             return Ok(None);
         }
         let alpha = alpha_table(options)?;
@@ -998,6 +1032,9 @@ impl ImageLoader for Civ3Loader {
                 Some(n) => crate::rotate::turned(&cursor, n),
                 None => vec![cursor],
             });
+        }
+        if let Some(spec) = source.strip_prefix("font-dual:") {
+            return Ok(vec![font_dual_sheet_of(&self.files, spec)?]);
         }
         if let Some(spec) = source.strip_prefix("font-sheet:") {
             return Ok(vec![font_sheet_of(&self.files, spec)?]);
@@ -1166,6 +1203,17 @@ fn collect_image_files(
             resolved.insert(path);
         }
     };
+    if let Some(spec) = img.source.strip_prefix("font-dual:") {
+        let Ok(style) = font_dual_spec(spec) else {
+            return false;
+        };
+        let Some(sheet_files) = crate::fonts::font_sheet_files(&style) else {
+            // Native GDI fonts depend on OS rendering rather than sheet files.
+            return false;
+        };
+        resolved.extend(sheet_files);
+        return true;
+    }
     if let Some(spec) = img.source.strip_prefix("font-sheet:").or_else(|| img.source.strip_prefix("font:")) {
         let Ok((style, _, _)) = font_spec(spec) else {
             return false;

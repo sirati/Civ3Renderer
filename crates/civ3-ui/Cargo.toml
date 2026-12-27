@@ -16,11 +16,11 @@ workspace = true
 
 [dependencies.glass]
 git = "https://github.com/sirati/glass-shader-rs.git"
-rev = "231f5a4b3c3484664ec9845a08c1941306da6ca0"
+rev = "dfb7f24d323028ef248e547f3dc724770a5f42fc"
 
 [dependencies.marker]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.tile-render]
 workspace = true
@@ -33,30 +33,30 @@ path = "../jgl"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.viewer-settings]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.menu]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.log]
 workspace = true
 
 [dependencies.tile-game]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "3e110ae00911e1b889f33b2c4ccebb65267660b3"
+rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
 
 [dev-dependencies]
 toml = "0.9"

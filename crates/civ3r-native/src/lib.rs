@@ -135,6 +135,35 @@ pub const CALL_STEAM: u32 = 10;
 /// [`Limits::_pad`] advertises that [`CALL_STEAM`] exists.
 pub const LIMIT_STEAM: u32 = 32;
 
+/// Call 11. Takes the next compact zero-pixel compiled/growth table blob
+/// (`render_desc::cache::{encode_compiled_tables, encode_growth_tables}`)
+/// produced by the native art thread so the 32-bit guest skips duplicate
+/// compilation.
+pub const CALL_TAKE_TABLES: u32 = 11;
+/// [`Limits::_pad`] advertises that [`CALL_TAKE_TABLES`] exists.
+pub const LIMIT_TAKE_TABLES: u32 = 64;
+
+/// [`TakeTables::kind`] values.
+pub const TAKE_TABLES_NONE: u32 = 0;
+pub const TAKE_TABLES_WHOLE: u32 = 1;
+pub const TAKE_TABLES_GROWTH: u32 = 2;
+pub const TAKE_TABLES_FAILED: u32 = 3;
+
+/// Call 11. Reads the next ready encoded table blob into `out`.
+/// `STATUS_BUFFER_TOO_SMALL` sets `len` to the required byte count without
+/// consuming the entry. `kind == TAKE_TABLES_NONE` (`0`) when none is ready;
+/// `kind == TAKE_TABLES_FAILED` (`3`) reports a failed or superseded
+/// generation with `len == 0`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct TakeTables {
+    pub generation_lo: u32,
+    pub generation_hi: u32,
+    pub kind: u32,
+    pub len: u32,
+    pub out: Buffer32,
+}
+
 /// Call 9 / Call 10. Sends one encoded request buffer and receives one encoded
 /// response buffer (`STATUS_BUFFER_TOO_SMALL` sets `resp_len` to required size).
 #[repr(C)]
@@ -170,6 +199,94 @@ mod unix_side {
 
     const ATLAS_CACHE_MAX_FILES: usize = 8;
     const MAX_STEAM_RESP_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_TABLE_QUEUE_ENTRIES: usize = 32;
+
+    #[derive(Clone)]
+    struct TableEntry {
+        generation: u64,
+        kind: u32,
+        bytes: Arc<Vec<u8>>,
+    }
+
+    /// Bounded lock-free queue of compact encoded table blobs handed from the
+    /// native art thread to the 32-bit guest via [`CALL_TAKE_TABLES`].
+    /// A newer whole generation prunes all older entries so superseded tables
+    /// are dropped cleanly.
+    struct TableQueue(Latest<std::collections::VecDeque<TableEntry>>);
+
+    impl TableQueue {
+        const fn new() -> Self {
+            Self(Latest::new())
+        }
+
+        fn push(&self, generation: u64, kind: u32, bytes: Vec<u8>) {
+            let entry = TableEntry { generation, kind, bytes: Arc::new(bytes) };
+            self.0.update(|old| {
+                let mut q = old.cloned().unwrap_or_default();
+                if kind == TAKE_TABLES_WHOLE {
+                    q.retain(|e| e.generation > generation);
+                } else if q.iter().any(|e| e.kind == TAKE_TABLES_WHOLE && e.generation > generation) {
+                    return Some(q);
+                }
+                q.retain(|e| e.generation != generation);
+                q.push_back(entry.clone());
+                while q.len() > MAX_TABLE_QUEUE_ENTRIES {
+                    // Preserve the latest whole entry if present while bounding growths.
+                    if q.front().is_some_and(|e| e.kind == TAKE_TABLES_WHOLE) && q.len() > 1 {
+                        q.remove(1);
+                    } else {
+                        q.pop_front();
+                    }
+                }
+                Some(q)
+            });
+        }
+
+        fn take(
+            &self,
+            out_cap: usize,
+            write_out: impl FnOnce(&[u8]) -> Result<(), ()>,
+        ) -> (Status, u64, u32, u32) {
+            let front = match self.0.load() {
+                Some(q) => q.front().cloned(),
+                None => None,
+            };
+            let Some(entry) = front else {
+                return (STATUS_SUCCESS, 0, TAKE_TABLES_NONE, 0);
+            };
+            let len = entry.bytes.len() as u32;
+            if entry.bytes.len() > out_cap {
+                return (STATUS_BUFFER_TOO_SMALL, entry.generation, entry.kind, len);
+            }
+            if !entry.bytes.is_empty() && write_out(&entry.bytes).is_err() {
+                return (STATUS_INVALID_PARAMETER, 0, TAKE_TABLES_NONE, 0);
+            }
+            let consumed = entry.generation;
+            self.0.update(|old| {
+                let mut q = old.cloned().unwrap_or_default();
+                if let Some(pos) = q.iter().position(|e| e.generation == consumed) {
+                    q.remove(pos);
+                }
+                Some(q)
+            });
+            (STATUS_SUCCESS, entry.generation, entry.kind, len)
+        }
+    }
+
+    static TABLES_QUEUE: TableQueue = TableQueue::new();
+
+    pub fn take_tables(args: &mut TakeTables) -> Status {
+        let out_buf = args.out;
+        let out_cap = out_buf.len as usize;
+        let (status, generation, kind, len) = TABLES_QUEUE.take(out_cap, |bytes| {
+            wine_unixlib::unix::write(out_buf, bytes).map_err(|_| ())
+        });
+        args.generation_lo = generation as u32;
+        args.generation_hi = (generation >> 32) as u32;
+        args.kind = kind;
+        args.len = len;
+        status
+    }
 
     /// Lock-free retryable one-time initializer (unlike `std::sync::Once`,
     /// a transient `Err` resets to unstarted so a later call can retry, and
@@ -414,6 +531,31 @@ mod unix_side {
     /// it grows. Owned by the art thread.
     type Art = (render_desc::Compiled, u64, civ3_ui::cache_writer::ArtGrowing);
 
+    /// Immutable base snapshot whose pages (`0..base_pages` / `0..base_index_pages`)
+    /// stay resident on the GPU across differential overlay scenario switches.
+    struct ResidentBase {
+        generation: u64,
+        page_size: u32,
+        tables: render_desc::Compiled,
+        growing: render_desc::Growing,
+    }
+
+    enum WholeOutcome {
+        Whole {
+            compiled: render_desc::Compiled,
+            growing: render_desc::Growing,
+            pending: Option<PendingWholeWrite>,
+        },
+        Overlay {
+            overlay: render_desc::CompiledOverlay,
+            growing: render_desc::Growing,
+        },
+    }
+
+    fn overlay_threads() -> usize {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+
     /// Persistent [`Civ3Loader`] kept on the art thread across jobs with matching roots.
     type LoaderCache = Option<(Vec<PathBuf>, Civ3Loader)>;
 
@@ -543,20 +685,66 @@ mod unix_side {
         Ok((compiled, growing, from_cache))
     }
 
-    /// The art of `a` (a whole description) compiled, kept to be grown.
-    fn compile(
+    /// The art of `a` (a whole description) compiled or differentially compiled
+    /// against `resident_base` when the GPU already holds that immutable base.
+    fn compile_whole_or_overlay(
         a: &scene::wire::Assets,
         stop: &(dyn Fn() -> bool + Sync),
         loader_cache: &mut LoaderCache,
-    ) -> Result<(render_desc::Compiled, render_desc::Growing, Option<PendingWholeWrite>), Failed> {
+        resident_base: Option<&ResidentBase>,
+        gpu_uploaded: u64,
+    ) -> Result<WholeOutcome, Failed> {
         let roots: Vec<PathBuf> = a.roots.iter().map(|r| unix_path(r)).collect();
         let loader = loader_for(loader_cache, &roots);
-        // Pages for this GPU, the same the driver's compile of the tables
-        // checks against (`CALL_LIMITS`), as large as the description's
-        // largest sprite (or what it may grow by) needs: both sides agree on
-        // nothing but names and values (the atlas itself never crosses).
         let max_page = max_page();
         let started = std::time::Instant::now();
+
+        if let Some(base) = resident_base
+            && gpu_uploaded >= base.generation
+        {
+            let desc = render_desc::Description::parse(&a.description)?;
+            let target_page = render_desc::page_size(desc.largest_sprite(), max_page);
+            if target_page == base.page_size {
+                let stop_loader = render_desc::StopWhen::new(loader.clone(), stop);
+                let mut overlay = desc.compile_overlay_from_base(
+                    &base.tables,
+                    &base.growing,
+                    &stop_loader,
+                    max_page,
+                    overlay_threads(),
+                )?;
+                if overlay.overlay.base_pages > 0 || overlay.overlay.base_index_pages > 0 {
+                    overlay.base_generation = base.generation;
+                    let growing = std::mem::replace(
+                        &mut overlay.growing,
+                        civ3_ui::cache_writer::empty_growing(loader),
+                    );
+                    let ov_bytes: usize = overlay
+                        .overlay
+                        .blits
+                        .iter()
+                        .map(|b| match &b.pixels {
+                            tile_render::BlitPixels::Rgba(img) => img.pixels.len() * 4,
+                            tile_render::BlitPixels::Index(img) => img.pixels.len(),
+                        })
+                        .sum();
+                    log::info!(
+                        "civ3r-native: art {}: {} sprites overlay-compiled in {} ms (reusing base {} pages {}/{}; overlay {} KiB to {}/{})",
+                        a.generation,
+                        overlay.compiled.sprite_names.len(),
+                        started.elapsed().as_millis(),
+                        base.generation,
+                        overlay.overlay.base_pages,
+                        overlay.overlay.base_index_pages,
+                        ov_bytes >> 10,
+                        overlay.overlay.pages,
+                        overlay.overlay.index_pages,
+                    );
+                    return Ok(WholeOutcome::Overlay { overlay, growing });
+                }
+            }
+        }
+
         let (compiled, growing, from_cache, pending) = compile_with_loader_async(
             a,
             loader,
@@ -576,17 +764,18 @@ mod unix_side {
             compiled.atlas.index_pages.len(),
             index >> 20
         );
-        Ok((compiled, growing, pending))
+        Ok(WholeOutcome::Whole { compiled, growing, pending })
     }
 
     /// The growth of the art by `a` (an addition), applied to the tables
-    /// kept.
+    /// kept. Always returns a [`render_desc::cache::GrowingDelta`] so
+    /// [`CALL_TAKE_TABLES`] can hand the compact growth table to the bridge.
     fn grow(
         a: &scene::wire::Assets,
         stop: &(dyn Fn() -> bool + Sync),
         art: &mut Option<Art>,
         loader_cache: &mut LoaderCache,
-    ) -> Result<(render_desc::Growth, u64, Option<PendingGrowthWrite>), Failed> {
+    ) -> Result<(render_desc::Growth, render_desc::cache::GrowingDelta, u64, Option<PendingGrowthWrite>), Failed> {
         let roots: Vec<PathBuf> = a.roots.iter().map(|r| unix_path(r)).collect();
         let loader = loader_for(loader_cache, &roots);
         let Some((compiled, epoch, art_growing)) = art.as_mut() else {
@@ -605,7 +794,7 @@ mod unix_side {
             let path = dir.join(format!("{key_hex}.rdgrow"));
             (dir, path, key_u64)
         });
-        let (growth, from_cache, pending) = if let Some((_, ref cache_path, key_u64)) = cache_target
+        let (growth, delta, from_cache, pending) = if let Some((_, ref cache_path, key_u64)) = cache_target
             && let Some((growth, delta)) = render_desc::cache::read_growth_cache(
                 cache_path,
                 key_u64,
@@ -620,19 +809,27 @@ mod unix_side {
                     "cancelled".into(),
                 ));
             }
-            growing.apply_cached_delta(delta);
-            (growth, true, None)
+            growing.apply_cached_delta(delta.clone());
+            (growth, delta, true, None)
         } else {
             let parsed = render_desc::Addition::parse(&a.description)?;
-            if let Some((dir, path, key_u64)) = cache_target
-                && let Some(paths) = civ3_assets::loader::collect_addition_files(&parsed, &loader.files)
-            {
-                let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &stop_loader)?;
-                let pending = (!stop()).then_some(PendingGrowthWrite { dir, path, key_u64, paths, delta });
-                (growth, false, pending)
-            } else {
-                (growing.grow_addition_parallel(compiled, parsed, &stop_loader)?, false, None)
-            }
+            let pending_target = cache_target.and_then(|(dir, path, key_u64)| {
+                civ3_assets::loader::collect_addition_files(&parsed, &loader.files)
+                    .map(|paths| (dir, path, key_u64, paths))
+            });
+            let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &stop_loader)?;
+            let pending = (!stop())
+                .then(|| {
+                    pending_target.map(|(dir, path, key_u64, paths)| PendingGrowthWrite {
+                        dir,
+                        path,
+                        key_u64,
+                        paths,
+                        delta: delta.clone(),
+                    })
+                })
+                .flatten();
+            (growth, delta, false, pending)
         };
         compiled.apply(&growth);
         let (rgba, index) = growing.pages();
@@ -644,7 +841,7 @@ mod unix_side {
             if from_cache { "(cache)" } else { "(compiled)" },
             started.elapsed().as_millis(),
         );
-        Ok((growth, epoch, pending))
+        Ok((growth, delta, epoch, pending))
     }
 
     /// The largest atlas page the viewer's GPU takes. Uses the running
@@ -677,7 +874,13 @@ mod unix_side {
         log_init();
         *args = Limits {
             max_texture: max_page(),
-            _pad: LIMIT_UPLOADED | LIMIT_INPUT_WAIT | LIMIT_PUSH | LIMIT_SOURCE_SAMPLE | LIMIT_AUDIO | LIMIT_STEAM,
+            _pad: LIMIT_UPLOADED
+                | LIMIT_INPUT_WAIT
+                | LIMIT_PUSH
+                | LIMIT_SOURCE_SAMPLE
+                | LIMIT_AUDIO
+                | LIMIT_STEAM
+                | LIMIT_TAKE_TABLES,
         };
         STATUS_SUCCESS
     }
@@ -695,6 +898,7 @@ mod unix_side {
         ART_THREAD_INIT.ensure(|| {
             wine_unixlib::unix::spawn_native("civ3r-native-art", || {
                 let mut art: Option<Art> = None;
+                let mut resident_base: Option<ResidentBase> = None;
                 let mut loader_cache: LoaderCache = None;
                 loop {
                 let a = NEXT.pop();
@@ -704,7 +908,7 @@ mod unix_side {
                 crate::art_priority::set_background(crate::art_priority::ahead(&a.context));
                 let started = std::time::Instant::now();
                 let result = if a.append {
-                    grow(&a, &stop, &mut art, &mut loader_cache).map(|(g, epoch, pending)| {
+                    grow(&a, &stop, &mut art, &mut loader_cache).map(|(g, delta, epoch, pending)| {
                         let growth = Arc::new(g);
                         let accepted = NEXT.with_current(a.generation, || {
                             if let Some(assets) = viewer() {
@@ -712,6 +916,8 @@ mod unix_side {
                             }
                         });
                         if accepted {
+                            let encoded = render_desc::cache::encode_growth_tables(&growth, &delta);
+                            TABLES_QUEUE.push(a.generation, TAKE_TABLES_GROWTH, encoded);
                             if let (Some(p), Some(writer)) = (pending, civ3_ui::cache_writer::CacheWriter::global(Some(cache_writer_init))) {
                                 writer.enqueue_growth(
                                     epoch,
@@ -729,50 +935,106 @@ mod unix_side {
                         accepted
                     })
                 } else {
-                    compile(&a, &stop, &mut loader_cache).map(|(c, growing, pending)| {
-                        let tables = c.without_pixels();
-                        let compiled = Arc::new(c);
-                        let mut retired = None;
-                        let accepted = NEXT.with_current(a.generation, || {
-                            if let Some(assets) = viewer() {
-                                assets.set_with_reserve(Arc::clone(&compiled), a.generation, 0, a.reserve);
-                            }
-                            // Hand `Arc<Compiled>` to the viewer first (0 ms disk-I/O
-                            // blocking), then offload `.rdcache` writing to the
-                            // background `civ3r-cache-writer` thread.
-                            let writer = civ3_ui::cache_writer::CacheWriter::global(Some(cache_writer_init));
-                            let (epoch, art_growing) = match (pending, writer) {
-                                (Some(p), Some(w)) => {
-                                    let ag = w.enqueue_whole(
-                                        p.dir,
-                                        p.path,
-                                        p.key_u64,
-                                        p.paths,
-                                        Arc::clone(&compiled),
-                                        growing,
-                                        ATLAS_CACHE_MAX_FILES,
-                                        "civ3r-native",
+                    let gpu_uploaded = viewer().map_or(0, |v| v.uploaded_generation());
+                    compile_whole_or_overlay(
+                        &a,
+                        &stop,
+                        &mut loader_cache,
+                        resident_base.as_ref(),
+                        gpu_uploaded,
+                    )
+                    .map(|outcome| match outcome {
+                        WholeOutcome::Overlay { overlay, growing } => {
+                            let tables = overlay.compiled.without_pixels();
+                            let overlay_arc = Arc::new(overlay);
+                            let mut retired = None;
+                            let accepted = NEXT.with_current(a.generation, || {
+                                if let Some(assets) = viewer() {
+                                    assets.set_overlay_with_fallback(
+                                        Arc::clone(&overlay_arc),
+                                        None,
+                                        a.generation,
+                                        0,
+                                        a.reserve,
                                     );
-                                    (w.current_epoch(), ag)
                                 }
-                                (_, w) => (
-                                    w.map_or(0, civ3_ui::cache_writer::CacheWriter::bump_epoch),
-                                    civ3_ui::cache_writer::ArtGrowing::Ready(growing),
-                                ),
-                            };
-                            retired = art.replace((tables, epoch, art_growing));
-                        });
-                        // Dropping the previous compile's shelves and shared
-                        // pixels must not hold up the next art request.
-                        drop(retired);
-                        accepted
+                                let encoded = render_desc::cache::encode_compiled_tables(&tables, &growing);
+                                TABLES_QUEUE.push(a.generation, TAKE_TABLES_WHOLE, encoded);
+                                let writer = civ3_ui::cache_writer::CacheWriter::global(Some(cache_writer_init));
+                                let epoch = writer.map_or(0, civ3_ui::cache_writer::CacheWriter::bump_epoch);
+                                retired = art.replace((tables, epoch, civ3_ui::cache_writer::ArtGrowing::Ready(growing)));
+                            });
+                            drop(retired);
+                            accepted
+                        }
+                        WholeOutcome::Whole { compiled: c, growing, pending } => {
+                            let tables = c.without_pixels();
+                            let page_size = c.atlas.page_size;
+                            let compiled = Arc::new(c);
+                            let mut retired = None;
+                            let accepted = NEXT.with_current(a.generation, || {
+                                if let Some(assets) = viewer() {
+                                    assets.set_with_reserve(Arc::clone(&compiled), a.generation, 0, a.reserve);
+                                }
+                                // Hand compact pixel-free tables to the 32-bit guest immediately
+                                // after GPU handoff, before offloading `.rdcache` writing.
+                                let encoded = render_desc::cache::encode_compiled_tables(&tables, &growing);
+                                TABLES_QUEUE.push(a.generation, TAKE_TABLES_WHOLE, encoded);
+                                // Snapshot immutable base `Growing` (0 pixels, ~1 ms) so subsequent
+                                // scenario switches compile differentially via `compile_overlay_from_base`.
+                                if let Some((_, ref loader)) = loader_cache
+                                    && let Some(base_growing) = civ3_ui::cache_writer::clone_base_growing(&tables, &growing, loader)
+                                {
+                                    resident_base = Some(ResidentBase {
+                                        generation: a.generation,
+                                        page_size,
+                                        tables: tables.without_pixels(),
+                                        growing: base_growing,
+                                    });
+                                } else {
+                                    resident_base = None;
+                                }
+                                let writer = civ3_ui::cache_writer::CacheWriter::global(Some(cache_writer_init));
+                                let (epoch, art_growing) = match (pending, writer) {
+                                    (Some(p), Some(w)) => {
+                                        let ag = w.enqueue_whole(
+                                            p.dir,
+                                            p.path,
+                                            p.key_u64,
+                                            p.paths,
+                                            Arc::clone(&compiled),
+                                            growing,
+                                            ATLAS_CACHE_MAX_FILES,
+                                            "civ3r-native",
+                                        );
+                                        (w.current_epoch(), ag)
+                                    }
+                                    (_, w) => (
+                                        w.map_or(0, civ3_ui::cache_writer::CacheWriter::bump_epoch),
+                                        civ3_ui::cache_writer::ArtGrowing::Ready(growing),
+                                    ),
+                                };
+                                retired = art.replace((tables, epoch, art_growing));
+                            });
+                            // Dropping the previous compile's shelves and shared
+                            // pixels must not hold up the next art request.
+                            drop(retired);
+                            accepted
+                        }
                     })
                 };
                 match result {
                     Ok(true) => {}
-                    Ok(false) => log::info!("civ3r-native: art {} superseded while finishing after {} ms", a.generation, started.elapsed().as_millis()),
-                    Err(e) if stop() => log::info!("civ3r-native: art {} superseded after {} ms: {e}", a.generation, started.elapsed().as_millis()),
+                    Ok(false) => {
+                        TABLES_QUEUE.push(a.generation, TAKE_TABLES_FAILED, Vec::new());
+                        log::info!("civ3r-native: art {} superseded while finishing after {} ms", a.generation, started.elapsed().as_millis());
+                    }
+                    Err(e) if stop() => {
+                        TABLES_QUEUE.push(a.generation, TAKE_TABLES_FAILED, Vec::new());
+                        log::info!("civ3r-native: art {} superseded after {} ms: {e}", a.generation, started.elapsed().as_millis());
+                    }
                     Err(e) => {
+                        TABLES_QUEUE.push(a.generation, TAKE_TABLES_FAILED, Vec::new());
                         // `Growing::grow_*` and `compile` are transactional on
                         // error: keep the previous `art` intact and still
                         // advance `PROCESSED` so the bridge's `pending_growths`
@@ -1459,11 +1721,22 @@ sets = ["A/*", "B@*"]
             ));
             let mut loader_cache: LoaderCache = None;
 
-            // A failing growth (invalid TOML / missing image) must NOT poison `art`.
-            let bad = scene::wire::Assets {
+            // A missing image degrades gracefully into an unavailable placeholder
+            // (preserving `art` and subsequent growths), and a failing growth
+            // (invalid TOML) returns `Err` without poisoning `art`.
+            let missing = scene::wire::Assets {
                 generation: 2,
                 append: true,
                 description: "[images.missing]\nsource = \"no_such_file.pcx\"\n[sheets.missing]\nimage = \"missing\"\ncell = [8, 8]\ngroup = \"B@bad\"\n".into(),
+                ..Default::default()
+            };
+            assert!(grow(&missing, &|| false, &mut art, &mut loader_cache).is_ok());
+            assert!(art.is_some(), "missing image growth must preserve existing art");
+
+            let bad = scene::wire::Assets {
+                generation: 3,
+                append: true,
+                description: "[sheets.bad]\nimage = \"undefined_image\"\ncell = [8, 8]\ngroup = \"B@err\"\n".into(),
                 ..Default::default()
             };
             assert!(grow(&bad, &|| false, &mut art, &mut loader_cache).is_err());
@@ -1471,21 +1744,214 @@ sets = ["A/*", "B@*"]
 
             // A valid subsequent growth succeeds against the intact art state.
             let good = scene::wire::Assets {
-                generation: 3,
+                generation: 4,
                 append: true,
                 description: "[images.b]\nsource = \"solid:9,9,9,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@ok\"\n".into(),
                 ..Default::default()
             };
-            let (growth, _, _) = grow(&good, &|| false, &mut art, &mut loader_cache)
+            let (growth, _, _, _) = grow(&good, &|| false, &mut art, &mut loader_cache)
                 .unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(growth.atlas.blits.len(), 1);
             assert!(art.is_some());
+        }
+
+        #[test]
+        fn take_tables_queue_handles_buffer_sizing_roundtrip_parity_and_pruning() {
+            let q = TableQueue::new();
+            // Empty queue returns TAKE_TABLES_NONE cleanly.
+            let (st, generation, kind, len) = q.take(64, |_| Ok(()));
+            assert_eq!((st, generation, kind, len), (STATUS_SUCCESS, 0, TAKE_TABLES_NONE, 0));
+
+            let desc = r#"
+[grid]
+layout = "orthogonal"
+step = [8, 8]
+[images.a]
+source = "solid:10,20,30,255:8x8"
+[sheets.a]
+image = "a"
+cell = [8, 8]
+group = "A"
+[[layers]]
+name = "l"
+sets = ["A/*", "B@*"]
+"#;
+            let a1 = scene::wire::Assets { generation: 1, description: desc.into(), ..Default::default() };
+            let (compiled, growing, _) = compile_with_cache_dir(&a1, vec![], 256, None, &|| false)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let encoded_whole = render_desc::cache::encode_compiled_tables(&compiled.without_pixels(), &growing);
+            let mut art: Option<Art> = Some((
+                compiled.without_pixels(),
+                1,
+                civ3_ui::cache_writer::ArtGrowing::Ready(growing),
+            ));
+            let mut loader_cache: LoaderCache = None;
+            let a2 = scene::wire::Assets {
+                generation: 2,
+                append: true,
+                description: "[images.b]\nsource = \"solid:40,50,60,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@x\"\n".into(),
+                ..Default::default()
+            };
+            let (growth, delta, _, _) = grow(&a2, &|| false, &mut art, &mut loader_cache)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let encoded_growth = render_desc::cache::encode_growth_tables(&growth, &delta);
+
+            q.push(1, TAKE_TABLES_WHOLE, encoded_whole.clone());
+            q.push(2, TAKE_TABLES_GROWTH, encoded_growth.clone());
+
+            // 1. STATUS_BUFFER_TOO_SMALL reports exact length without consuming the entry.
+            let (st, generation, kind, len) = q.take(4, |_| panic!("must not write on short buffer"));
+            assert_eq!(st, STATUS_BUFFER_TOO_SMALL);
+            assert_eq!((generation, kind, len as usize), (1, TAKE_TABLES_WHOLE, encoded_whole.len()));
+
+            // 2. Retry with sufficient capacity consumes gen 1 and roundtrips bit-identically.
+            let mut got_whole = Vec::new();
+            let (st, generation, kind, len) = q.take(len as usize, |b| {
+                got_whole = b.to_vec();
+                Ok(())
+            });
+            assert_eq!((st, generation, kind, len as usize), (STATUS_SUCCESS, 1, TAKE_TABLES_WHOLE, encoded_whole.len()));
+            let loader = Civ3Loader::new(GameFiles::with_roots(Vec::new()));
+            let (mut dec_c, mut dec_g) = render_desc::cache::decode_compiled_tables(&got_whole, &loader).unwrap();
+            assert!(!dec_g.pixels());
+            assert_eq!(dec_c.sprite_names, compiled.sprite_names);
+            assert_eq!(dec_c.atlas.sprites, compiled.atlas.sprites);
+
+            // 3. Gen 2 growth roundtrips bit-identically and applies cleanly.
+            let mut got_growth = Vec::new();
+            let (st, generation, kind, _) = q.take(encoded_growth.len(), |b| {
+                got_growth = b.to_vec();
+                Ok(())
+            });
+            assert_eq!((st, generation, kind), (STATUS_SUCCESS, 2, TAKE_TABLES_GROWTH));
+            let (dec_growth, dec_delta) = render_desc::cache::decode_growth_tables(&got_growth, &loader).unwrap();
+            dec_g.apply_cached_delta(dec_delta);
+            dec_c.apply(&dec_growth);
+            assert_eq!(dec_c.value("l", "B@x/0"), Some(2));
+            assert_eq!(dec_c.sprite_names.len(), 2);
+
+            // 4. Superseded-generation pruning: pushing a newer Whole prunes older Whole/Growth/Failed.
+            q.push(3, TAKE_TABLES_WHOLE, vec![1, 2, 3]);
+            q.push(4, TAKE_TABLES_GROWTH, vec![4, 5]);
+            q.push(5, TAKE_TABLES_FAILED, Vec::new());
+            q.push(6, TAKE_TABLES_WHOLE, vec![6, 7, 8, 9]);
+            let mut got = Vec::new();
+            let (st, generation, kind, len) = q.take(16, |b| {
+                got = b.to_vec();
+                Ok(())
+            });
+            assert_eq!((st, generation, kind, len), (STATUS_SUCCESS, 6, TAKE_TABLES_WHOLE, 4));
+            assert_eq!(got, vec![6, 7, 8, 9]);
+            let (st, _, kind, _) = q.take(16, |_| Ok(()));
+            assert_eq!((st, kind), (STATUS_SUCCESS, TAKE_TABLES_NONE));
+        }
+
+        #[test]
+        fn overlay_compile_reuses_immutable_base_across_back_to_back_scenario_switches() {
+            let tmp = std::env::temp_dir().join(format!("civ3r-native-overlay-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let base_dir = tmp.join("base");
+            let scen_a = tmp.join("scen_a");
+            let scen_b = tmp.join("scen_b");
+            std::fs::create_dir_all(&base_dir).unwrap();
+            std::fs::create_dir_all(&scen_a).unwrap();
+            std::fs::create_dir_all(&scen_b).unwrap();
+
+            let write_pcx = |path: &std::path::Path, rgb: [u8; 3]| {
+                let mut pal = civ3_assets::Palette::default();
+                pal.0[1] = civ3_assets::Rgb(rgb[0], rgb[1], rgb[2]);
+                let img = civ3_assets::pcx::Indexed { width: 8, height: 8, pixels: vec![1u8; 64], palette: pal };
+                std::fs::write(path, civ3_assets::pcx::encode(&img)).unwrap();
+            };
+            write_pcx(&base_dir.join("unchanged.pcx"), [10, 20, 30]);
+            write_pcx(&base_dir.join("override.pcx"), [40, 50, 60]);
+            write_pcx(&scen_a.join("override.pcx"), [200, 10, 10]);
+            write_pcx(&scen_b.join("override.pcx"), [10, 200, 10]);
+
+            let desc_text = r#"
+[grid]
+layout = "orthogonal"
+step = [8, 8]
+[images.u]
+source = "unchanged.pcx"
+[images.o]
+source = "override.pcx"
+[sheets.u]
+image = "u"
+cell = [8, 8]
+[sheets.o]
+image = "o"
+cell = [8, 8]
+"#;
+            let a1 = scene::wire::Assets {
+                generation: 1,
+                roots: vec![base_dir.to_string_lossy().into_owned()],
+                description: desc_text.into(),
+                ..Default::default()
+            };
+            let mut loader_cache: LoaderCache = None;
+            let WholeOutcome::Whole { compiled: base_c, growing: base_g, .. } =
+                compile_whole_or_overlay(&a1, &|| false, &mut loader_cache, None, 0).unwrap_or_else(|e| panic!("{e}"))
+            else {
+                panic!("initial compile must be Whole");
+            };
+            let base_tables = base_c.without_pixels();
+            let cloned_g = civ3_ui::cache_writer::clone_base_growing(
+                &base_tables,
+                &base_g,
+                &loader_cache.as_ref().unwrap().1,
+            )
+            .expect("base growing snapshot");
+            let base = ResidentBase {
+                generation: 1,
+                page_size: base_c.atlas.page_size,
+                tables: base_tables,
+                growing: cloned_g,
+            };
+
+            // Scenario A overlays on top of base generation 1.
+            let a2 = scene::wire::Assets {
+                generation: 2,
+                roots: vec![scen_a.to_string_lossy().into_owned(), base_dir.to_string_lossy().into_owned()],
+                description: desc_text.into(),
+                ..Default::default()
+            };
+            let WholeOutcome::Overlay { overlay: ov_a, .. } =
+                compile_whole_or_overlay(&a2, &|| false, &mut loader_cache, Some(&base), 1).unwrap_or_else(|e| panic!("{e}"))
+            else {
+                panic!("scenario A must compile as Overlay");
+            };
+            assert_eq!(ov_a.base_generation, 1);
+            assert!(ov_a.overlay.base_index_pages >= 1);
+            // Unchanged sheet points to immutable base page 0; overridden sheet packs onto overlay page >= base_index_pages.
+            let u_a = ov_a.compiled.atlas.sprites[ov_a.compiled.sprite("u/0").unwrap().0 as usize];
+            let o_a = ov_a.compiled.atlas.sprites[ov_a.compiled.sprite("o/0").unwrap().0 as usize];
+            assert!(u_a.page < ov_a.overlay.base_index_pages);
+            assert!(o_a.page >= ov_a.overlay.base_index_pages);
+
+            // Scenario B ALSO overlays cleanly on the SAME immutable base generation 1 (no page leak).
+            let a3 = scene::wire::Assets {
+                generation: 3,
+                roots: vec![scen_b.to_string_lossy().into_owned(), base_dir.to_string_lossy().into_owned()],
+                description: desc_text.into(),
+                ..Default::default()
+            };
+            let WholeOutcome::Overlay { overlay: ov_b, .. } =
+                compile_whole_or_overlay(&a3, &|| false, &mut loader_cache, Some(&base), 2).unwrap_or_else(|e| panic!("{e}"))
+            else {
+                panic!("scenario B must compile as Overlay");
+            };
+            assert_eq!(ov_b.base_generation, 1);
+            assert_eq!(ov_b.overlay.base_index_pages, ov_a.overlay.base_index_pages);
+            assert_eq!(ov_b.overlay.index_pages, ov_a.overlay.index_pages);
+
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
 }
 
 #[cfg(not(target_arch = "x86"))]
-use unix_side::{assets, audio, input, limits, publish, push, source_sample, status, steam, take_log, uploaded};
+use unix_side::{assets, audio, input, limits, publish, push, source_sample, status, steam, take_log, take_tables, uploaded};
 
 #[cfg(not(target_arch = "x86"))]
-wine_unixlib::unix_call_table![assets, publish, input, take_log, status, limits, uploaded, push, source_sample, audio, steam];
+wine_unixlib::unix_call_table![assets, publish, input, take_log, status, limits, uploaded, push, source_sample, audio, steam, take_tables];

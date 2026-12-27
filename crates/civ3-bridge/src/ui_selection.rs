@@ -1,5 +1,6 @@
 //! Palace selection uses the sprite source known by the interface model.
 //! The recorded eligible pieces are geometry, not a second rasterised map.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
 use std::collections::HashMap;

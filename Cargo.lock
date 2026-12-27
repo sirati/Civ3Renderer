@@ -168,7 +168,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 [[package]]
 name = "application-icon"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "application-icon-macos",
  "image",
@@ -179,7 +179,7 @@ dependencies = [
 [[package]]
 name = "application-icon-macos"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -475,7 +475,7 @@ name = "civ3-assets"
 version = "0.1.0"
 dependencies = [
  "gdi-text",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "image",
  "log",
  "render-desc",
@@ -491,7 +491,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "cpal",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "log",
  "rubato",
  "symphonia",
@@ -509,7 +509,7 @@ dependencies = [
  "civ3r-native",
  "env_logger",
  "gdi-text",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "image",
  "inproc",
  "jgl",
@@ -577,7 +577,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "gdi-text",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "inproc",
  "log",
  "thiserror 2.0.21",
@@ -642,7 +642,7 @@ dependencies = [
  "civ3-steam",
  "civ3-ui",
  "env_logger",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "log",
  "render-desc",
  "render-errors",
@@ -669,7 +669,7 @@ dependencies = [
  "civ3-ui",
  "crossbeam-channel",
  "env_logger",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "image",
  "log",
  "render-desc",
@@ -1084,7 +1084,7 @@ dependencies = [
 [[package]]
 name = "function-keys"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "function-keys-macos",
  "log",
@@ -1093,7 +1093,7 @@ dependencies = [
 [[package]]
 name = "function-keys-macos"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "block2 0.6.2",
  "log",
@@ -1195,7 +1195,7 @@ dependencies = [
 [[package]]
 name = "glass"
 version = "0.1.0"
-source = "git+https://github.com/sirati/glass-shader-rs.git?rev=231f5a4b3c3484664ec9845a08c1941306da6ca0#231f5a4b3c3484664ec9845a08c1941306da6ca0"
+source = "git+https://github.com/sirati/glass-shader-rs.git?rev=dfb7f24d323028ef248e547f3dc724770a5f42fc#dfb7f24d323028ef248e547f3dc724770a5f42fc"
 dependencies = [
  "bytemuck",
  "glass-shared",
@@ -1206,7 +1206,7 @@ dependencies = [
 [[package]]
 name = "glass-shared"
 version = "0.1.0"
-source = "git+https://github.com/sirati/glass-shader-rs.git?rev=231f5a4b3c3484664ec9845a08c1941306da6ca0#231f5a4b3c3484664ec9845a08c1941306da6ca0"
+source = "git+https://github.com/sirati/glass-shader-rs.git?rev=dfb7f24d323028ef248e547f3dc724770a5f42fc#dfb7f24d323028ef248e547f3dc724770a5f42fc"
 dependencies = [
  "bytemuck",
 ]
@@ -1249,7 +1249,7 @@ dependencies = [
 [[package]]
 name = "gpu-text"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "thiserror 2.0.21",
  "tile-render-shared",
@@ -1271,7 +1271,7 @@ dependencies = [
 [[package]]
 name = "handoff"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=da6054e0d51c03472ed51fcbd080ebf3c0b12c91#da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -1280,7 +1280,7 @@ dependencies = [
 [[package]]
 name = "handoff"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=da6054e0d51c03472ed51fcbd080ebf3c0b12c91#da6054e0d51c03472ed51fcbd080ebf3c0b12c91"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
@@ -1485,7 +1485,7 @@ name = "jgl-ffi"
 version = "0.1.0"
 dependencies = [
  "civ3-ui",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "inproc",
  "jgl",
  "log",
@@ -1711,7 +1711,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 [[package]]
 name = "marker"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "tile-render",
 ]
@@ -1734,7 +1734,7 @@ dependencies = [
 [[package]]
 name = "menu"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "render-desc",
  "scene",
@@ -2698,7 +2698,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "render-desc"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "bytemuck",
  "log",
@@ -2714,9 +2714,9 @@ dependencies = [
 [[package]]
 name = "render-errors"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "log",
 ]
 
@@ -2814,10 +2814,10 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "scene"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "crossbeam-channel",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
  "viewer-settings",
@@ -2955,7 +2955,7 @@ dependencies = [
 [[package]]
 name = "shader-build"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "cargo-gpu-install",
 ]
@@ -3299,7 +3299,7 @@ dependencies = [
 [[package]]
 name = "tile-game"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "scene",
  "tile-render",
@@ -3309,7 +3309,7 @@ dependencies = [
 [[package]]
 name = "tile-render"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "bytemuck",
  "gpu-text",
@@ -3324,7 +3324,7 @@ dependencies = [
 [[package]]
 name = "tile-render-shared"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "bytemuck",
 ]
@@ -3332,12 +3332,12 @@ dependencies = [
 [[package]]
 name = "tile-viewer"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "application-icon",
  "dispatch2",
  "function-keys",
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "log",
  "marker",
  "pointer-control",
@@ -3599,7 +3599,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "viewer-settings"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3609,7 +3609,7 @@ dependencies = [
 [[package]]
 name = "viewer-spirv"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
  "shader-build",
 ]
@@ -3617,9 +3617,9 @@ dependencies = [
 [[package]]
 name = "viewer-transport"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=3e110ae00911e1b889f33b2c4ccebb65267660b3#3e110ae00911e1b889f33b2c4ccebb65267660b3"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=471517c551f4b57996e244b68e3b40b04a4ce683#471517c551f4b57996e244b68e3b40b04a4ce683"
 dependencies = [
- "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131)",
+ "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "scene",
 ]
 
@@ -3921,7 +3921,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=6c27ad0f750c45127dd50e806b6f604fab5bb131#6c27ad0f750c45127dd50e806b6f604fab5bb131"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
 dependencies = [
  "android_system_properties",
  "arrayvec",

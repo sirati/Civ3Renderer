@@ -477,29 +477,315 @@ pub fn animation_indexed_from_file(files: &GameFiles, source: &str) -> Result<Ar
         }
     }
 
-    let bytes = crate::files::read_file(&resolved)
-        .map_err(|e| format!("{}: {e}", resolved.display()))?;
-    let fp = stamp.is_none().then(|| fingerprint(&bytes));
-    let tick = next_tick();
-    let existing = {
-        let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
-        stamp
-            .and_then(|st| guard.get_indexed_by_file_stamp(&id_key, st, tick))
-            .or_else(|| fp.and_then(|f| guard.get_indexed_by_bytes_fp(&id_key, f, tick)))
+    // Check order-independent RDSRC01 disk cache BEFORE reading or decoding the FLC file.
+    let indexed = if let Some(cached) = rdsrc_try_read(&resolved, &id_key, stamp) {
+        let tick = next_tick();
+        let evicted = {
+            let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert_indexed(id_key, source_key, stamp, None, Arc::clone(&cached), tick)
+        };
+        drop(evicted);
+        return Ok(cached);
+    } else {
+        let bytes = crate::files::read_file(&resolved)
+            .map_err(|e| format!("{}: {e}", resolved.display()))?;
+        let fp = stamp.is_none().then(|| fingerprint(&bytes));
+        let tick = next_tick();
+        let existing = {
+            let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+            stamp
+                .and_then(|st| guard.get_indexed_by_file_stamp(&id_key, st, tick))
+                .or_else(|| fp.and_then(|f| guard.get_indexed_by_bytes_fp(&id_key, f, tick)))
+        };
+        let indexed = match existing {
+            Some(a) => a,
+            None => {
+                let decoded = flc::decode(&bytes).map_err(|e| format!("{source}: {e}"))?;
+                let indexed = Arc::new(flc_into_indexed(decoded));
+                if indexed.frames.len() >= 4 {
+                    rdsrc_enqueue_write(&resolved, &id_key, stamp, Arc::clone(&indexed));
+                }
+                indexed
+            }
+        };
+        let evicted = {
+            let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert_indexed(id_key, source_key, stamp, fp, Arc::clone(&indexed), tick)
+        };
+        drop(evicted);
+        indexed
     };
-    let indexed = match existing {
-        Some(a) => a,
-        None => {
-            let decoded = flc::decode(&bytes).map_err(|e| format!("{source}: {e}"))?;
-            Arc::new(flc_into_indexed(decoded))
+    Ok(indexed)
+}
+
+#[cfg(feature = "render-desc")]
+const MAX_SOURCE_CACHE_FILES: usize = 256;
+
+#[cfg(feature = "render-desc")]
+fn source_cache_dir() -> Option<std::path::PathBuf> {
+    let disabled = |name: &str| {
+        std::env::var_os(name).and_then(|v| v.into_string().ok()).is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+        })
+    };
+    if disabled("CIV3R_ATLAS_CACHE") || disabled("CIV3R_SOURCE_CACHE") {
+        return None;
+    }
+    let from_wine = |raw: std::ffi::OsString| -> Option<std::path::PathBuf> {
+        if raw.is_empty() {
+            return None;
         }
+        let s = raw.to_string_lossy();
+        let trimmed = s.strip_prefix(r"\??\").or_else(|| s.strip_prefix(r"\\?\")).unwrap_or(&s);
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !cfg!(windows) {
+            if let Some(rest) = trimmed.strip_prefix("Z:").or_else(|| trimmed.strip_prefix("z:")) {
+                let unix = rest.replace('\\', "/");
+                if unix.starts_with('/') {
+                    return Some(std::path::PathBuf::from(unix));
+                }
+            }
+        }
+        Some(std::path::PathBuf::from(trimmed))
     };
+    let root = if let Some(dir) = std::env::var_os("CIV3R_CACHE_DIR").and_then(from_wine) {
+        dir
+    } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").and_then(from_wine) {
+        xdg.join("civ3r")
+    } else if let Some(wh) = std::env::var_os("WINEHOMEDIR").and_then(from_wine) {
+        wh.join(".cache").join("civ3r")
+    } else if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        std::path::PathBuf::from(local).join("civ3r")
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        std::path::PathBuf::from(home).join(".cache").join("civ3r")
+    } else {
+        return None;
+    };
+    Some(root.join("source-cache"))
+}
+
+#[cfg(feature = "render-desc")]
+fn rdsrc_file_stamp(path: &Path) -> Option<render_desc::cache::FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0u64, 0u32), |d| (d.as_secs(), d.subsec_nanos()));
+    Some(render_desc::cache::FileStamp {
+        path: path.to_string_lossy().into_owned(),
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        exists: true,
+    })
+}
+
+#[cfg(feature = "render-desc")]
+fn rdsrc_stamps_match(stamps: &[render_desc::cache::FileStamp], live: &render_desc::cache::FileStamp) -> bool {
+    stamps.len() == 1
+        && stamps[0].exists
+        && stamps[0].len == live.len
+        && stamps[0].mtime_secs == live.mtime_secs
+        && stamps[0].mtime_nanos == live.mtime_nanos
+}
+
+#[cfg(feature = "render-desc")]
+fn rdsrc_try_read(resolved: &Path, id_key: &str, stamp: Option<FileStamp>) -> Option<Arc<IndexedFlc>> {
+    let _ = stamp?;
+    let dir = source_cache_dir()?;
+    let live_stamp = rdsrc_file_stamp(resolved)?;
+    let key_u64 = render_desc::cache::source_cache_key(id_key, &toml::Table::new());
+    let path = dir.join(format!("{key_u64:016x}.rdsrc"));
+    let entry = render_desc::cache::read_source_cache_with_threads(&path, key_u64, 1, |stamps| {
+        rdsrc_stamps_match(stamps, &live_stamp)
+    })?;
+    if entry.frames.is_empty() || entry.palettes.is_empty() {
+        return None;
+    }
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut palettes: Vec<Palette> = Vec::with_capacity(entry.palettes.len());
+    for words in &entry.palettes {
+        if words.len() < 256 {
+            return None;
+        }
+        let mut pal = Palette::default();
+        for (dst, &w) in pal.0.iter_mut().zip(words.iter()) {
+            let [r, g, b, _] = w.to_le_bytes();
+            *dst = crate::Rgb(r, g, b);
+        }
+        palettes.push(pal);
+    }
+    let mut frames = Vec::with_capacity(entry.frames.len());
+    for (i, frame) in entry.frames.into_iter().enumerate() {
+        let render_desc::cache::CachedFramePixels::Index(idx) = frame else {
+            return None;
+        };
+        if i == 0 {
+            width = idx.width;
+            height = idx.height;
+        }
+        let pal = palettes
+            .get(i)
+            .or_else(|| palettes.last())
+            .cloned()?;
+        frames.push((Arc::new(idx), pal));
+    }
+    Some(Arc::new(IndexedFlc { width, height, frames }))
+}
+
+#[cfg(feature = "render-desc")]
+enum SourceWriteTask {
+    Write {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+        key_u64: u64,
+        stamp: render_desc::cache::FileStamp,
+        indexed: Arc<IndexedFlc>,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+/// Waits up to `timeout` for all queued background `RDSRC01` writes to finish.
+#[cfg(feature = "render-desc")]
+pub fn flush_source_cache_writes(timeout: std::time::Duration) -> bool {
+    let Some(tx) = rdsrc_writer_tx() else {
+        return true;
+    };
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.send(SourceWriteTask::Flush(ack_tx)).is_err() {
+        return false;
+    }
+    ack_rx.recv_timeout(timeout).is_ok()
+}
+
+#[cfg(feature = "render-desc")]
+fn rdsrc_writer_tx() -> Option<&'static std::sync::mpsc::SyncSender<SourceWriteTask>> {
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<SourceWriteTask>>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SourceWriteTask>(32);
+        let spawned = std::thread::Builder::new()
+            .name("civ3r-src-cache-writer".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    match task {
+                        SourceWriteTask::Write { dir, path, key_u64, stamp, indexed } => {
+                            let frames = indexed
+                                .frames
+                                .iter()
+                                .map(|(img, _)| render_desc::cache::CachedFramePixels::Index((**img).clone()))
+                                .collect();
+                            // Deduplicate trailing identical palettes to keep metadata compact.
+                            let mut palettes: Vec<Vec<u32>> = Vec::new();
+                            let all_same = indexed
+                                .frames
+                                .first()
+                                .is_some_and(|(_, first)| indexed.frames.iter().all(|(_, p)| p == first));
+                            let pal_iter: &[(Arc<tile_render::IndexImage>, Palette)] = if all_same {
+                                &indexed.frames[..1]
+                            } else {
+                                &indexed.frames
+                            };
+                            for (_, pal) in pal_iter {
+                                palettes.push(
+                                    pal.0
+                                        .iter()
+                                        .map(|c| u32::from_le_bytes([c.0, c.1, c.2, 255]))
+                                        .collect(),
+                                );
+                            }
+                            let entry = render_desc::cache::SourceCacheEntry {
+                                frames,
+                                palettes,
+                                trims: Vec::new(),
+                                sample_boxes: Vec::new(),
+                            };
+                            if let Err(e) = render_desc::cache::write_source_cache_with_threads(
+                                &path,
+                                key_u64,
+                                &[stamp],
+                                &entry,
+                                2,
+                            ) {
+                                log::debug!("source cache {}: {e}", path.display());
+                            } else {
+                                prune_source_cache(&dir, MAX_SOURCE_CACHE_FILES);
+                            }
+                        }
+                        SourceWriteTask::Flush(ack) => {
+                            let _ = ack.try_send(());
+                        }
+                    }
+                }
+            });
+        spawned.ok().map(|_| tx)
+    })
+    .as_ref()
+}
+
+#[cfg(feature = "render-desc")]
+fn prune_source_cache(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("rdsrc") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(feature = "render-desc")]
+fn rdsrc_enqueue_write(resolved: &Path, id_key: &str, stamp: Option<FileStamp>, indexed: Arc<IndexedFlc>) {
+    if stamp.is_none() {
+        return;
+    }
+    let Some(dir) = source_cache_dir() else {
+        return;
+    };
+    let Some(live_stamp) = rdsrc_file_stamp(resolved) else {
+        return;
+    };
+    let key_u64 = render_desc::cache::source_cache_key(id_key, &toml::Table::new());
+    let path = dir.join(format!("{key_u64:016x}.rdsrc"));
+    if let Some(tx) = rdsrc_writer_tx() {
+        let _ = tx.try_send(SourceWriteTask::Write { dir, path, key_u64, stamp: live_stamp, indexed });
+    }
+}
+
+/// Clears the global animation cache (for benchmarks and cold-start tests).
+pub fn clear_memory_cache() {
     let evicted = {
         let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert_indexed(id_key, source_key, stamp, fp, Arc::clone(&indexed), tick)
+        let old = std::mem::replace(&mut *guard, AnimCache::new(MAX_ANIM_BYTES, MAX_ANIM_ENTRIES));
+        old
     };
     drop(evicted);
-    Ok(indexed)
 }
 
 /// Returns the already-cached zero-copy [`IndexedFlc`] if `source` is present
@@ -697,6 +983,49 @@ mod tests {
         assert_eq!(third.width, 6);
         assert_eq!(sample("unit.flc", 0, 1, 1, None).unwrap().unwrap().0, 9);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "render-desc")]
+    #[test]
+    fn rdsrc01_helper_roundtrips_multi_frame_flc_and_invalidates_on_stamp_change() {
+        let dir = std::env::temp_dir().join(format!("civ3-rdsrc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let flc_path = dir.join("multi.flc");
+        std::fs::write(&flc_path, synthetic_flc(4, 4, 11)).unwrap();
+        let stamp = rdsrc_file_stamp(&flc_path).unwrap();
+        let key_u64 = render_desc::cache::source_cache_key("multi.flc", &toml::Table::new());
+        let cache_path = dir.join(format!("{key_u64:016x}.rdsrc"));
+        let entry = render_desc::cache::SourceCacheEntry {
+            frames: vec![
+                render_desc::cache::CachedFramePixels::Index(tile_render::IndexImage {
+                    width: 4,
+                    height: 4,
+                    pixels: vec![11u8; 16],
+                }),
+                render_desc::cache::CachedFramePixels::Index(tile_render::IndexImage {
+                    width: 4,
+                    height: 4,
+                    pixels: vec![22u8; 16],
+                }),
+            ],
+            palettes: vec![vec![u32::from_le_bytes([10, 20, 30, 255]); 256]],
+            trims: Vec::new(),
+            sample_boxes: Vec::new(),
+        };
+        render_desc::cache::write_source_cache_with_threads(&cache_path, key_u64, &[stamp.clone()], &entry, 1).unwrap();
+        let hit = render_desc::cache::read_source_cache_with_threads(&cache_path, key_u64, 1, |s| {
+            rdsrc_stamps_match(s, &stamp)
+        });
+        assert_eq!(hit, Some(entry));
+        // Mutating file size invalidates the stamp cleanly.
+        std::fs::write(&flc_path, synthetic_flc(6, 4, 11)).unwrap();
+        let new_stamp = rdsrc_file_stamp(&flc_path).unwrap();
+        assert!(render_desc::cache::read_source_cache_with_threads(&cache_path, key_u64, 1, |s| {
+            rdsrc_stamps_match(s, &new_stamp)
+        })
+        .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -348,11 +348,19 @@ impl Preload {
         if !rest.is_empty() {
             interface.push_back(Item::Screen(rest));
         }
-        interface.extend(
-            list.fonts
-                .iter()
-                .map(|(s, c, b)| Item::Font(s.clone(), *c, *b)),
-        );
+        let mut seen_dual_styles = BTreeSet::new();
+        for (s, c, b) in &list.fonts {
+            if b.is_none() {
+                let resolved = FontStyle {
+                    height: civ3_assets::fonts::available_height(s),
+                    ..s.clone()
+                };
+                if !seen_dual_styles.insert(civ3_assets::fonts::cache_stem(&resolved)) {
+                    continue;
+                }
+            }
+            interface.push_back(Item::Font(s.clone(), *c, *b));
+        }
         Self::from_tiers(
             [Tier {
                 name: "interface",
