@@ -374,6 +374,9 @@ pub struct Prefs {
     /// The first run's Preferences are still to be shown
     /// (`Settings::first_run`): they open on the Resolution tab.
     first_run: bool,
+    /// First-run display scale adjustment is still waiting for the initial
+    /// `Input::Window` event (even if Preferences opened first under load).
+    first_run_scale_pending: bool,
     /// The game runs on macOS (under Wine), which shows the settings only
     /// it has (`HOST_MACOS`).
     host_macos: bool,
@@ -445,7 +448,7 @@ impl Prefs {
         }
         log::info!("settings: {}", path.display());
         let panels = Panels::parse(PANELS).inspect_err(|e| log::error!("preferences panel: {e}")).ok();
-        Prefs { panels, state: PanelState::default(), effective: settings.clone(), settings, preview: None, preview_session: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64, preview_id: 0, draft: None, previews: BTreeMap::new(), native_original: None, native_current: None, native_pending: false, native_mouse_held: false, native_delivery: delivery::Delivery::default(), native_buttons: Vec::new(), native_button_press: None, form: None, confirming_discard: false, closing: false, native_accept: false, dialog_keys: BTreeSet::new(), path, tab: TAB_GAME.into(), open: None, window: (0, 0), covered: false, covered_waiting: false, covered_releases: Vec::new(), deferred_inputs: VecDeque::new(), deferred_since: None, stale_releases: Vec::new(), last_modal: None, ctrl: false, shift: false, native: false, first_run, host_macos: host_macos() }
+        Prefs { panels, state: PanelState::default(), effective: settings.clone(), settings, preview: None, preview_session: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64, preview_id: 0, draft: None, previews: BTreeMap::new(), native_original: None, native_current: None, native_pending: false, native_mouse_held: false, native_delivery: delivery::Delivery::default(), native_buttons: Vec::new(), native_button_press: None, form: None, confirming_discard: false, closing: false, native_accept: false, dialog_keys: BTreeSet::new(), path, tab: TAB_GAME.into(), open: None, window: (0, 0), covered: false, covered_waiting: false, covered_releases: Vec::new(), deferred_inputs: VecDeque::new(), deferred_since: None, stale_releases: Vec::new(), last_modal: None, ctrl: false, shift: false, native: false, first_run, first_run_scale_pending: first_run, host_macos: host_macos() }
     }
 
     /// Whether the first run's Preferences are still to be shown (the
@@ -617,14 +620,20 @@ impl Prefs {
                     // displays (matching tsneo). On 1x displays, switch the
                     // default 192 px Retina cursor to the system cursor size
                     // so it is not oversized on first launch.
-                    if self.first_run && !self.native {
+                    if self.first_run_scale_pending && !self.native {
+                        self.first_run_scale_pending = false;
                         let default_cursor = civ3_ui::viewer::default_settings().display.cursor_size;
                         if scale_milli < 1500 && self.settings.display.cursor_size == default_cursor {
                             self.settings.display.cursor_size = viewer_settings::Display::SYSTEM_CURSOR_SIZE;
                             if let Some(draft) = &mut self.draft {
-                                draft.display.cursor_size = self.settings.display.cursor_size;
+                                if draft.display.cursor_size == default_cursor {
+                                    draft.display.cursor_size = self.settings.display.cursor_size;
+                                }
                             }
                             self.project_settings();
+                            if !self.first_run {
+                                self.save();
+                            }
                         }
                         log::info!(
                             "settings: first run on a desktop at {scale_milli}‰: resolution={:?} cursor_size={}",
@@ -4061,6 +4070,27 @@ mod tests {
         p.action("accept", &mut Vec::new());
         assert_eq!(Settings::load(&path).unwrap().resolution.pixel_scale,3);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn late_first_run_window_scale_still_updates_1x_cursor_default() {
+        let dir = std::env::temp_dir().join(format!("civ3r-prefs-late-scale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.toml");
+        let mut p = Prefs::load(path.clone());
+        assert!(p.first_run_pending());
+        // Simulate Preferences opening before Input::Window arrives (e.g. under heavy load).
+        let frame = frame_with_screen((0, 0), (1024, 768), Some((0, 0)));
+        p.update(Some(&frame), Some(FORM), (1024, 768), None);
+        assert!(!p.first_run_pending());
+        assert_eq!(p.settings().display.cursor_size, 192);
+        assert_eq!(p.editing().display.cursor_size, 192);
+        // Late Input::Window on a 1x display must still switch cursor_size to System (0) and persist it.
+        p.route(vec![Input::Window { width: 1024, height: 768, scale_milli: 1000 }], (1024, 768));
+        assert_eq!(p.settings().display.cursor_size, viewer_settings::Display::SYSTEM_CURSOR_SIZE);
+        assert_eq!(p.editing().display.cursor_size, viewer_settings::Display::SYSTEM_CURSOR_SIZE);
+        assert_eq!(Settings::load(&path).unwrap().display.cursor_size, viewer_settings::Display::SYSTEM_CURSOR_SIZE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }
