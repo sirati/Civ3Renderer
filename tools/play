@@ -210,7 +210,11 @@ mkdir -p "$private_conquests/Saves/Auto" "$home/logs"
 
 link_if_missing() {
   local src=$1 dst=$2
-  [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$src" "$dst"
+  if [ -L "$dst" ]; then
+    ln -sfn "$src" "$dst"
+  elif [ ! -e "$dst" ]; then
+    ln -s "$src" "$dst"
+  fi
 }
 
 for entry in "$GAME_ROOT"/*; do

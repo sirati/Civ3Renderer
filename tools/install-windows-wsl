@@ -150,15 +150,27 @@ backup_dll() {
   echo "Backed up $(basename "$existing_cur") -> $backup"
 }
 
-echo "==> Copying Windows runtime files out of WSL to $runtime_wsl..."
-mkdir -p "$runtime_wsl"
-cp -R --no-preserve=mode "$dist/." "$runtime_wsl/"
+stage_wsl=""
+cleanup_stage() {
+  if [ -n "$stage_wsl" ] && [ -d "$stage_wsl" ]; then
+    find "$stage_wsl" -depth -delete 2>/dev/null || true
+  fi
+}
+trap cleanup_stage EXIT
 
 ps_ran=0
 ps_failed=0
 if [ "$no_register" = 0 ] && command -v powershell.exe >/dev/null 2>&1; then
+  echo "==> Staging Windows bundle for clean upgrade..."
+  stage_parent=$(dirname "$runtime_wsl")
+  mkdir -p "$stage_parent"
+  stage_wsl="$stage_parent/.civ3r-stage-$$"
+  find "$stage_wsl" -depth -delete 2>/dev/null || true
+  mkdir -p "$stage_wsl"
+  cp -R --no-preserve=mode "$dist/." "$stage_wsl/"
+
   echo "==> Running Windows installer via PowerShell..."
-  ps_script_win=$(to_win_path "$runtime_wsl/install-windows.ps1")
+  ps_script_win=$(to_win_path "$stage_wsl/install-windows.ps1")
   if powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$ps_script_win" \
     -GameDir "$conquests_win" -RuntimeDir "$runtime_win"; then
     ps_ran=1
@@ -169,6 +181,15 @@ if [ "$no_register" = 0 ] && command -v powershell.exe >/dev/null 2>&1; then
 fi
 
 if [ "$ps_ran" = 0 ]; then
+  echo "==> Copying Windows runtime files out of WSL to $runtime_wsl..."
+  mkdir -p "$runtime_wsl"
+  for sub in dllpath runtime directplay; do
+    if [ -d "$dist/$sub" ] && [ -d "$runtime_wsl/$sub" ]; then
+      find "$runtime_wsl/$sub" -depth -delete 2>/dev/null || true
+    fi
+  done
+  cp -R --no-preserve=mode "$dist/." "$runtime_wsl/"
+
   echo "==> Installing DLLs into $conquests_dir..."
   backup_dll "$conquests_dir" "IFC23.dll" "ifc23_orig.dll"
   backup_dll "$conquests_dir" "sound.dll" "sound_orig.dll"

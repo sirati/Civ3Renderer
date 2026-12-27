@@ -217,7 +217,7 @@ This script from [Civ3Renderer-installer](https://github.com/sirati/Civ3Renderer
 
    ```sh
    docker cp civ3r-nix-builder:/work/Civ3Renderer/dist/civ3renderer_0.1.0_amd64.deb ./
-   sudo apt install ./civ3renderer_0.1.0_amd64.deb
+   sudo apt install --reinstall ./civ3renderer_0.1.0_amd64.deb
    ```
 
    Running the `.deb` launcher (`civ3renderer`) requires Wine 10+ with 64-bit WoW64 and Wayland support (such as WineHQ `winehq-stable` / `winehq-devel`); stock Ubuntu 24.04 `wine` 9.0 lacks WoW64, so install WineHQ or launch via `nix run .#play`.

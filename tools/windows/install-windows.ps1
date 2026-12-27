@@ -141,11 +141,78 @@ $RegSvr = Join-Path $SysRoot "SysWOW64\regsvr32.exe"
 $DpSrc = Join-Path $RuntimeDir "directplay"
 $DpDst = Join-Path $RuntimeDir "runtime\native-wine\i386-windows"
 
+function Test-DirectPlayClsidValid {
+    param(
+        [string]$Clsid,
+        [string]$SysRoot,
+        [string]$DpDir
+    )
+    $keyPath = "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\$Clsid\InprocServer32"
+    if (-not (Test-Path -LiteralPath $keyPath)) {
+        return $false
+    }
+    try {
+        $item = Get-ItemProperty -LiteralPath $keyPath -ErrorAction Stop
+        $prop = $item.PSObject.Properties['(default)']
+        if (-not $prop -or [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+            return $false
+        }
+        $raw = ([string]$prop.Value).Trim().Trim('"').Trim()
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return $false
+        }
+        $expanded = [Environment]::ExpandEnvironmentVariables($raw)
+        if ($expanded.Contains('\') -or $expanded.Contains('/') -or $expanded.Contains(':')) {
+            if ([IO.File]::Exists($expanded)) {
+                return $true
+            }
+            $normRoot = $SysRoot.TrimEnd('\', '/')
+            $sys32Prefix = "$normRoot\system32\"
+            if ($expanded.Replace('/', '\').ToLowerInvariant().StartsWith($sys32Prefix.ToLowerInvariant())) {
+                $rest = $expanded.Replace('/', '\').Substring($sys32Prefix.Length)
+                if ([IO.File]::Exists((Join-Path "$normRoot\SysWOW64" $rest))) {
+                    return $true
+                }
+            }
+            return $false
+        }
+        if ([IO.File]::Exists((Join-Path "$SysRoot\SysWOW64" $expanded))) {
+            return $true
+        }
+        if ([IO.File]::Exists((Join-Path $DpDir $expanded))) {
+            return $true
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Test-DirectPlayRegistered {
+    param(
+        [string]$SysRoot,
+        [string]$DpDir
+    )
+    if (-not (Test-Path -LiteralPath "HKLM:\SOFTWARE\WOW6432Node\Microsoft\DirectPlay8\Service Providers")) {
+        return $false
+    }
+    foreach ($clsid in @(
+        "{286F484D-375E-4458-A272-B138E2F80A6A}",
+        "{EBFE7BA0-628D-11D2-AE0F-006097B01411}",
+        "{D1EB6D20-8923-11D0-9D97-00A0C90A43CB}"
+    )) {
+        if (-not (Test-DirectPlayClsidValid -Clsid $clsid -SysRoot $SysRoot -DpDir $DpDir)) {
+            return $false
+        }
+    }
+    return $true
+}
+
 if (Test-Path -LiteralPath $DpSrc) {
     New-Item -ItemType Directory -Path $DpDst -Force | Out-Null
     Copy-Item -Path (Join-Path $DpSrc "*") -Destination $DpDst -Force
 
-    $DpRegistered = Test-Path -LiteralPath "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\{286F484D-375E-4458-A272-B138E2F80A6A}"
+    $DpRegistered = Test-DirectPlayRegistered -SysRoot $SysRoot -DpDir $DpDst
     if ((-not $NoRegister) -and (-not $DpRegistered)) {
         if (Test-Path -LiteralPath $RegSvr) {
             Write-Host "Registering DirectPlay 8 DLLs in the 32-bit registry view..."
