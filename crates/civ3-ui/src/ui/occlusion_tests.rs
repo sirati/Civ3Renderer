@@ -175,10 +175,10 @@ impl Plain {
                 let source = Source::File { retained:None,path: model.files[&from].clone(), rect: src, mask: None, palette: None, opacity: 255 };
                 self.push(model, Op::Image { source, x, y, keyed });
             }
-            Event::FlcBlit { flic, chunk, x, y, clip, plain, .. } => {
+            Event::FlcBlit { flic, chunk, x, y, clip, size, plain, .. } => {
                 let path = model.flcs[&flic].clone();
                 self.ops.retain(|op| !matches!(op, Op::Flc { path: p, x: px, y: py, .. } if *p == path && (*px, *py) == (x, y)));
-                self.push(model, Op::Flc { path, chunk, x, y, clip, plain });
+                self.push(model, Op::Flc { path, chunk, x, y, clip, size, plain });
             }
             other => unreachable!("not generated: {other:?}"),
         }
@@ -210,7 +210,16 @@ fn random_draws(seed: u32, n: usize, (cw, ch): (i32, i32), canvas: u32, small_on
             12 | 13 => Event::Text { canvas, run: TextRun { x, y, color: [0; 3], face: "Times".into(), height: -12, weight: 400, italic: false, underline: false, text: "ab".repeat(1 + rnd(4) as usize), backdrop: None } },
             14 | 15 => Event::Blit { sprite: 20 + rnd(2) as u32, canvas, x: x - x % 8, y: y - y % 8, clip: None, palette: None },
             16 | 17 => Event::Copy { from: 10 + rnd(2) as u32, src: [rnd(8), rnd(8), 1 + rnd(30), 1 + rnd(30)], canvas, x: x - x % 4, y: y - y % 4, keyed: rnd(2) == 0 },
-            _ => Event::FlcBlit { flic: 30, chunk: rnd(5) as u32, canvas, x: x - x % 16, y: y - y % 16, clip: None, plain: rnd(2) == 0 },
+            _ => Event::FlcBlit {
+                flic: 30,
+                chunk: rnd(5) as u32,
+                canvas,
+                x: x - x % 16,
+                y: y - y % 16,
+                clip: None,
+                size: (rnd(2) == 0).then_some((48, 52)),
+                plain: rnd(2) == 0,
+            },
         }
     }).collect()
 }

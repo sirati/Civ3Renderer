@@ -279,10 +279,35 @@ pub(crate) fn c_string(p: u32) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Default Win32 image base of `Civ3Conquests.exe`.
+const IMAGE_BASE: u32 = 0x0040_0000;
+
+fn find_cached_in(
+    cache: &std::sync::OnceLock<Option<C3xState>>,
+    probe: impl FnOnce() -> Result<Option<C3xState>, Civ3Error>,
+) -> Result<Option<C3xState>, Civ3Error> {
+    if let Some(found) = cache.get() {
+        return Ok(*found);
+    }
+    let found = probe()?;
+    let _ = cache.set(found);
+    Ok(found)
+}
+
 impl C3xState {
     /// C3X's state in the exe at `image_base`, if it matches either the R28
-    /// (`0x8e500`) or post-R28 master (`0x8e580`) layout.
+    /// (`0x8e500`) or post-R28 master (`0x8e580`) layout. Results for the main
+    /// executable (`IMAGE_BASE`, including `None` and the single unsupported
+    /// layout log line) are cached once per process.
     pub fn find(image_base: u32) -> Result<Option<C3xState>, Civ3Error> {
+        if image_base == IMAGE_BASE {
+            static CACHED: std::sync::OnceLock<Option<C3xState>> = std::sync::OnceLock::new();
+            return find_cached_in(&CACHED, || Self::find_uncached(image_base));
+        }
+        Self::find_uncached(image_base)
+    }
+
+    fn find_uncached(image_base: u32) -> Result<Option<C3xState>, Civ3Error> {
         let Some((va, size)) = section(image_base, b".c3xdat\0")? else { return Ok(None) };
         let base = Ptr32::<u8>::new(va);
         let version: i32 = base.offset::<i32>(X::STATE_MOD_VERSION)?.read()?;
@@ -761,5 +786,41 @@ mod tests {
         assert_eq!(&text_buf[0x20..0x25], &[0xE9, 0x11, 0x22, 0x33, 0x44]);
         assert_eq!(&rdata_buf[0x40..0x44], &0x7788_99AAu32.to_le_bytes());
         assert_eq!(&core_buf[0x80..0x85], &[0xE8, 0x01, 0x02, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn find_cached_in_caches_none_and_some_and_retries_err() {
+        // Caches Ok(None) after a single probe.
+        let none_cache = std::sync::OnceLock::new();
+        let mut probes = 0;
+        for _ in 0..5 {
+            let found = find_cached_in(&none_cache, || {
+                probes += 1;
+                Ok(None)
+            })
+            .unwrap();
+            assert!(found.is_none());
+        }
+        assert_eq!(probes, 1, "Ok(None) must be cached after first probe");
+
+        // Transient Err is NOT cached; subsequent Ok(Some) is cached once.
+        let some_cache = std::sync::OnceLock::new();
+        let mut calls = 0;
+        assert!(find_cached_in(&some_cache, || {
+            calls += 1;
+            Err(Civ3Error::NoGame)
+        }).is_err());
+        let expected = C3xState { base: Ptr32::new(0x00D0_0000), layout: X::StateLayout::POST_R28 };
+        for _ in 0..4 {
+            let got = find_cached_in(&some_cache, || {
+                calls += 1;
+                Ok(Some(expected))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(format!("{:?}", got.base), format!("{:?}", expected.base));
+            assert_eq!(got.layout, expected.layout);
+        }
+        assert_eq!(calls, 2, "Err retries once, then Ok(Some) is cached");
     }
 }

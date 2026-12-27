@@ -209,7 +209,7 @@ impl AnimCache {
         bytes_fp: Option<BytesFingerprint>,
         anim: Arc<flc::Flc>,
         tick: u64,
-    ) {
+    ) -> Vec<CachedAnim> {
         let approx_bytes = approx_flc_bytes(&anim);
         #[cfg(feature = "render-desc")]
         let indexed = Arc::new(flc_to_indexed(&anim));
@@ -223,7 +223,7 @@ impl AnimCache {
             indexed,
             approx_bytes,
             tick,
-        );
+        )
     }
 
     #[cfg(feature = "render-desc")]
@@ -235,7 +235,7 @@ impl AnimCache {
         bytes_fp: Option<BytesFingerprint>,
         indexed: Arc<IndexedFlc>,
         tick: u64,
-    ) {
+    ) -> Vec<CachedAnim> {
         let approx_bytes = approx_indexed_bytes(&indexed);
         self.insert_raw(
             id_key,
@@ -246,7 +246,7 @@ impl AnimCache {
             indexed,
             approx_bytes,
             tick,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -260,14 +260,16 @@ impl AnimCache {
         #[cfg(feature = "render-desc")] indexed: Arc<IndexedFlc>,
         approx_bytes: usize,
         tick: u64,
-    ) {
+    ) -> Vec<CachedAnim> {
+        let mut evicted = Vec::new();
         if let Some(old) = self.entries.remove(&id_key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
-            for alias in old.aliases {
-                if self.by_alias.get(&alias).is_some_and(|id| id == &id_key) {
-                    self.by_alias.remove(&alias);
+            for alias in &old.aliases {
+                if self.by_alias.get(alias).is_some_and(|id| id == &id_key) {
+                    self.by_alias.remove(alias);
                 }
             }
+            evicted.push(old);
         }
         let mut aliases = Vec::new();
         if source_key != id_key {
@@ -288,10 +290,11 @@ impl AnimCache {
                 aliases,
             },
         );
-        self.evict_excluding(&id_key);
+        self.evict_excluding(&id_key, &mut evicted);
+        evicted
     }
 
-    fn evict_excluding(&mut self, keep_key: &str) {
+    fn evict_excluding(&mut self, keep_key: &str, evicted: &mut Vec<CachedAnim>) {
         while self.entries.len() > 1
             && (self.total_bytes > self.max_bytes || self.entries.len() > self.max_entries)
         {
@@ -306,11 +309,12 @@ impl AnimCache {
             };
             if let Some(old) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes);
-                for alias in old.aliases {
-                    if self.by_alias.get(&alias).is_some_and(|id| id == &victim) {
-                        self.by_alias.remove(&alias);
+                for alias in &old.aliases {
+                    if self.by_alias.get(alias).is_some_and(|id| id == &victim) {
+                        self.by_alias.remove(alias);
                     }
                 }
+                evicted.push(old);
             }
         }
     }
@@ -417,8 +421,11 @@ pub fn animation_from_file(files: &GameFiles, source: &str) -> Result<Arc<flc::F
         Some(a) => a,
         None => Arc::new(flc::decode(&bytes).map_err(|e| format!("{source}: {e}"))?),
     };
-    let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    guard.insert(id_key, source_key, stamp, Some(fp), Arc::clone(&anim), tick);
+    let evicted = {
+        let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(id_key, source_key, stamp, Some(fp), Arc::clone(&anim), tick)
+    };
+    drop(evicted);
     Ok(anim)
 }
 
@@ -487,9 +494,23 @@ pub fn animation_indexed_from_file(files: &GameFiles, source: &str) -> Result<Ar
             Arc::new(flc_into_indexed(decoded))
         }
     };
-    let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    guard.insert_indexed(id_key, source_key, stamp, fp, Arc::clone(&indexed), tick);
+    let evicted = {
+        let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert_indexed(id_key, source_key, stamp, fp, Arc::clone(&indexed), tick)
+    };
+    drop(evicted);
     Ok(indexed)
+}
+
+/// Returns the already-cached zero-copy [`IndexedFlc`] if `source` is present
+/// in cache with a matching file stamp, without reading or decoding from disk.
+#[cfg(feature = "render-desc")]
+pub fn peek_indexed(files: &GameFiles, source: &str) -> Option<Arc<IndexedFlc>> {
+    let resolved = files.resolve(source).ok()?;
+    let stamp = file_stamp(&resolved)?;
+    let id_key = key(&resolved.to_string_lossy());
+    let guard = ANIM_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    guard.get_indexed_by_file_stamp(&id_key, stamp, next_tick())
 }
 
 /// Returns `(width, height, frame_count)` if `source` is already cached and its
@@ -532,8 +553,11 @@ pub fn animation(source: &str, identity: &str, bytes: &[u8]) -> Result<Arc<flc::
     }
 
     let anim = Arc::new(flc::decode(bytes)?);
-    let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    guard.insert(id_key, source_key, None, Some(fp), Arc::clone(&anim), tick);
+    let evicted = {
+        let mut guard = ANIM_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(id_key, source_key, None, Some(fp), Arc::clone(&anim), tick)
+    };
+    drop(evicted);
     Ok(anim)
 }
 

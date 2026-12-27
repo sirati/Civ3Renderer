@@ -7,6 +7,22 @@ use std::sync::Arc;
 use render_desc::Compiled;
 use scene::{Driver, Input, Scene, Update};
 
+/// Area in pixels of one atlas page of `compiled` (used to translate pixel
+/// budgets into index-page reserves without hardcoding 2048).
+pub fn atlas_page_area(compiled: &Compiled) -> u64 {
+    let side = if compiled.atlas.page_size > 0 { u64::from(compiled.atlas.page_size) } else { 2048 };
+    side * side
+}
+
+/// Bounded index-page reserve requested ahead of current atlas usage.
+pub fn reserve_index_pages(used: u64, ahead: u64, budget: u64, page: u64) -> u32 {
+    let page = page.max(1);
+    let room = used.saturating_add(ahead.saturating_mul(5) / 4).min(budget.max(used));
+    let used_pages = u32::try_from(used / page).unwrap_or(u32::MAX);
+    let wanted_pages = u32::try_from(room / page).unwrap_or(u32::MAX).saturating_add(1);
+    wanted_pages.min(used_pages.saturating_add(8))
+}
+
 /// The publisher's bell: rung when there is something new to show (the
 /// game presented a changed frame, input arrived, a preview stage is
 /// ready); the publisher waits for it between its rounds, at most its poll
@@ -67,6 +83,8 @@ enum Push {
 }
 
 static PUSH: std::sync::OnceLock<Push> = std::sync::OnceLock::new();
+static HEARTBEAT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HEARTBEAT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hands `updates` to the viewer now, from any thread, not with the
 /// publisher's next round (what must not wait for it: a unit's walk,
@@ -82,6 +100,43 @@ pub fn push(updates: Vec<Update>) -> bool {
             lib.call(civ3r_native::CALL_PUSH, &mut args) == 0
         }
         None => false,
+    }
+}
+
+/// Whether the decoupled heartbeat thread is delivering `Update::Host` via
+/// [`push`] (so the publisher thread does not need to send redundant heartbeats
+/// unless push is unavailable, e.g. external viewer or older native library).
+pub fn heartbeat_active() -> bool {
+    HEARTBEAT_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Starts a lightweight background thread (`civ3r-heartbeat`) that periodically
+/// pushes `Update::Host` via [`push`] so slow scene-building rounds on the
+/// publisher thread never cause false "host appears busy" warnings. Stops
+/// cleanly when `SESSION.ending()` becomes true.
+pub fn start_heartbeat(interval: std::time::Duration, in_process: bool) {
+    if HEARTBEAT_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("civ3r-heartbeat".into()).spawn(move || {
+        while !crate::session_end::SESSION.ending() {
+            std::thread::sleep(interval);
+            if crate::session_end::SESSION.ending() {
+                break;
+            }
+            if PUSH.get().is_some() {
+                let render_errors = if in_process { 0 } else { render_errors::total() as u32 };
+                let status = scene::HostStatus { render_errors, ..crate::heartbeat::status() };
+                if push(vec![Update::Host(status)]) {
+                    HEARTBEAT_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+        HEARTBEAT_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    });
+    if let Err(e) = spawned {
+        HEARTBEAT_STARTED.store(false, std::sync::atomic::Ordering::Release);
+        log::warn!("heartbeat thread unavailable ({e}): publisher will send host status");
     }
 }
 
@@ -238,6 +293,34 @@ impl Presenter {
     /// ever named by a scene, nor is such an addition sent.
     pub fn abandon_assets(&mut self, generation: u64) {
         self.tables.abandon(generation);
+        if self.announced >= generation {
+            self.announced = self.generation;
+        }
+    }
+
+    /// Recovers from a failed (non-superseded) replacement whole `generation`
+    /// by rolling `Tables` back to the previously adopted table when possible,
+    /// and resetting `announced` so `preload_pipeline_ready` does not stall.
+    pub fn recover_failed_whole(&mut self, generation: u64) -> bool {
+        let recovered = self.tables.rollback_whole(generation);
+        if self.announced >= generation {
+            self.announced = self.generation;
+        }
+        recovered
+    }
+
+    /// Drops a single failed addition `generation` from the pending table
+    /// queue so later additions to the same table are not blocked.
+    pub fn fail_growth(&mut self, generation: u64) {
+        self.tables.drop_growth(generation);
+        if self.announced == generation {
+            self.announced = self.generation;
+        }
+    }
+
+    /// The whole-description generation currently targeted by additions.
+    pub fn latest_whole(&self) -> u64 {
+        self.tables.latest()
     }
 
     /// Whether a prepared result belongs to a table replaced or abandoned.
@@ -508,6 +591,35 @@ impl Tables {
         self.of.retain(|_, whole| *whole != generation);
     }
 
+    /// Rolls back a failed non-superseded whole description `generation` to
+    /// the previously adopted table if one exists; otherwise abandons it.
+    pub fn rollback_whole(&mut self, generation: u64) -> bool {
+        self.of.retain(|_, whole| *whole != generation);
+        if generation == self.latest && self.adopted != 0 && self.adopted != generation {
+            self.latest = self.adopted;
+            self.abandoned = false;
+            true
+        } else {
+            if generation == self.latest {
+                self.abandoned = true;
+            }
+            false
+        }
+    }
+
+    /// Drops a single failed addition `generation` from `self.of` so later
+    /// additions to the same table are not blocked by `EARLIER_GROWTH`.
+    pub fn drop_growth(&mut self, generation: u64) {
+        if self.of.get(&generation).is_some_and(|&whole| whole != generation) {
+            self.of.remove(&generation);
+        }
+    }
+
+    /// The latest whole-description generation.
+    pub fn latest(&self) -> u64 {
+        self.latest
+    }
+
     /// Whether a result can be discarded without waiting for its upload.
     pub fn superseded(&self, generation: u64) -> bool {
         self.abandoned || self.of.get(&generation).is_none_or(|whole| *whole != self.latest)
@@ -588,6 +700,10 @@ impl Native {
     #[cfg(all(windows, target_arch = "x86"))]
     pub fn load(fullscreen: bool) -> Result<Native, String> {
         let lib = wine_unixlib::pe::UnixLib::load("civ3r_native.dll").map_err(|s| format!("civ3r_native.dll: status {s:#x}"))?;
+        let mut limits = civ3r_native::Limits::default();
+        if lib.call(civ3r_native::CALL_LIMITS, &mut limits) == 0 && limits._pad & civ3r_native::LIMIT_PUSH != 0 {
+            let _ = PUSH.set(Push::Native(lib));
+        }
         Ok(Native { lib, upload_status: None, fullscreen, input: vec![0; 64 * 1024], log: vec![0; 16 * 1024], quit_reported: false, arriving: None })
     }
 
@@ -830,7 +946,7 @@ mod tests {
         presenter.announced = 9;
         presenter.tables.prepare(9, false);
         presenter.abandon_assets(9);
-        assert!(!presenter.preload_ready(), "background preload still honors global backpressure");
+        assert!(presenter.preload_ready(), "abandoned art must not stall preload_pipeline_ready");
         assert!(presenter.current_assets_ready(), "latest preview replacement must recover without waiting for canceled optional art");
     }
 
@@ -992,6 +1108,7 @@ mod table_tests {
             pixels: false,
             max_page: render_desc::ANY_DEVICE_PAGE,
             generation,
+            base_generation: None,
             token: None,
             reason: "test".into(),
             wanted: Instant::now(),
@@ -1033,5 +1150,59 @@ mod table_tests {
         // renderer replaced 1 by 2, which this side then gave up.
         assert!(adopted.is_empty(), "{adopted:?}");
         assert!(!tables.prepare(4, true), "nothing more grows the table given up");
+    }
+
+    #[test]
+    fn failed_whole_rollback_and_failed_growth_keep_tables_and_preload_pipeline_unblocked() {
+        let mut t = Tables::adopted(1);
+        assert_eq!(t.latest(), 1);
+        // Replacement whole (2) fails with a non-STOPPED error: rollback restores table 1.
+        assert!(t.prepare(2, false));
+        assert_eq!(t.latest(), 2);
+        assert!(t.rollback_whole(2));
+        assert_eq!(t.latest(), 1);
+        assert!(t.prepare(3, true), "additions after rollback still target table 1");
+        assert_eq!(t.adopt(3), Ok(()));
+
+        // A single failed growth (4) is dropped without blocking later growth (5).
+        assert!(t.prepare(4, true));
+        assert!(t.prepare(5, true));
+        t.drop_growth(4);
+        assert_eq!(t.adopt(5), Ok(()));
+
+        // Abandoning or recovering resets `announced` so `preload_pipeline_ready` never stalls.
+        let (driver, _display) = scene::connect();
+        let mut presenter = super::Presenter {
+            sink: super::Sink::InProcess { assets: tile_viewer::Assets::pending(), driver },
+            sent: scene::Scene::default(),
+            generation: 1,
+            prepared: 1,
+            announced: 1,
+            tables: Tables::adopted(1),
+            sent_patches: Default::default(),
+            reserve: 0,
+            stats: super::PublishStats::default(),
+        };
+        presenter.tables.prepare(2, false);
+        presenter.announced = 2;
+        assert!(presenter.recover_failed_whole(2));
+        assert_eq!(presenter.announced, 1);
+        presenter.tables.prepare(3, false);
+        presenter.announced = 3;
+        presenter.abandon_assets(3);
+        assert_eq!(presenter.announced, 1);
+    }
+
+    #[test]
+    fn reserve_index_pages_uses_actual_page_size_and_caps_ahead() {
+        let page_2048 = 2048u64 * 2048;
+        let page_3328 = 3328u64 * 3328;
+        // Massive preload budget must never reserve 775 MB up front; capped at used_pages + 8.
+        assert_eq!(super::reserve_index_pages(0, 512 << 20, 1536 << 20, page_2048), 8);
+        assert_eq!(super::reserve_index_pages(4 * page_2048, 512 << 20, 1536 << 20, page_2048), 12);
+        // Smaller ahead request stays below the cap.
+        assert_eq!(super::reserve_index_pages(0, 8 << 20, 1536 << 20, page_2048), 3);
+        // Larger actual page_size produces proportionally fewer pages for the same byte room.
+        assert!(super::reserve_index_pages(0, 20 << 20, 1536 << 20, page_3328) < super::reserve_index_pages(0, 20 << 20, 1536 << 20, page_2048));
     }
 }

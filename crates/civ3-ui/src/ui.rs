@@ -101,8 +101,9 @@ pub enum Event {
     /// Frame `chunk` of animation `flic` drawn with its frame's top-left at
     /// (x, y) of `canvas` (unit pictures in panels).
     /// `plain`: in the file's own colours, no shadow (leader heads), else
-    /// a unit picture.
-    FlcBlit { flic: u32, chunk: u32, canvas: u32, x: i32, y: i32, clip: Option<[i32; 4]>, plain: bool },
+    /// a unit picture. `size`: full frame `(w, h)` when known (`None` in
+    /// legacy traces).
+    FlcBlit { flic: u32, chunk: u32, canvas: u32, x: i32, y: i32, clip: Option<[i32; 4]>, size: Option<(i32, i32)>, plain: bool },
     /// A paint starts: the forms that follow are composed bottom to top.
     PaintBegin,
     /// A form's canvas put on the screen with its (0, 0) at `origin`, clipped
@@ -136,7 +137,7 @@ enum Op {
     Fill { rect: [i32; 4], rgb: [u8; 3], alpha: u8 },
     Text(TextRun, [i32; 4]),
     /// Frame `chunk` of the FLC animation at `path`, its top-left at (x, y).
-    Flc { path: String, chunk: u32, x: i32, y: i32, clip: Option<[i32; 4]>, plain: bool },
+    Flc { path: String, chunk: u32, x: i32, y: i32, clip: Option<[i32; 4]>, size: Option<(i32, i32)>, plain: bool },
 }
 
 /// One thing on the screen.
@@ -152,7 +153,7 @@ pub enum ScreenDraw {
     Fill { rect: [i32; 4], rgb: [u8; 3], alpha: u8, clip: [i32; 4] },
     Text { run: TextRun, clip: [i32; 4] },
     /// Frame `chunk` of the FLC animation at `path`, its top-left at (x, y).
-    Flc { path: String, chunk: u32, x: i32, y: i32, clip: [i32; 4], plain: bool },
+    Flc { path: String, chunk: u32, x: i32, y: i32, clip: [i32; 4], size: Option<(i32, i32)>, plain: bool },
     /// Region `rect` (x, y, w, h) of a surface the game generates itself
     /// (e.g. the minimap), at (x, y).
     Surface { image: u32, rect: [i32; 4], x: i32, y: i32, clip: [i32; 4], size: (i32, i32) },
@@ -1050,14 +1051,16 @@ impl UiModel {
             Event::FlcLoaded { flic, path } => {
                 self.flcs.insert(flic, path);
             }
-            Event::FlcBlit { flic, chunk, canvas, x, y, clip, plain } => {
+            Event::FlcBlit { flic, chunk, canvas, x, y, clip, size, plain } => {
                 if let Some(path) = self.flcs.get(&flic).cloned() {
                     // The next frame of an animation replaces the one there
-                    // (a leader head is redrawn every few frames).
+                    // (a leader head is redrawn every few frames). Clipped
+                    // fragments may sit in later 64-px display-list cells.
                     if let Some(ops) = self.canvases.get_mut(&canvas) {
-                        ops.remove_where([x, y, x, y], |op| matches!(op, Op::Flc { path: p, x: px, y: py, .. } if *p == path && (*px, *py) == (x, y)));
+                        let search = size.map_or(ALL, |(w, h)| [x, y, x + w, y + h]);
+                        ops.remove_where(search, |op| matches!(op, Op::Flc { path: p, x: px, y: py, .. } if *p == path && (*px, *py) == (x, y)));
                     }
-                    self.push(canvas, Op::Flc { path, chunk, x, y, clip, plain });
+                    self.push(canvas, Op::Flc { path, chunk, x, y, clip, size, plain });
                 }
             }
             Event::PaintBegin => self.pending = Some(Vec::new()),
@@ -1221,9 +1224,10 @@ impl UiModel {
         // §16.13), and copies the head's image onto the dialog at every
         // idle pass (15–20 a second). Keeping the older frames would grow
         // the dialog's list until the cap below drops its background.
-        if let Op::Flc { x, y, plain: true, .. } = &op {
+        if let Op::Flc { x, y, size, plain: true, .. } = &op {
             let at = (*x, *y);
-            ops.remove_where([at.0, at.1, at.0, at.1], |o| matches!(o, Op::Flc { x, y, plain: true, .. } if (*x, *y) == at));
+            let search = size.map_or(ALL, |(w, h)| [at.0, at.1, at.0 + w, at.1 + h]);
+            ops.remove_where(search, |o| matches!(o, Op::Flc { x, y, plain: true, .. } if (*x, *y) == at));
         }
         if ops.len() >= MAX_OPS {
             // The initial opaque fill still supplies pixels where later
@@ -1327,8 +1331,11 @@ fn overdraws_itself(op: &Op) -> bool {
         Op::Fill { alpha, .. } => *alpha == 255,
         // A shade darkens what is below it again; colours cover it.
         Op::Image { source: Source::Indexed { indices, .. }, .. } => indices.shade.is_empty(),
+        // Identical text redrawn at the same coordinates and clip on non-opaque
+        // or keyed forms replaces the earlier copy instead of accumulating.
+        Op::Text(_, _) => true,
         Op::Unknown { .. } | Op::KeyClear {..} | Op::Image { source: Source::Surface { .. }, .. }
-        | Op::ResizedImage { source: Source::Surface { .. } | Source::Indexed { .. }, .. } | Op::Text(_, _) | Op::Flc { .. } => false,
+        | Op::ResizedImage { source: Source::Surface { .. } | Source::Indexed { .. }, .. } | Op::Flc { .. } => false,
     }
 }
 
@@ -1341,7 +1348,8 @@ pub fn reaches_clip(d: &ScreenDraw) -> bool {
         ScreenDraw::Indexed { rect, x, y, clip, indices, .. } => { let (w, h) = indices.size(*rect); overlaps([*x, *y, x + w, y + h], clip) },
         ScreenDraw::ResizedImage { x, y, size: (w, h), clip, .. } => overlaps([*x, *y, x + w, y + h], clip),
         ScreenDraw::Fill { rect: [x, y, w, h], clip, .. } => overlaps([*x, *y, x + w, y + h], clip),
-        ScreenDraw::Flc { x, y, clip, .. } => *x < clip[2] && *y < clip[3],
+        ScreenDraw::Flc { x, y, clip, size: Some((w, h)), .. } => overlaps([*x, *y, x + w, y + h], clip),
+        ScreenDraw::Flc { x, y, clip, size: None, .. } => *x < clip[2] && *y < clip[3],
         ScreenDraw::Text { run, clip } => {
             let h = run.height.abs().max(16);
             let w = h * run.text.chars().count() as i32;
@@ -1461,11 +1469,15 @@ fn crop_move(op: Op, window: [i32; 4], (dx, dy): (i32, i32), keyed: bool) -> Opt
             run.y += dy;
             (clip[2] > clip[0] && clip[3] > clip[1]).then_some(Op::Text(run, [clip[0] + dx, clip[1] + dy, clip[2] + dx, clip[3] + dy]))
         }
-        Op::Flc { path, chunk, x, y, clip, plain } => {
-            let inside = x >= window[0] && x < window[2] && y >= window[1] && y < window[3];
+        Op::Flc { path, chunk, x, y, clip, size, plain } => {
             let clip = intersect(clip.unwrap_or(window), window);
+            let clip = match size {
+                Some((w, h)) => intersect(clip, [x, y, x + w, y + h]),
+                None => clip,
+            };
+            let inside = clip[2] > clip[0] && clip[3] > clip[1] && x < clip[2] && y < clip[3];
             let clip = Some([clip[0] + dx, clip[1] + dy, clip[2] + dx, clip[3] + dy]);
-            inside.then_some(Op::Flc { path, chunk, x: x + dx, y: y + dy, clip, plain })
+            inside.then_some(Op::Flc { path, chunk, x: x + dx, y: y + dy, clip, size, plain })
         }
     }
 }
@@ -1562,7 +1574,11 @@ fn op_bounds(op: &Op) -> [i32; 4] {
         Op::ResizedImage { x, y, size: (w, h), clip, .. } => intersect([*x, *y, x + w, y + h], *clip),
         Op::Fill { rect: [x, y, w, h], .. } | Op::Unknown {rect:[x,y,w,h]} | Op::KeyClear {rect:[x,y,w,h]} => [*x, *y, x + w, y + h],
         Op::Text(run, _) => [run.x, run.y, run.x + 1, run.y + 1],
-        Op::Flc { x, y, .. } => [*x, *y, x + 1, y + 1],
+        Op::Flc { x, y, clip, size: Some((w, h)), .. } => {
+            let bounds = [*x, *y, x + w, y + h];
+            clip.map_or(bounds, |c| intersect(bounds, c))
+        }
+        Op::Flc { x, y, size: None, .. } => [*x, *y, x + 1, y + 1],
     }
 }
 /// Where an operation may draw (left, top, right, bottom), within a canvas
@@ -1595,7 +1611,11 @@ fn visible_bounds(op: &Op, size: Option<(i32, i32)>) -> [i32; 4] {
             // (Lucida Sans: ascent about the height, descent a fifth.)
             intersect([run.x, run.y - h, run.x.saturating_add(w), run.y + h / 4 + 1], *clip)
         }
-        Op::Flc { clip, .. } => clip.unwrap_or(ALL),
+        Op::Flc { x, y, clip, size: Some((w, h)), .. } => {
+            let bounds = [*x, *y, x + w, y + h];
+            clip.map_or(bounds, |c| intersect(bounds, c))
+        }
+        Op::Flc { clip, size: None, .. } => clip.unwrap_or(ALL),
         op => op_bounds(op),
     };
     intersect(bounds, canvas)
@@ -1672,9 +1692,9 @@ fn screen_draw(op: Op, (ox, oy): (i32, i32), clip: [i32; 4]) -> Option<ScreenDra
             run.y += oy;
             Some(ScreenDraw::Text { run, clip })
         }
-        Op::Flc { path, chunk, x, y, clip: own, plain } => {
+        Op::Flc { path, chunk, x, y, clip: own, size, plain } => {
             let clip = own.map_or(clip, |c| intersect(clip, [c[0] + ox, c[1] + oy, c[2] + ox, c[3] + oy]));
-            Some(ScreenDraw::Flc { path, chunk, x: x + ox, y: y + oy, clip, plain })
+            Some(ScreenDraw::Flc { path, chunk, x: x + ox, y: y + oy, clip, size, plain })
         }
     }
 }
@@ -1834,7 +1854,7 @@ mod tests {
         // An animation draws within its clip only (its frame's size is
         // not known): a unit in an info panel takes no point elsewhere.
         m.apply(Event::FlcLoaded { flic: 5, path: "Art\\Units\\Settler\\settDefault.flc".into() });
-        m.apply(Event::FlcBlit { flic: 5, chunk: 33, canvas: 40, x: 150, y: 5, clip: Some([140, 0, 200, 20]), plain: false });
+        m.apply(Event::FlcBlit { flic: 5, chunk: 33, canvas: 40, x: 150, y: 5, clip: Some([140, 0, 200, 20]), size: None, plain: false });
         assert_eq!(m.drawn_at(40, 160, 10), Some(true));
         assert_eq!(m.drawn_at(40, 5, 10), Some(false));
     }
@@ -2139,7 +2159,7 @@ mod tests {
         let mut m = UiModel::new(vec![], vec![]);
         m.apply(Event::FlcLoaded { flic: 5, path: "Art/Flics/Al_01.FLC".into() });
         for chunk in [3, 4] {
-            m.apply(Event::FlcBlit { flic: 5, chunk, canvas: 40, x: 0, y: 0, clip: None, plain: true });
+            m.apply(Event::FlcBlit { flic: 5, chunk, canvas: 40, x: 0, y: 0, clip: None, size: None, plain: true });
         }
         m.apply(Event::Copy { from: 40, src: [0, 0, 200, 240], canvas: 300, x: 411, y: 59, keyed: false });
         m.apply(Event::PaintBegin);
@@ -2147,7 +2167,7 @@ mod tests {
         m.apply(Event::PaintEnd);
         assert_eq!(
             m.frame().draws,
-            vec![ScreenDraw::Flc { path: "Art/Flics/Al_01.FLC".into(), chunk: 4, x: 411, y: 59, clip: [411, 59, 611, 299], plain: true }]
+            vec![ScreenDraw::Flc { path: "Art/Flics/Al_01.FLC".into(), chunk: 4, x: 411, y: 59, clip: [411, 59, 611, 299], size: None, plain: true }]
         );
     }
 
@@ -2834,7 +2854,7 @@ mod tests {
             // 2: a fill partly outside them: it stays.
             Op::Fill { rect: [0, 10, 100, 20], rgb: [2, 2, 2], alpha: 255 },
             // 3: an animation (its size unknown) stays unless all is covered.
-            Op::Flc { path: "head.flc".into(), chunk: 0, x: 1, y: 1, clip: None, plain: true },
+            Op::Flc { path: "head.flc".into(), chunk: 0, x: 1, y: 1, clip: None, size: None, plain: true },
             // 4, 5: the row's tiles; keyed, of an opaque file region.
             file("tile.pcx", [0, 0, 60, 20], 0, 0, true),
             file("tile.pcx", [0, 0, 40, 20], 60, 0, true),
@@ -2947,7 +2967,7 @@ mod tests {
             (ops, presented, m.shown_frame().draws.len())
         };
         let mut sizes = Vec::new();
-        for selection in 1..=200 {
+        for selection in 1..=500 {
             load_scenario_change(&mut m, selection);
             sizes.push(size(&m));
         }
@@ -2956,13 +2976,17 @@ mod tests {
         // 9 per row of 16): never more than twice that and the rows.
         assert!(ops <= 3 * (24 + 16 * 11) + COMPACT_MIN, "{ops} operations held");
         assert!(presented <= ops && draws <= ops, "{presented} presented, {draws} drawn");
-        // As much after 200 changes as after 40 (no growth).
-        assert!(sizes[199].0 <= sizes.iter().skip(20).take(20).map(|s| s.0).max().unwrap());
+        // No unbounded growth across compaction cycles (deduplicating Op::Text
+        // stretches the compaction period to ~161 selections, so compare full
+        // multi-cycle peaks rather than a single 20-selection phase slice).
+        let peak_early = sizes[..300].iter().map(|s| s.0).max().unwrap();
+        let peak_late = sizes[300..].iter().map(|s| s.0).max().unwrap();
+        assert!(peak_late <= peak_early, "peak_late={peak_late} > peak_early={peak_early}");
         // What shows is the latest selection, once.
         let frame = m.shown_frame();
         let lines = |s: &str| frame.draws.iter().filter(|d| matches!(d, ScreenDraw::Text { run, .. } if run.text.contains(s))).count();
-        assert_eq!(lines("scenario 200 description"), 8);
-        assert_eq!(lines("scenario 199 description"), 0);
+        assert_eq!(lines("scenario 500 description"), 8);
+        assert_eq!(lines("scenario 499 description"), 0);
         assert_eq!(lines("LOAD SCENARIO"), 1);
         // The list keeps the old highlight under the redrawn row's tiles
         // until it is compacted next.
@@ -3062,5 +3086,234 @@ mod border_index_changes {
         let Some(ScreenDraw::Indexed { retained, .. }) = draws.first() else { panic!("{draws:?}") };
         let changes = retained.as_ref().map(|r| r.changes().to_vec()).unwrap_or_default();
         assert_eq!(changes.iter().map(|c| (c.from, c.to)).collect::<Vec<_>>(), [(0, 255), (1, 255)]);
+    }
+
+    #[test]
+    fn flc_survives_partial_key_erase_above_and_below_origin() {
+        // Exact Fighter regression: 60x67 unit picture at (1864, 1929) on a
+        // keyed info box canvas, erased above origin at y=1917..1934 and below
+        // at y=1998..2030. The origin y=1929 is inside the upper clear, while
+        // the visible strip y=1934..1996 remains un-erased and MUST survive.
+        let mut m = UiModel::new(vec![], vec![]);
+        m.apply(Event::Size { image: 100, size: (2560, 2048) });
+        m.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Fighter/FighterDefault.flc".into() });
+        m.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 100,
+            chunk: 0,
+            x: 1864,
+            y: 1929,
+            clip: Some([1800, 1900, 2000, 2040]),
+            size: Some((60, 67)),
+            plain: false,
+        });
+        m.apply(Event::Fill { canvas: 100, rect: [1800, 1917, 200, 17], rgb: KEY_RGB, alpha: 255, clip: None });
+        m.apply(Event::Fill { canvas: 100, rect: [1800, 1998, 200, 32], rgb: KEY_RGB, alpha: 255, clip: None });
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 100, vtable: 1, origin: (0, 0), size: (2560, 2048), clip: [0, 0, 2560, 2048], keyed: true });
+        m.apply(Event::PaintEnd);
+        let flcs: Vec<_> = m.frame().draws.into_iter().filter(|d| matches!(d, ScreenDraw::Flc { .. })).collect();
+        assert_eq!(flcs.len(), 1, "fighter strip below upper clear must survive: {flcs:?}");
+        assert!(matches!(
+            &flcs[0],
+            ScreenDraw::Flc { x: 1864, y: 1929, clip: [1864, 1934, 1924, 1996], size: Some((60, 67)), .. }
+        ), "{flcs:?}");
+
+        // Tall unit crossing both clears: middle strip survives.
+        let mut tall = UiModel::new(vec![], vec![]);
+        tall.apply(Event::Size { image: 100, size: (2560, 2048) });
+        tall.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Tall/Tall.flc".into() });
+        tall.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 100,
+            chunk: 0,
+            x: 1864,
+            y: 1920,
+            clip: None,
+            size: Some((60, 90)),
+            plain: false,
+        });
+        tall.apply(Event::Fill { canvas: 100, rect: [1800, 1917, 200, 17], rgb: KEY_RGB, alpha: 255, clip: None });
+        tall.apply(Event::Fill { canvas: 100, rect: [1800, 1998, 200, 32], rgb: KEY_RGB, alpha: 255, clip: None });
+        tall.apply(Event::PaintBegin);
+        tall.apply(Event::Composite { canvas: 100, vtable: 1, origin: (0, 0), size: (2560, 2048), clip: [0, 0, 2560, 2048], keyed: true });
+        tall.apply(Event::PaintEnd);
+        let tall_flcs: Vec<_> = tall.frame().draws.into_iter().filter(|d| matches!(d, ScreenDraw::Flc { .. })).collect();
+        assert!(matches!(
+            tall_flcs.as_slice(),
+            [ScreenDraw::Flc { x: 1864, y: 1920, clip: [1864, 1934, 1924, 1998], size: Some((60, 90)), .. }]
+        ), "{tall_flcs:?}");
+
+        // Unknown-size (`size: None`) FLC preserves legacy fallback clipping.
+        let mut unknown = UiModel::new(vec![], vec![]);
+        unknown.apply(Event::Size { image: 100, size: (300, 300) });
+        unknown.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Unknown/Unknown.flc".into() });
+        unknown.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 100,
+            chunk: 0,
+            x: 50,
+            y: 50,
+            clip: Some([0, 0, 200, 200]),
+            size: None,
+            plain: false,
+        });
+        unknown.apply(Event::Fill { canvas: 100, rect: [0, 0, 200, 60], rgb: KEY_RGB, alpha: 255, clip: None });
+        unknown.apply(Event::PaintBegin);
+        unknown.apply(Event::Composite { canvas: 100, vtable: 1, origin: (0, 0), size: (300, 300), clip: [0, 0, 300, 300], keyed: true });
+        unknown.apply(Event::PaintEnd);
+        let unknown_flcs: Vec<_> = unknown.frame().draws.into_iter().filter(|d| matches!(d, ScreenDraw::Flc { .. })).collect();
+        assert_eq!(unknown_flcs.len(), 1);
+    }
+
+    #[test]
+    fn flc_survives_partial_copy_window_not_containing_origin() {
+        let mut m = UiModel::new(vec![], vec![]);
+        m.apply(Event::Size { image: 10, size: (300, 300) });
+        m.apply(Event::Size { image: 20, size: (300, 300) });
+        m.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Fighter/FighterDefault.flc".into() });
+        m.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 10,
+            chunk: 2,
+            x: 10,
+            y: 0,
+            clip: None,
+            size: Some((60, 67)),
+            plain: false,
+        });
+        // Copy a window that excludes the origin (10, 0) but covers the lower body.
+        m.apply(Event::Copy { from: 10, src: [10, 20, 60, 47], canvas: 20, x: 100, y: 120, keyed: false });
+        // Disjoint copy emits nothing.
+        m.apply(Event::Copy { from: 10, src: [200, 200, 50, 50], canvas: 20, x: 0, y: 0, keyed: false });
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 20, vtable: 1, origin: (0, 0), size: (300, 300), clip: [0, 0, 300, 300], keyed: false });
+        m.apply(Event::PaintEnd);
+        let flcs: Vec<_> = m.frame().draws.into_iter().filter(|d| matches!(d, ScreenDraw::Flc { .. })).collect();
+        assert_eq!(flcs.len(), 1, "{flcs:?}");
+        assert!(matches!(
+            &flcs[0],
+            ScreenDraw::Flc { x: 100, y: 100, clip: [100, 120, 160, 167], size: Some((60, 67)), .. }
+        ), "{flcs:?}");
+    }
+
+    #[test]
+    fn flc_is_not_occluded_by_fill_covering_only_top_left_pixel() {
+        let mut m = UiModel::new(vec![], vec![]);
+        m.apply(Event::Size { image: 10, size: (200, 200) });
+        m.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Fighter/FighterDefault.flc".into() });
+        m.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 10,
+            chunk: 0,
+            x: 10,
+            y: 20,
+            clip: None,
+            size: Some((60, 67)),
+            plain: false,
+        });
+        // A 1x1 opaque fill at the top-left origin pixel must NOT occlude a 60x67 FLC.
+        m.apply(Event::Fill { canvas: 10, rect: [10, 20, 1, 1], rgb: [1, 2, 3], alpha: 255, clip: None });
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 10, vtable: 1, origin: (0, 0), size: (200, 200), clip: [0, 0, 200, 200], keyed: false });
+        m.apply(Event::PaintEnd);
+        assert!(m.frame().draws.iter().any(|d| matches!(d, ScreenDraw::Flc { .. })));
+
+        // A fill covering the entire 60x67 bounds DOES occlude it.
+        m.apply(Event::Fill { canvas: 10, rect: [10, 20, 60, 67], rgb: [4, 5, 6], alpha: 255, clip: None });
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 10, vtable: 1, origin: (0, 0), size: (200, 200), clip: [0, 0, 200, 200], keyed: false });
+        m.apply(Event::PaintEnd);
+        assert!(!m.frame().draws.iter().any(|d| matches!(d, ScreenDraw::Flc { .. })));
+    }
+
+    #[test]
+    fn flc_replacement_removes_split_strips_across_grid_cells() {
+        // Place a 60x67 FLC straddling the 64-px DisplayList grid cell boundary
+        // (y = 50..117), split it into strips in separate cells, then replace it
+        // with a new frame of the same path and assert no stale strips remain.
+        let mut m = UiModel::new(vec![], vec![]);
+        m.apply(Event::Size { image: 10, size: (256, 256) });
+        m.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Fighter/FighterDefault.flc".into() });
+        m.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 10,
+            chunk: 0,
+            x: 10,
+            y: 50,
+            clip: None,
+            size: Some((60, 67)),
+            plain: false,
+        });
+        // Split across y = 64 by erasing a horizontal band at y = 60..70.
+        m.apply(Event::Fill { canvas: 10, rect: [0, 60, 200, 10], rgb: KEY_RGB, alpha: 255, clip: None });
+        // Now blit frame 1 of the same unit FLC: must remove BOTH strips (cells y=0 and y=1).
+        m.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 10,
+            chunk: 1,
+            x: 10,
+            y: 50,
+            clip: None,
+            size: Some((60, 67)),
+            plain: false,
+        });
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 10, vtable: 1, origin: (0, 0), size: (256, 256), clip: [0, 0, 256, 256], keyed: true });
+        m.apply(Event::PaintEnd);
+        let flcs: Vec<_> = m.frame().draws.into_iter().filter(|d| matches!(d, ScreenDraw::Flc { .. })).collect();
+        assert_eq!(flcs.len(), 1, "stale split strip across 64px cell boundary must be removed: {flcs:?}");
+        assert!(matches!(&flcs[0], ScreenDraw::Flc { chunk: 1, .. }));
+    }
+
+    #[test]
+    fn flc_crop_move_drops_disjoint_own_clip() {
+        let mut m = UiModel::new(vec![], vec![]);
+        m.apply(Event::Size { image: 10, size: (256, 256) });
+        m.apply(Event::Size { image: 20, size: (256, 256) });
+        m.apply(Event::FlcLoaded { flic: 1, path: "Art/Units/Fighter/FighterDefault.flc".into() });
+        m.apply(Event::FlcBlit {
+            flic: 1,
+            canvas: 10,
+            chunk: 0,
+            x: 10,
+            y: 10,
+            clip: Some([10, 10, 40, 40]),
+            size: Some((60, 67)),
+            plain: false,
+        });
+        // Copy a window overlapping the FLC bounds [10..70, 10..77] but disjoint from its own clip [10..40, 10..40].
+        m.apply(Event::Copy { from: 10, src: [45, 45, 25, 25], canvas: 20, x: 0, y: 0, keyed: false });
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 20, vtable: 1, origin: (0, 0), size: (256, 256), clip: [0, 0, 256, 256], keyed: false });
+        m.apply(Event::PaintEnd);
+        assert!(m.frame().draws.is_empty(), "disjoint own clip must be dropped");
+    }
+
+    #[test]
+    fn identical_text_runs_deduplicate_without_accumulating() {
+        let mut m = UiModel::new(vec![], vec![]);
+        m.apply(Event::Size { image: 77, size: (400, 200) });
+        let run = TextRun {
+            x: 20,
+            y: 40,
+            color: [255, 255, 255],
+            face: "Lucida Sans".into(),
+            height: -14,
+            weight: 400,
+            italic: false,
+            underline: false,
+            text: "Repeated popup label".into(),
+            backdrop: None,
+        };
+        for _ in 0..1000 {
+            m.apply(Event::TextClipped { canvas: 77, run: run.clone(), clip: [0, 0, 400, 200] });
+        }
+        m.apply(Event::PaintBegin);
+        m.apply(Event::Composite { canvas: 77, vtable: 1, origin: (0, 0), size: (400, 200), clip: [0, 0, 400, 200], keyed: true });
+        m.apply(Event::PaintEnd);
+        let texts = m.frame().draws.iter().filter(|d| matches!(d, ScreenDraw::Text { .. })).count();
+        assert_eq!(texts, 1, "identical Op::Text redraws must deduplicate rather than accumulate");
+        assert_eq!(m.canvases[&77].len(), 1, "canvas display list must hold only one copy");
     }
 }

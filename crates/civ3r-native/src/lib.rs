@@ -280,6 +280,24 @@ mod unix_side {
     /// up, for the driver's log.
     struct Logger(env_logger::Logger);
 
+    /// Maximum byte length of a single log message forwarded to the driver
+    /// (`FOR_DRIVER`), preventing unbounded copies of huge formatted lines.
+    const MAX_LOG_MESSAGE_BYTES: usize = 4096;
+
+    fn truncate_log_message(message: String) -> String {
+        if message.len() <= MAX_LOG_MESSAGE_BYTES {
+            return message;
+        }
+        let mut cut = MAX_LOG_MESSAGE_BYTES;
+        while cut > 0 && !message.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut out = String::with_capacity(cut + 14);
+        out.push_str(&message[..cut]);
+        out.push_str("...[truncated]");
+        out
+    }
+
     impl log::Log for Logger {
         fn enabled(&self, metadata: &log::Metadata) -> bool {
             self.0.enabled(metadata) || metadata.level() <= log::Level::Info
@@ -290,7 +308,11 @@ mod unix_side {
                 self.0.log(record);
             }
             if record.level() <= log::Level::Info {
-                let line = crate::log_lines::LogLine { level: record.level(), target: record.target().to_owned(), message: record.args().to_string() };
+                let line = crate::log_lines::LogLine {
+                    level: record.level(),
+                    target: record.target().to_owned(),
+                    message: truncate_log_message(record.args().to_string()),
+                };
                 while FOR_DRIVER.len() >= LOG_RAW_CAP && FOR_DRIVER.try_recv().is_some() {
                     LOG_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -388,9 +410,39 @@ mod unix_side {
     }
 
     /// The art compiled so far, to be grown (`render_desc::Growing`): its
-    /// tables (the pixels go to the viewer) and how it grows. Owned by the
-    /// art thread.
-    type Art = (render_desc::Compiled, render_desc::Growing);
+    /// tables (the pixels go to the viewer), its cache-writer epoch, and how
+    /// it grows. Owned by the art thread.
+    type Art = (render_desc::Compiled, u64, civ3_ui::cache_writer::ArtGrowing);
+
+    /// Persistent [`Civ3Loader`] kept on the art thread across jobs with matching roots.
+    type LoaderCache = Option<(Vec<PathBuf>, Civ3Loader)>;
+
+    fn loader_for<'a>(cache: &'a mut LoaderCache, roots: &[PathBuf]) -> &'a Civ3Loader {
+        if cache.as_ref().is_none_or(|(cached, _)| cached.as_slice() != roots) {
+            *cache = Some((roots.to_vec(), Civ3Loader::new(GameFiles::with_roots(roots.to_vec()))));
+        }
+        &cache.as_ref().expect("populated above").1
+    }
+
+    struct PendingWholeWrite {
+        dir: PathBuf,
+        path: PathBuf,
+        key_u64: u64,
+        paths: Vec<PathBuf>,
+    }
+
+    struct PendingGrowthWrite {
+        dir: PathBuf,
+        path: PathBuf,
+        key_u64: u64,
+        paths: Vec<PathBuf>,
+        delta: render_desc::cache::GrowingDelta,
+    }
+
+    fn cache_writer_init() {
+        wine_unixlib::unix::block_native_signals();
+        crate::art_priority::set_background(true);
+    }
 
     /// An art compile that failed: its message, and the render error it is
     /// (`render_desc::DescError::render_error`: kind, class of what failed).
@@ -417,17 +469,16 @@ mod unix_side {
 
     const GROWTH_CACHE_MAX_FILES: usize = 64;
 
-    fn compile_with_cache_dir(
+    fn compile_with_loader_async(
         a: &scene::wire::Assets,
-        roots: Vec<PathBuf>,
+        loader: &Civ3Loader,
         max_page: u32,
         cache_dir: Option<PathBuf>,
         stop: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(render_desc::Compiled, render_desc::Growing, bool), Failed> {
-        let files = GameFiles::with_roots(roots.clone());
-        let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
+    ) -> Result<(render_desc::Compiled, render_desc::Growing, bool, Option<PendingWholeWrite>), Failed> {
+        let stop_loader = render_desc::StopWhen::new(loader.clone(), stop);
         let cache_target = cache_dir.map(|dir| {
-            let key_hex = civ3_ui::viewer::atlas_base_cache_key(&a.description, &roots, max_page);
+            let key_hex = civ3_ui::viewer::atlas_base_cache_key(&a.description, loader.files.roots(), max_page);
             let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
             let path = dir.join(format!("{key_hex}.rdcache"));
             (dir, path, key_u64)
@@ -437,7 +488,7 @@ mod unix_side {
             if let Some((compiled, growing)) = render_desc::cache::read_cache_stamped(
                 cache_path,
                 key_u64,
-                &loader,
+                &stop_loader,
                 civ3_ui::viewer::validate_file_stamps,
             ) {
                 if stop() {
@@ -447,45 +498,68 @@ mod unix_side {
                         "cancelled".into(),
                     ));
                 }
-                return Ok((compiled, growing, true));
+                return Ok((compiled, growing, true, None));
             }
         }
 
         let desc = render_desc::Description::parse(&a.description)?;
-        let (compiled, growing) = desc.compile_growing_parallel(&loader, max_page, true)?;
-        if let Some((dir, cache_path, key_u64)) = cache_target {
-            if !stop() {
-                if let Some(paths) = civ3_assets::loader::collect_description_files(&desc, &files) {
-                    let stamps = civ3_ui::viewer::collect_file_stamps(&paths);
-                    if let Err(e) = render_desc::cache::write_cache_stamped(
-                        &cache_path,
-                        key_u64,
-                        &stamps,
-                        &compiled,
-                        &growing,
-                    ) {
-                        log::warn!("civ3r-native: writing atlas cache {}: {e}", cache_path.display());
-                    } else {
-                        civ3_ui::viewer::prune_atlas_cache(&dir, ATLAS_CACHE_MAX_FILES);
-                    }
-                }
+        let (compiled, growing) = desc.compile_growing_parallel(&stop_loader, max_page, true)?;
+        let pending = (!stop())
+            .then(|| {
+                cache_target.and_then(|(dir, path, key_u64)| {
+                    civ3_assets::loader::collect_description_files(&desc, &loader.files)
+                        .map(|paths| PendingWholeWrite { dir, path, key_u64, paths })
+                })
+            })
+            .flatten();
+        Ok((compiled, growing, false, pending))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn compile_with_cache_dir(
+        a: &scene::wire::Assets,
+        roots: Vec<PathBuf>,
+        max_page: u32,
+        cache_dir: Option<PathBuf>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(render_desc::Compiled, render_desc::Growing, bool), Failed> {
+        let loader = Civ3Loader::new(GameFiles::with_roots(roots));
+        let (compiled, growing, from_cache, pending) =
+            compile_with_loader_async(a, &loader, max_page, cache_dir, stop)?;
+        if let Some(p) = pending {
+            let stamps = civ3_ui::viewer::collect_file_stamps(&p.paths);
+            if let Err(e) = render_desc::cache::write_cache_stamped(
+                &p.path,
+                p.key_u64,
+                &stamps,
+                &compiled,
+                &growing,
+            ) {
+                log::warn!("civ3r-native: writing atlas cache {}: {e}", p.path.display());
+            } else {
+                civ3_ui::viewer::prune_atlas_cache(&p.dir, ATLAS_CACHE_MAX_FILES);
             }
         }
-        Ok((compiled, growing, false))
+        Ok((compiled, growing, from_cache))
     }
 
     /// The art of `a` (a whole description) compiled, kept to be grown.
-    fn compile(a: &scene::wire::Assets, stop: &(dyn Fn() -> bool + Sync)) -> Result<(render_desc::Compiled, render_desc::Growing), Failed> {
+    fn compile(
+        a: &scene::wire::Assets,
+        stop: &(dyn Fn() -> bool + Sync),
+        loader_cache: &mut LoaderCache,
+    ) -> Result<(render_desc::Compiled, render_desc::Growing, Option<PendingWholeWrite>), Failed> {
         let roots: Vec<PathBuf> = a.roots.iter().map(|r| unix_path(r)).collect();
+        let loader = loader_for(loader_cache, &roots);
         // Pages for this GPU, the same the driver's compile of the tables
         // checks against (`CALL_LIMITS`), as large as the description's
         // largest sprite (or what it may grow by) needs: both sides agree on
         // nothing but names and values (the atlas itself never crosses).
         let max_page = max_page();
         let started = std::time::Instant::now();
-        let (compiled, growing, from_cache) = compile_with_cache_dir(
+        let (compiled, growing, from_cache, pending) = compile_with_loader_async(
             a,
-            roots,
+            loader,
             max_page,
             civ3_ui::viewer::atlas_cache_dir(),
             stop,
@@ -502,29 +576,40 @@ mod unix_side {
             compiled.atlas.index_pages.len(),
             index >> 20
         );
-        Ok((compiled, growing))
+        Ok((compiled, growing, pending))
     }
 
     /// The growth of the art by `a` (an addition), applied to the tables
     /// kept.
-    fn grow(a: &scene::wire::Assets, stop: &(dyn Fn() -> bool + Sync), art: &mut Option<Art>) -> Result<render_desc::Growth, Failed> {
+    fn grow(
+        a: &scene::wire::Assets,
+        stop: &(dyn Fn() -> bool + Sync),
+        art: &mut Option<Art>,
+        loader_cache: &mut LoaderCache,
+    ) -> Result<(render_desc::Growth, u64, Option<PendingGrowthWrite>), Failed> {
         let roots: Vec<PathBuf> = a.roots.iter().map(|r| unix_path(r)).collect();
-        let files = GameFiles::with_roots(roots.clone());
-        let Some((compiled, growing)) = art.as_mut() else { return Err(Failed("no art to grow".into(), render_errors::Kind::ArtHandOver, "a growth without its art".into())) };
+        let loader = loader_for(loader_cache, &roots);
+        let Some((compiled, epoch, art_growing)) = art.as_mut() else {
+            return Err(Failed("no art to grow".into(), render_errors::Kind::ArtHandOver, "a growth without its art".into()));
+        };
+        let Some(growing) = art_growing.get_mut() else {
+            return Err(Failed("no art to grow".into(), render_errors::Kind::ArtHandOver, "a growth without its art".into()));
+        };
+        let epoch = *epoch;
         let max_page = max_page();
         let started = std::time::Instant::now();
-        let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
+        let stop_loader = render_desc::StopWhen::new(loader.clone(), stop);
         let cache_target = civ3_ui::viewer::atlas_cache_dir().map(|dir| {
             let key_hex = civ3_ui::viewer::growth_cache_key(growing.state_hash(), &a.description, &roots, max_page);
             let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
             let path = dir.join(format!("{key_hex}.rdgrow"));
             (dir, path, key_u64)
         });
-        let (growth, from_cache) = if let Some((_, ref cache_path, key_u64)) = cache_target
+        let (growth, from_cache, pending) = if let Some((_, ref cache_path, key_u64)) = cache_target
             && let Some((growth, delta)) = render_desc::cache::read_growth_cache(
                 cache_path,
                 key_u64,
-                &loader,
+                &stop_loader,
                 civ3_ui::viewer::validate_file_stamps,
             )
         {
@@ -536,30 +621,17 @@ mod unix_side {
                 ));
             }
             growing.apply_cached_delta(delta);
-            (growth, true)
+            (growth, true, None)
         } else {
             let parsed = render_desc::Addition::parse(&a.description)?;
-            if let Some((dir, cache_path, key_u64)) = cache_target
-                && let Some(paths) = civ3_assets::loader::collect_addition_files(&parsed, &files)
+            if let Some((dir, path, key_u64)) = cache_target
+                && let Some(paths) = civ3_assets::loader::collect_addition_files(&parsed, &loader.files)
             {
-                let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &loader)?;
-                if !stop() {
-                    let stamps = civ3_ui::viewer::collect_file_stamps(&paths);
-                    if let Err(e) = render_desc::cache::write_growth_cache(
-                        &cache_path,
-                        key_u64,
-                        &stamps,
-                        &growth,
-                        &delta,
-                    ) {
-                        log::warn!("civ3r-native: writing growth cache {}: {e}", cache_path.display());
-                    } else {
-                        civ3_ui::viewer::prune_growth_cache(&dir, GROWTH_CACHE_MAX_FILES);
-                    }
-                }
-                (growth, false)
+                let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &stop_loader)?;
+                let pending = (!stop()).then_some(PendingGrowthWrite { dir, path, key_u64, paths, delta });
+                (growth, false, pending)
             } else {
-                (growing.grow_addition_parallel(compiled, parsed, &loader)?, false)
+                (growing.grow_addition_parallel(compiled, parsed, &stop_loader)?, false, None)
             }
         };
         compiled.apply(&growth);
@@ -572,7 +644,7 @@ mod unix_side {
             if from_cache { "(cache)" } else { "(compiled)" },
             started.elapsed().as_millis(),
         );
-        Ok(growth)
+        Ok((growth, epoch, pending))
     }
 
     /// The largest atlas page the viewer's GPU takes. Uses the running
@@ -621,7 +693,10 @@ mod unix_side {
     /// at once).
     fn compile_later(a: scene::wire::Assets) -> Result<(), std::io::Error> {
         ART_THREAD_INIT.ensure(|| {
-            wine_unixlib::unix::spawn_native("civ3r-native-art", || { let mut art: Option<Art> = None; loop {
+            wine_unixlib::unix::spawn_native("civ3r-native-art", || {
+                let mut art: Option<Art> = None;
+                let mut loader_cache: LoaderCache = None;
+                loop {
                 let a = NEXT.pop();
                 let stop = || NEXT.superseded(a.generation);
                 let viewer = || VIEWER.get().map(|v| v.assets.clone());
@@ -629,22 +704,63 @@ mod unix_side {
                 crate::art_priority::set_background(crate::art_priority::ahead(&a.context));
                 let started = std::time::Instant::now();
                 let result = if a.append {
-                    grow(&a, &stop, &mut art).map(|g| {
-                        NEXT.with_current(a.generation, || {
+                    grow(&a, &stop, &mut art, &mut loader_cache).map(|(g, epoch, pending)| {
+                        let growth = Arc::new(g);
+                        let accepted = NEXT.with_current(a.generation, || {
                             if let Some(assets) = viewer() {
-                                assets.grow_with_reserve(Arc::new(g), a.generation, 0, a.reserve);
+                                assets.grow_with_reserve(Arc::clone(&growth), a.generation, 0, a.reserve);
                             }
-                        })
+                        });
+                        if accepted {
+                            if let (Some(p), Some(writer)) = (pending, civ3_ui::cache_writer::CacheWriter::global(Some(cache_writer_init))) {
+                                writer.enqueue_growth(
+                                    epoch,
+                                    p.dir,
+                                    p.path,
+                                    p.key_u64,
+                                    p.paths,
+                                    growth,
+                                    p.delta,
+                                    GROWTH_CACHE_MAX_FILES,
+                                    "civ3r-native",
+                                );
+                            }
+                        }
+                        accepted
                     })
                 } else {
-                    compile(&a, &stop).map(|(c, growing)| {
+                    compile(&a, &stop, &mut loader_cache).map(|(c, growing, pending)| {
                         let tables = c.without_pixels();
+                        let compiled = Arc::new(c);
                         let mut retired = None;
                         let accepted = NEXT.with_current(a.generation, || {
-                            retired = art.replace((tables, growing));
                             if let Some(assets) = viewer() {
-                                assets.set_with_reserve(Arc::new(c), a.generation, 0, a.reserve);
+                                assets.set_with_reserve(Arc::clone(&compiled), a.generation, 0, a.reserve);
                             }
+                            // Hand `Arc<Compiled>` to the viewer first (0 ms disk-I/O
+                            // blocking), then offload `.rdcache` writing to the
+                            // background `civ3r-cache-writer` thread.
+                            let writer = civ3_ui::cache_writer::CacheWriter::global(Some(cache_writer_init));
+                            let (epoch, art_growing) = match (pending, writer) {
+                                (Some(p), Some(w)) => {
+                                    let ag = w.enqueue_whole(
+                                        p.dir,
+                                        p.path,
+                                        p.key_u64,
+                                        p.paths,
+                                        Arc::clone(&compiled),
+                                        growing,
+                                        ATLAS_CACHE_MAX_FILES,
+                                        "civ3r-native",
+                                    );
+                                    (w.current_epoch(), ag)
+                                }
+                                (_, w) => (
+                                    w.map_or(0, civ3_ui::cache_writer::CacheWriter::bump_epoch),
+                                    civ3_ui::cache_writer::ArtGrowing::Ready(growing),
+                                ),
+                            };
+                            retired = art.replace((tables, epoch, art_growing));
                         });
                         // Dropping the previous compile's shelves and shared
                         // pixels must not hold up the next art request.
@@ -657,22 +773,16 @@ mod unix_side {
                     Ok(false) => log::info!("civ3r-native: art {} superseded while finishing after {} ms", a.generation, started.elapsed().as_millis()),
                     Err(e) if stop() => log::info!("civ3r-native: art {} superseded after {} ms: {e}", a.generation, started.elapsed().as_millis()),
                     Err(e) => {
-                        // Not done: the bridge adopts a growth only once
-                        // `status` reaches it, so its scenes go on naming
-                        // the art the viewer has (they are shown, without
-                        // this art). Its growths after this one would
-                        // number their sprites after sprites this side does
-                        // not have: none is made until a whole description
-                        // comes. (A sheet whose pixels fail does not get
-                        // here: it is compiled clear, `render_desc`.)
-                        log::error!("civ3r-native: art {}: {e}; no art grown until the next whole description", a.generation);
+                        // `Growing::grow_*` and `compile` are transactional on
+                        // error: keep the previous `art` intact and still
+                        // advance `PROCESSED` so the bridge's `pending_growths`
+                        // never deadlocks waiting on a failed generation.
+                        log::error!("civ3r-native: art {}: {e}", a.generation);
                         render_errors::report(e.1, &art_context(&a, &e.2), format_args!("art {}: {e}", a.generation));
-                        if a.append { art = None; }
-                        continue;
                     }
                 }
-                // (Done with it, compiled or superseded: the bridge waits
-                // for no more.)
+                // (Done with it, compiled, failed or superseded: the bridge
+                // waits for no more.)
                 PROCESSED.fetch_max(a.generation, std::sync::atomic::Ordering::Release);
             }})
             .map(drop)
@@ -1303,6 +1413,73 @@ cell = [8, 8]
             assert!(!hit3);
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn truncate_log_message_caps_at_4kib_utf8_safely() {
+            let short = "short line".to_owned();
+            assert_eq!(truncate_log_message(short.clone()), short);
+
+            let exact = "a".repeat(MAX_LOG_MESSAGE_BYTES);
+            assert_eq!(truncate_log_message(exact.clone()), exact);
+
+            // Multi-byte UTF-8 character straddling the 4096-byte boundary must not panic.
+            let mut long = "a".repeat(MAX_LOG_MESSAGE_BYTES - 1);
+            long.push('€'); // 3-byte UTF-8 char crossing byte 4096
+            long.push_str("tail");
+            let truncated = truncate_log_message(long);
+            assert!(truncated.ends_with("...[truncated]"));
+            assert!(truncated.len() <= MAX_LOG_MESSAGE_BYTES + "...[truncated]".len());
+            assert_eq!(&truncated[..MAX_LOG_MESSAGE_BYTES - 1], "a".repeat(MAX_LOG_MESSAGE_BYTES - 1));
+        }
+
+        #[test]
+        fn grow_failure_preserves_existing_art_for_subsequent_growths() {
+            let desc = r#"
+[grid]
+layout = "orthogonal"
+step = [8, 8]
+[images.a]
+source = "solid:1,2,3,255:8x8"
+[sheets.a]
+image = "a"
+cell = [8, 8]
+group = "A"
+[[layers]]
+name = "l"
+sets = ["A/*", "B@*"]
+"#;
+            let a1 = scene::wire::Assets { generation: 1, description: desc.into(), ..Default::default() };
+            let (compiled, growing, _) = compile_with_cache_dir(&a1, vec![], 256, None, &|| false)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let mut art: Option<Art> = Some((
+                compiled.without_pixels(),
+                1,
+                civ3_ui::cache_writer::ArtGrowing::Ready(growing),
+            ));
+            let mut loader_cache: LoaderCache = None;
+
+            // A failing growth (invalid TOML / missing image) must NOT poison `art`.
+            let bad = scene::wire::Assets {
+                generation: 2,
+                append: true,
+                description: "[images.missing]\nsource = \"no_such_file.pcx\"\n[sheets.missing]\nimage = \"missing\"\ncell = [8, 8]\ngroup = \"B@bad\"\n".into(),
+                ..Default::default()
+            };
+            assert!(grow(&bad, &|| false, &mut art, &mut loader_cache).is_err());
+            assert!(art.is_some(), "transactional grow error must preserve existing art");
+
+            // A valid subsequent growth succeeds against the intact art state.
+            let good = scene::wire::Assets {
+                generation: 3,
+                append: true,
+                description: "[images.b]\nsource = \"solid:9,9,9,255:4x4\"\n[sheets.b]\nimage = \"b\"\ncell = [4, 4]\ngroup = \"B@ok\"\n".into(),
+                ..Default::default()
+            };
+            let (growth, _, _) = grow(&good, &|| false, &mut art, &mut loader_cache)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(growth.atlas.blits.len(), 1);
+            assert!(art.is_some());
         }
     }
 }

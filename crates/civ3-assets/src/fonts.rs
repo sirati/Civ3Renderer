@@ -171,25 +171,42 @@ pub(crate) fn from_sheets() -> bool {
 }
 
 /// The heights there are sheets for in the font cache `dir` of `font`'s
-/// face and style (any height), ascending.
+/// face and style (any height), ascending. Reuses the cached directory listing
+/// without `std::fs::metadata` syscalls on hot lookups within `DIR_RECHECK`.
 fn cached_dir_names(dir: &std::path::Path) -> Option<Arc<Vec<String>>> {
-    static DIR_CACHE: LazyLock<RwLock<HashMap<PathBuf, (Option<std::time::SystemTime>, Arc<Vec<String>>)>>> =
-        LazyLock::new(|| RwLock::new(HashMap::new()));
-    let mtime = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
-    if let Some((cached_mtime, names)) = DIR_CACHE.read().unwrap_or_else(|e| e.into_inner()).get(dir) {
-        if *cached_mtime == mtime {
-            return Some(Arc::clone(names));
+    const DIR_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+    static DIR_CACHE: LazyLock<
+        RwLock<HashMap<PathBuf, (std::time::Instant, Option<std::time::SystemTime>, Arc<Vec<String>>)>>,
+    > = LazyLock::new(|| RwLock::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    let cached = DIR_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(dir)
+        .map(|(checked_at, mtime, names)| (*checked_at, *mtime, Arc::clone(names)));
+    if let Some((checked_at, cached_mtime, names)) = cached {
+        if now.saturating_duration_since(checked_at) < DIR_RECHECK {
+            return Some(names);
+        }
+        let mtime = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+        if cached_mtime == mtime {
+            if let Some(entry) = DIR_CACHE.write().unwrap_or_else(|e| e.into_inner()).get_mut(dir) {
+                entry.0 = now;
+            }
+            return Some(names);
         }
     }
+    let mtime = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
     let names: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .collect();
     let names = Arc::new(names);
-    DIR_CACHE
+    let evicted = DIR_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(dir.to_path_buf(), (mtime, Arc::clone(&names)));
+        .insert(dir.to_path_buf(), (now, mtime, Arc::clone(&names)));
+    drop(evicted);
     Some(names)
 }
 
@@ -548,13 +565,19 @@ fn cached_decoded_sheet(font: &FontStyle) -> Result<Arc<DecodedSheet>, String> {
     let dark = png(meta.stem.with_extension("png"))?;
     let light = png(meta.stem.with_file_name(format!("{}-light.png", meta.stem_name)))?;
     let sheet = Arc::new(DecodedSheet { meta: Arc::clone(&meta), dark, light });
-    let mut guard = SHEET_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_SHEET_CACHE_STYLES && !guard.contains_key(&meta.stem) {
-        if let Some(first) = guard.keys().next().cloned() {
-            guard.remove(&first);
-        }
-    }
-    Ok(Arc::clone(guard.entry(meta.stem.clone()).or_insert(sheet)))
+    let (result, evicted) = {
+        let mut guard = SHEET_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        let evicted = if guard.len() >= MAX_SHEET_CACHE_STYLES && !guard.contains_key(&meta.stem) {
+            guard.keys().next().cloned().and_then(|first| guard.remove(&first))
+        } else {
+            None
+        };
+        let entry = Arc::clone(guard.entry(meta.stem.clone()).or_insert(sheet));
+        (entry, evicted)
+    };
+    // Drop multi-MB RGBA PNG buffers outside the write lock.
+    drop(evicted);
+    Ok(result)
 }
 
 /// Paints one glyph directly from `dark` and `light` sheet PNGs into a single

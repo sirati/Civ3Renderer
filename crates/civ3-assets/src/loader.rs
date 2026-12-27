@@ -64,14 +64,52 @@ const MAX_PCX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PCX_CACHE_ENTRIES: usize = 512;
 /// Maximum number of 769-byte PCX palettes kept per [`Civ3Loader`].
 const MAX_PALETTE_CACHE_ENTRIES: usize = 512;
+/// Maximum number of file-dimension entries kept per [`Civ3Loader`].
+const MAX_DIMS_CACHE_ENTRIES: usize = 4096;
 
-struct CachedPcxEntry {
-    pixels: Arc<tile_render::IndexImage>,
-    palette: Palette,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_nanos: i128,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let mtime_nanos = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Some(FileStamp { len: meta.len(), mtime_nanos })
+}
+
+enum CachedPcxData {
+    Indexed {
+        pixels: Arc<tile_render::IndexImage>,
+        palette: Palette,
+    },
+    Rgb24(Arc<RgbaImage>),
+}
+
+impl CachedPcxData {
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Indexed { pixels, .. } => (pixels.width, pixels.height),
+            Self::Rgb24(rgba) => (rgba.width, rgba.height),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Indexed { pixels, .. } => pixels.pixels.len().saturating_add(768),
+            Self::Rgb24(rgba) => rgba.pixels.len().saturating_mul(4),
+        }
+    }
 }
 
 struct CachedPcx {
-    entry: Arc<CachedPcxEntry>,
+    stamp: Option<FileStamp>,
+    entry: Arc<CachedPcxData>,
     bytes: usize,
     last_used: AtomicU64,
 }
@@ -83,19 +121,32 @@ struct PcxCache {
 }
 
 impl PcxCache {
-    fn get(&self, path: &PathBuf, tick: u64) -> Option<Arc<CachedPcxEntry>> {
+    fn get(&self, path: &PathBuf, stamp: Option<FileStamp>, tick: u64) -> Option<Arc<CachedPcxData>> {
         let entry = self.entries.get(path)?;
+        if entry.stamp != stamp {
+            return None;
+        }
         entry.last_used.store(tick, Ordering::Relaxed);
         Some(Arc::clone(&entry.entry))
     }
 
-    fn insert(&mut self, path: PathBuf, entry: Arc<CachedPcxEntry>, tick: u64) {
+    /// Inserts `entry`, returning any replaced or evicted entries so the caller
+    /// can drop multi-MB pixel buffers outside the `RwLock` write guard.
+    fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: Option<FileStamp>,
+        entry: Arc<CachedPcxData>,
+        tick: u64,
+    ) -> Vec<Arc<CachedPcxData>> {
+        let mut evicted = Vec::new();
         if let Some(old) = self.entries.remove(&path) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            evicted.push(old.entry);
         }
-        let bytes = entry.pixels.pixels.len().saturating_add(768);
+        let bytes = entry.bytes();
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(path.clone(), CachedPcx { entry, bytes, last_used: AtomicU64::new(tick) });
+        self.entries.insert(path.clone(), CachedPcx { stamp, entry, bytes, last_used: AtomicU64::new(tick) });
         while self.entries.len() > 1
             && (self.total_bytes > MAX_PCX_CACHE_BYTES || self.entries.len() > MAX_PCX_CACHE_ENTRIES)
         {
@@ -110,32 +161,46 @@ impl PcxCache {
             };
             if let Some(old) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                evicted.push(old.entry);
             }
         }
+        evicted
     }
 }
 
-pub struct Civ3Loader {
-    pub files: GameFiles,
+struct LoaderCaches {
     pcx_cache: RwLock<PcxCache>,
     pcx_stripes: Box<[RwLock<()>; 64]>,
-    palette_cache: RwLock<HashMap<PathBuf, Arc<Palette>>>,
+    /// `(stamp, Some(pal))` for 8-bit paletted PCX, `(stamp, None)` for 24-bit RGB PCX.
+    palette_cache: RwLock<HashMap<PathBuf, (Option<FileStamp>, Option<Arc<Palette>>)>>,
+    /// Shared file-dimension cache keyed by `(resolved_path, len, mtime)` so
+    /// repeated `sizes()` calls do zero disk file reads.
+    dims_cache: RwLock<HashMap<PathBuf, (FileStamp, (u32, u32, usize))>>,
     lru_tick: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct Civ3Loader {
+    pub files: GameFiles,
+    caches: Arc<LoaderCaches>,
 }
 
 impl Civ3Loader {
     pub fn new(files: GameFiles) -> Self {
         Self {
             files,
-            pcx_cache: RwLock::new(PcxCache::default()),
-            pcx_stripes: Box::new(std::array::from_fn(|_| RwLock::new(()))),
-            palette_cache: RwLock::new(HashMap::new()),
-            lru_tick: AtomicU64::new(1),
+            caches: Arc::new(LoaderCaches {
+                pcx_cache: RwLock::new(PcxCache::default()),
+                pcx_stripes: Box::new(std::array::from_fn(|_| RwLock::new(()))),
+                palette_cache: RwLock::new(HashMap::new()),
+                dims_cache: RwLock::new(HashMap::new()),
+                lru_tick: AtomicU64::new(1),
+            }),
         }
     }
 
     fn next_tick(&self) -> u64 {
-        self.lru_tick.fetch_add(1, Ordering::Relaxed)
+        self.caches.lru_tick.fetch_add(1, Ordering::Relaxed)
     }
 
     fn pcx_stripe(&self, path: &std::path::Path) -> usize {
@@ -145,63 +210,197 @@ impl Civ3Loader {
         (h.finish() as usize) & 63
     }
 
-    fn cached_pcx(&self, source: &str) -> Result<Arc<CachedPcxEntry>, String> {
+    fn get_cached_dims(&self, path: &PathBuf, stamp: FileStamp) -> Option<(u32, u32, usize)> {
+        let guard = self.caches.dims_cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(path).and_then(|&(s, dims)| (s == stamp).then_some(dims))
+    }
+
+    fn put_cached_dims(&self, path: PathBuf, stamp: FileStamp, dims: (u32, u32, usize)) {
+        let evicted = {
+            let mut guard = self.caches.dims_cache.write().unwrap_or_else(|e| e.into_inner());
+            let victim = if guard.len() >= MAX_DIMS_CACHE_ENTRIES && !guard.contains_key(&path) {
+                guard.keys().next().cloned().and_then(|k| guard.remove_entry(&k))
+            } else {
+                None
+            };
+            let _ = guard.insert(path, (stamp, dims));
+            victim
+        };
+        drop(evicted);
+    }
+
+    fn cached_pcx(&self, source: &str) -> Result<Arc<CachedPcxData>, String> {
         let path = self.files.resolve(source).map_err(|e| e.to_string())?;
+        let stamp = file_stamp(&path);
         let tick = self.next_tick();
-        if let Some(hit) = self.pcx_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path, tick) {
+        if let Some(hit) = self.caches.pcx_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path, stamp, tick) {
             return Ok(hit);
         }
-        let _stripe = self.pcx_stripes[self.pcx_stripe(&path)]
+        let _stripe = self.caches.pcx_stripes[self.pcx_stripe(&path)]
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = self.pcx_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path, tick) {
+        if let Some(hit) = self.caches.pcx_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path, stamp, tick) {
             return Ok(hit);
         }
         let bytes = crate::files::read_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let decoded = pcx::decode(&bytes).map_err(|e| format!("{source}: {e}"))?;
-        let entry = Arc::new(CachedPcxEntry {
-            pixels: Arc::new(tile_render::IndexImage {
+        let entry = if pcx::is_rgb24(&bytes) {
+            let decoded = pcx::decode_rgb24(&bytes).map_err(|e| format!("{source}: {e}"))?;
+            Arc::new(CachedPcxData::Rgb24(Arc::new(RgbaImage {
                 width: decoded.width,
                 height: decoded.height,
                 pixels: decoded.pixels,
-            }),
-            palette: decoded.palette,
-        });
-        self.pcx_cache
+            })))
+        } else {
+            let decoded = pcx::decode(&bytes).map_err(|e| format!("{source}: {e}"))?;
+            Arc::new(CachedPcxData::Indexed {
+                pixels: Arc::new(tile_render::IndexImage {
+                    width: decoded.width,
+                    height: decoded.height,
+                    pixels: decoded.pixels,
+                }),
+                palette: decoded.palette,
+            })
+        };
+        if let Some(st) = stamp {
+            let (w, h) = entry.dimensions();
+            self.put_cached_dims(path.clone(), st, (w, h, 1));
+        }
+        let evicted = self
+            .caches
+            .pcx_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(path, Arc::clone(&entry), tick);
+            .insert(path, stamp, Arc::clone(&entry), tick);
+        drop(evicted);
         Ok(entry)
     }
 
-    fn cached_pcx_palette(&self, source: &str) -> Result<Arc<Palette>, String> {
+    /// Returns `Ok(Some(palette))` for 8-bit paletted PCX, or `Ok(None)` for
+    /// 24-bit RGB PCX (`8 bpp × 3 planes`) which has no 256-colour palette.
+    fn cached_pcx_palette_opt(&self, source: &str) -> Result<Option<Arc<Palette>>, String> {
         let path = self.files.resolve(source).map_err(|e| e.to_string())?;
-        if let Some(hit) = self.palette_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path) {
-            return Ok(Arc::clone(hit));
+        let stamp = file_stamp(&path);
+        if let Some((cached_stamp, hit)) = self.caches.palette_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path) {
+            if *cached_stamp == stamp {
+                return Ok(hit.as_ref().map(Arc::clone));
+            }
         }
-        // If this PCX was already fully decoded, reuse its palette without I/O.
+        // If this PCX was already fully decoded, reuse its palette (or RGB24 status) without I/O.
         let tick = self.next_tick();
         let from_pcx = self
+            .caches
             .pcx_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&path, tick)
-            .map(|img| Arc::new(img.palette.clone()));
+            .get(&path, stamp, tick)
+            .map(|img| match img.as_ref() {
+                CachedPcxData::Indexed { palette, .. } => Some(Arc::new(palette.clone())),
+                CachedPcxData::Rgb24(_) => None,
+            });
         let palette = match from_pcx {
             Some(pal) => pal,
             None => {
                 let mut file = std::fs::File::open(&path).map_err(|e| format!("{source}: {e}"))?;
-                Arc::new(pcx::read_palette_reader(&mut file).map_err(|e| format!("{source}: {e}"))?)
+                let mut header = [0u8; 128];
+                std::io::Read::read_exact(&mut file, &mut header).map_err(|e| format!("{source}: {e}"))?;
+                if let Some(st) = stamp {
+                    if let Ok((w, h)) = pcx::dimensions(&header) {
+                        self.put_cached_dims(path.clone(), st, (w, h, 1));
+                    }
+                }
+                if pcx::is_rgb24(&header) {
+                    None
+                } else {
+                    Some(Arc::new(pcx::read_palette_reader(&mut file).map_err(|e| format!("{source}: {e}"))?))
+                }
             }
         };
-        let mut guard = self.palette_cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_PALETTE_CACHE_ENTRIES && !guard.contains_key(&path) {
-            if let Some(first) = guard.keys().next().cloned() {
-                guard.remove(&first);
+        let evicted = {
+            let mut guard = self.caches.palette_cache.write().unwrap_or_else(|e| e.into_inner());
+            let old_victim = if guard.len() >= MAX_PALETTE_CACHE_ENTRIES && !guard.contains_key(&path) {
+                guard.keys().next().cloned().and_then(|first| guard.remove(&first))
+            } else {
+                None
+            };
+            let replaced = guard.insert(path, (stamp, palette.as_ref().map(Arc::clone)));
+            (old_victim, replaced)
+        };
+        drop(evicted);
+        Ok(palette)
+    }
+
+    /// Resolves `(width, height, total_frames)` for an FLC/FLI file using
+    /// `source_cache` and `dims_cache` before falling back to disk I/O.
+    fn flc_dimensions(&self, source: &str) -> Result<(u32, u32, usize), String> {
+        if let Some(dims) = crate::source_cache::peek_dimensions(&self.files, source) {
+            return Ok(dims);
+        }
+        let path = self.files.resolve(source).map_err(|e| e.to_string())?;
+        let stamp = file_stamp(&path);
+        if let Some(st) = stamp {
+            if let Some(dims) = self.get_cached_dims(&path, st) {
+                return Ok(dims);
             }
         }
-        guard.insert(path, Arc::clone(&palette));
-        Ok(palette)
+        let dims = flc::dimensions_file(&path).map_err(|e| format!("{source}: {e}"))?;
+        if let Some(st) = stamp {
+            self.put_cached_dims(path, st, dims);
+        }
+        Ok(dims)
+    }
+
+    /// Loads only the needed prefix of an FLC when `only` requests a small
+    /// subset of frames and the full animation is not already cached in
+    /// `source_cache`. Returns `Ok(Some((flc_prefix, total_frames)))` when the
+    /// fast partial path applies, or `Ok(None)` when the full cached decode
+    /// should be used.
+    fn flc_partial_for_only(
+        &self,
+        source: &str,
+        only: Option<&[usize]>,
+    ) -> Result<Option<(flc::Flc, usize)>, String> {
+        let Some(only) = only else { return Ok(None) };
+        // Already fully cached in memory: zero decode cost on the normal path.
+        if crate::source_cache::peek_indexed(&self.files, source).is_some() {
+            return Ok(None);
+        }
+        let path = self.files.resolve(source).map_err(|e| e.to_string())?;
+        let stamp = file_stamp(&path);
+        let bytes = crate::files::read_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let total = match stamp.and_then(|st| self.get_cached_dims(&path, st)) {
+            Some((_, _, n)) => n,
+            None => {
+                let layout = flc::layout(&bytes).map_err(|e| format!("{source}: {e}"))?;
+                if let Some(st) = stamp {
+                    self.put_cached_dims(path, st, (layout.width, layout.height, layout.frames));
+                }
+                layout.frames
+            }
+        };
+        let Some(&max_wanted) = only.iter().max() else {
+            let layout = flc::layout(&bytes).map_err(|e| format!("{source}: {e}"))?;
+            return Ok(Some((
+                flc::Flc {
+                    width: layout.width,
+                    height: layout.height,
+                    speed_ms: 0,
+                    frames: Vec::new(),
+                    header_frames: layout.frames,
+                    header: layout.header,
+                },
+                total,
+            )));
+        };
+        if max_wanted.saturating_add(1) >= total {
+            return Ok(None);
+        }
+        let partial = flc::decode_up_to(&bytes, Some(max_wanted)).map_err(|e| format!("{source}: {e}"))?;
+        Ok(Some((partial, total)))
+    }
+
+    fn cached_pcx_palette(&self, source: &str) -> Result<Arc<Palette>, String> {
+        self.cached_pcx_palette_opt(source)?
+            .ok_or_else(|| format!("{source}: {}", pcx::PcxError::NoPalette))
     }
 
     fn options_rgba(&self, options: &toml::Table) -> Result<[Option<[u8; 4]>; 256], String> {
@@ -559,22 +758,26 @@ impl ImageLoader for Civ3Loader {
         let lower = source.to_lowercase();
         if lower.ends_with(".pcx") {
             let path = self.files.resolve(source).map_err(|e| e.to_string())?;
+            let stamp = file_stamp(&path);
             let tick = self.next_tick();
-            if let Some(hit) = self.pcx_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path, tick) {
-                return Ok(vec![(hit.pixels.width, hit.pixels.height)]);
+            if let Some(hit) = self.caches.pcx_cache.read().unwrap_or_else(|e| e.into_inner()).get(&path, stamp, tick) {
+                return Ok(vec![hit.dimensions()]);
+            }
+            if let Some(st) = stamp {
+                if let Some((w, h, _)) = self.get_cached_dims(&path, st) {
+                    return Ok(vec![(w, h)]);
+                }
             }
             let mut file = std::fs::File::open(&path).map_err(|e| format!("{source}: {e}"))?;
             let mut header = [0u8; 128];
             std::io::Read::read_exact(&mut file, &mut header).map_err(|e| format!("{source}: {e}"))?;
-            Ok(vec![pcx::dimensions(&header).map_err(|e| format!("{source}: {e}"))?])
+            let (w, h) = pcx::dimensions(&header).map_err(|e| format!("{source}: {e}"))?;
+            if let Some(st) = stamp {
+                self.put_cached_dims(path, st, (w, h, 1));
+            }
+            Ok(vec![(w, h)])
         } else if lower.ends_with(".flc") || lower.ends_with(".fli") {
-            let (w, h, n) = match crate::source_cache::peek_dimensions(&self.files, source) {
-                Some(dims) => dims,
-                None => {
-                    let path = self.files.resolve(source).map_err(|e| e.to_string())?;
-                    flc::dimensions_file(&path).map_err(|e| format!("{source}: {e}"))?
-                }
-            };
+            let (w, h, n) = self.flc_dimensions(source)?;
             let only = only_frames(options)?;
             Ok((0..n).map(|i| if only.as_ref().is_some_and(|o| !o.contains(&i)) { (1, 1) } else { (w, h) }).collect())
         } else {
@@ -638,10 +841,48 @@ impl ImageLoader for Civ3Loader {
         let explicit = self.options_rgba(options)?;
         let q = quantizer(options)?;
         if is_flc {
-            let anim = crate::source_cache::animation_indexed_from_file(&self.files, source)?;
             let only = only_frames(options)?;
             let blank_pixels = Arc::new(tile_render::IndexImage { width: 1, height: 1, pixels: vec![0] });
             let blank_pal = vec![[0; 4]; 256];
+            if let Some((partial, total)) = self.flc_partial_for_only(source, only.as_deref())? {
+                let mut out = Vec::with_capacity(total);
+                let mut prev_pal: Option<(Palette, Vec<[u8; 4]>)> = None;
+                let mut frames_iter = partial.frames.into_iter();
+                for i in 0..total {
+                    let frame = frames_iter.next();
+                    if only.as_ref().is_some_and(|o| !o.contains(&i)) {
+                        out.push(render_desc::SharedIndexedFrame {
+                            pixels: Arc::clone(&blank_pixels),
+                            palette: blank_pal.clone(),
+                        });
+                        continue;
+                    }
+                    let Some(frame) = frame else {
+                        out.push(render_desc::SharedIndexedFrame {
+                            pixels: Arc::clone(&blank_pixels),
+                            palette: blank_pal.clone(),
+                        });
+                        continue;
+                    };
+                    let colors = if let Some((last_src, last_rgba)) = &prev_pal && *last_src == frame.palette {
+                        last_rgba.clone()
+                    } else {
+                        let computed = index_colors(&self.options_palette(options, &frame.palette)?, &alpha, &explicit, q);
+                        prev_pal = Some((frame.palette, computed.clone()));
+                        computed
+                    };
+                    out.push(render_desc::SharedIndexedFrame {
+                        pixels: Arc::new(tile_render::IndexImage {
+                            width: partial.width,
+                            height: partial.height,
+                            pixels: frame.pixels,
+                        }),
+                        palette: colors,
+                    });
+                }
+                return Ok(Some(out));
+            }
+            let anim = crate::source_cache::animation_indexed_from_file(&self.files, source)?;
             let mut out = Vec::with_capacity(anim.frames.len());
             let mut prev_pal: Option<(&Palette, Vec<[u8; 4]>)> = None;
             for (i, (pixels, pal)) in anim.frames.iter().enumerate() {
@@ -667,11 +908,16 @@ impl ImageLoader for Civ3Loader {
             Ok(Some(out))
         } else {
             let img = self.cached_pcx(source)?;
-            let colors = index_colors(&self.options_palette(options, &img.palette)?, &alpha, &explicit, q);
-            Ok(Some(vec![render_desc::SharedIndexedFrame {
-                pixels: Arc::clone(&img.pixels),
-                palette: colors,
-            }]))
+            match img.as_ref() {
+                CachedPcxData::Indexed { pixels, palette } => {
+                    let colors = index_colors(&self.options_palette(options, palette)?, &alpha, &explicit, q);
+                    Ok(Some(vec![render_desc::SharedIndexedFrame {
+                        pixels: Arc::clone(pixels),
+                        palette: colors,
+                    }]))
+                }
+                CachedPcxData::Rgb24(_) => Ok(None),
+            }
         }
     }
 
@@ -685,8 +931,28 @@ impl ImageLoader for Civ3Loader {
         let explicit = self.options_rgba(options)?;
         let q = quantizer(options)?;
         if is_flc {
-            let anim = crate::source_cache::animation_indexed_from_file(&self.files, source)?;
             let only = only_frames(options)?;
+            if let Some((partial, total)) = self.flc_partial_for_only(source, only.as_deref())? {
+                let mut out = Vec::with_capacity(total);
+                let mut prev_pal: Option<(&Palette, Vec<[u8; 4]>)> = None;
+                for i in 0..total {
+                    if only.as_ref().is_some_and(|o| !o.contains(&i)) {
+                        out.push(vec![[0; 4]; 256]);
+                    } else if let Some(frame) = partial.frames.get(i) {
+                        if let Some((last_src, last_rgba)) = &prev_pal && **last_src == frame.palette {
+                            out.push(last_rgba.clone());
+                        } else {
+                            let computed = index_colors(&self.options_palette(options, &frame.palette)?, &alpha, &explicit, q);
+                            prev_pal = Some((&frame.palette, computed.clone()));
+                            out.push(computed);
+                        }
+                    } else {
+                        out.push(vec![[0; 4]; 256]);
+                    }
+                }
+                return Ok(Some(out));
+            }
+            let anim = crate::source_cache::animation_indexed_from_file(&self.files, source)?;
             let mut out = Vec::with_capacity(anim.frames.len());
             let mut prev_pal: Option<(&Palette, Vec<[u8; 4]>)> = None;
             for (i, (_, pal)) in anim.frames.iter().enumerate() {
@@ -702,7 +968,9 @@ impl ImageLoader for Civ3Loader {
             }
             Ok(Some(out))
         } else {
-            let base = self.cached_pcx_palette(source)?;
+            let Some(base) = self.cached_pcx_palette_opt(source)? else {
+                return Ok(None);
+            };
             let pal = index_colors(&self.options_palette(options, &base)?, &alpha, &explicit, q);
             Ok(Some(vec![pal]))
         }
@@ -744,23 +1012,50 @@ impl ImageLoader for Civ3Loader {
         let lower = source.to_lowercase();
         if lower.ends_with(".pcx") {
             let img = self.cached_pcx(source)?;
-            let edited;
-            let pixels: &[u8] = if options.contains_key("index_changes") {
-                edited = {
-                    let mut p = img.pixels.pixels.clone();
-                    index_changes(&mut p, img.pixels.width, img.pixels.height, options)?;
-                    p
-                };
-                &edited
-            } else {
-                &img.pixels.pixels
+            let mut out = match img.as_ref() {
+                CachedPcxData::Indexed { pixels: idx, palette } => {
+                    let edited;
+                    let pixels: &[u8] = if options.contains_key("index_changes") {
+                        edited = {
+                            let mut p = idx.pixels.clone();
+                            index_changes(&mut p, idx.width, idx.height, options)?;
+                            p
+                        };
+                        &edited
+                    } else {
+                        &idx.pixels
+                    };
+                    let palette = self.options_palette(options, palette)?;
+                    to_rgba_with(idx.width, idx.height, pixels, &palette, &alpha, &explicit, q)
+                }
+                CachedPcxData::Rgb24(rgba) => {
+                    let mut out = (**rgba).clone();
+                    let opacity = options
+                        .get("opacity")
+                        .map(|v| int(v).map(|o| o.min(255) as u32))
+                        .transpose()?;
+                    let quantize = options.get("quantize").is_some();
+                    if quantize || opacity.is_some_and(|op| op < 255) {
+                        let op = opacity.unwrap_or(255);
+                        for px in &mut out.pixels {
+                            if quantize {
+                                px[0] = q(px[0]);
+                                px[1] = q(px[1]);
+                                px[2] = q(px[2]);
+                            }
+                            if op < 255 {
+                                px[3] = ((px[3] as u32 * op) / 255) as u8;
+                            }
+                        }
+                    }
+                    out
+                }
             };
-            let palette = self.options_palette(options, &img.palette)?;
-            let mut out = to_rgba_with(img.pixels.width, img.pixels.height, pixels, &palette, &alpha, &explicit, q);
             if let Some(mask) = options.get("alpha_image").and_then(|v| v.as_str()) {
                 let m = self.cached_pcx(mask)?;
-                let mw = m.pixels.width as usize;
-                let mh = m.pixels.height as usize;
+                let (mw_u, mh_u) = m.dimensions();
+                let mw = mw_u as usize;
+                let mh = mh_u as usize;
                 if mw > 0 && mh > 0 {
                     let (dx, dy) = match options.get("alpha_offset").and_then(|v| v.as_array()) {
                         Some(o) if o.len() == 2 => (signed(&o[0])?, signed(&o[1])?),
@@ -770,15 +1065,29 @@ impl ImageLoader for Civ3Loader {
                     let w = out.width as usize;
                     for y in 0..out.height as usize {
                         let my = (y as i64 + dy).rem_euclid(mh as i64) as usize;
-                        let mask_row = &m.pixels.pixels[my * mw..(my + 1) * mw];
                         let dst_row = &mut out.pixels[y * w..(y + 1) * w];
                         let mut mx = mx0;
-                        for px in dst_row.iter_mut() {
-                            // Transparent stays transparent.
-                            px[3] = px[3].min(255 - mask_row[mx]);
-                            mx += 1;
-                            if mx == mw {
-                                mx = 0;
+                        match m.as_ref() {
+                            CachedPcxData::Indexed { pixels: mp, .. } => {
+                                let mask_row = &mp.pixels[my * mw..(my + 1) * mw];
+                                for px in dst_row.iter_mut() {
+                                    // Transparent stays transparent.
+                                    px[3] = px[3].min(255 - mask_row[mx]);
+                                    mx += 1;
+                                    if mx == mw {
+                                        mx = 0;
+                                    }
+                                }
+                            }
+                            CachedPcxData::Rgb24(mrgba) => {
+                                let mask_row = &mrgba.pixels[my * mw..(my + 1) * mw];
+                                for px in dst_row.iter_mut() {
+                                    px[3] = px[3].min(255 - mask_row[mx][0]);
+                                    mx += 1;
+                                    if mx == mw {
+                                        mx = 0;
+                                    }
+                                }
                             }
                         }
                     }
@@ -786,8 +1095,29 @@ impl ImageLoader for Civ3Loader {
             }
             Ok(vec![out])
         } else if lower.ends_with(".flc") || lower.ends_with(".fli") {
-            let anim = crate::source_cache::animation_indexed_from_file(&self.files, source)?;
             let only = only_frames(options)?;
+            if let Some((partial, total)) = self.flc_partial_for_only(source, only.as_deref())? {
+                let mut out = Vec::with_capacity(total);
+                for i in 0..total {
+                    if only.as_ref().is_some_and(|o| !o.contains(&i)) {
+                        out.push(RgbaImage::from_fn(1, 1, |_, _| [0; 4]));
+                    } else if let Some(frame) = partial.frames.get(i) {
+                        out.push(to_rgba_with(
+                            partial.width,
+                            partial.height,
+                            &frame.pixels,
+                            &self.options_palette(options, &frame.palette)?,
+                            &alpha,
+                            &explicit,
+                            q,
+                        ));
+                    } else {
+                        out.push(RgbaImage::from_fn(1, 1, |_, _| [0; 4]));
+                    }
+                }
+                return Ok(out);
+            }
+            let anim = crate::source_cache::animation_indexed_from_file(&self.files, source)?;
             anim.frames
                 .iter()
                 .enumerate()
@@ -814,6 +1144,9 @@ fn is_generated_non_font_source(source: &str) -> bool {
         "gilded_arrow:",
         "hourglass:",
         "crosshair:",
+        "marker_shadow:",
+        "panes:",
+        "pointer:",
         "system-cursor:",
     ]
     .iter()
@@ -1040,6 +1373,139 @@ mod tests {
         assert_eq!(out.get(3, 0), [0; 4]);
         assert_eq!(font_spec("Lucida Sans/12/0,0,0/0/0/on=255,0,255").unwrap().2, Some([255, 0, 255]));
         assert_eq!(font_spec("Lucida Sans/12/0,0,0/0/0").unwrap().2, None);
+    }
+
+    #[test]
+    fn rgb24_pcx_routes_through_rgba_and_skips_indexed() {
+        let tmp = std::env::temp_dir().join(format!("civ3-loader-rgb24-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let img = pcx::Rgb24 {
+            width: 3,
+            height: 2,
+            pixels: vec![
+                [10, 20, 30, 255], [40, 50, 60, 255], [255, 0, 255, 255],
+                [1, 2, 3, 255], [200, 199, 198, 255], [12, 34, 56, 255],
+            ],
+        };
+        std::fs::write(tmp.join("ww2.pcx"), pcx::encode_rgb24(&img)).unwrap();
+
+        let loader = Civ3Loader::new(GameFiles::with_roots(vec![tmp.clone()]));
+        let opts = toml::Table::new();
+        assert_eq!(loader.sizes("ww2.pcx", &opts).unwrap(), vec![(3, 2)]);
+        assert!(loader.indexed_shared("ww2.pcx", &opts).unwrap().is_none());
+        assert!(loader.indexed_palettes("ww2.pcx", &opts).unwrap().is_none());
+        let frames = loader.load("ww2.pcx", &opts).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].width, frames[0].height), (3, 2));
+        assert_eq!(frames[0].get(0, 0), [10, 20, 30, 255]);
+        assert_eq!(frames[0].get(2, 0), [255, 0, 255, 255]);
+        assert_eq!(frames[0].get(1, 1), [200, 199, 198, 255]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generated_non_font_source_recognizes_marker_shadow_panes_and_pointer() {
+        for prefix in [
+            "marker_shadow:16x16",
+            "panes:60,48,24,255:100x60:standard",
+            "pointer:arrow:32",
+            "solid:1,2,3,255:8x8",
+            "system-cursor:arrow",
+        ] {
+            assert!(is_generated_non_font_source(prefix), "{prefix}");
+        }
+        assert!(!is_generated_non_font_source("Art/Advisors/test.pcx"));
+    }
+
+    fn make_test_flc(num_frames: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; 128];
+        bytes[4..6].copy_from_slice(&0xAF12u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&(num_frames as u16).to_le_bytes());
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&2u16.to_le_bytes());
+        bytes[12..14].copy_from_slice(&8u16.to_le_bytes());
+        bytes[80..84].copy_from_slice(&128u32.to_le_bytes());
+        for f in 0..num_frames {
+            let mut body = Vec::new();
+            if f == 0 {
+                let mut pal_sub = Vec::new();
+                pal_sub.extend_from_slice(&1u16.to_le_bytes());
+                pal_sub.push(0);
+                pal_sub.push(16);
+                for c in 0u8..16 {
+                    pal_sub.extend_from_slice(&[c * 10, c * 12, c * 15]);
+                }
+                body.extend_from_slice(&((6 + pal_sub.len()) as u32).to_le_bytes());
+                body.extend_from_slice(&4u16.to_le_bytes());
+                body.extend_from_slice(&pal_sub);
+            }
+            let v = (f % 16) as u8;
+            body.extend_from_slice(&10u32.to_le_bytes());
+            body.extend_from_slice(&16u16.to_le_bytes());
+            body.extend_from_slice(&[v, v, v, v]);
+
+            let frame_size = (16 + body.len()) as u32;
+            bytes.extend_from_slice(&frame_size.to_le_bytes());
+            bytes.extend_from_slice(&0xF1FAu16.to_le_bytes());
+            bytes.extend_from_slice(&(if f == 0 { 2u16 } else { 1u16 }).to_le_bytes());
+            bytes.extend_from_slice(&50u16.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 6]);
+            bytes.extend_from_slice(&body);
+        }
+        bytes
+    }
+
+    #[test]
+    fn only_frames_partial_flc_matches_full_and_skips_source_cache() {
+        let tmp = std::env::temp_dir().join(format!("civ3-loader-partial-flc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("unit.flc");
+        std::fs::write(&path, make_test_flc(12)).unwrap();
+
+        let loader = Civ3Loader::new(GameFiles::with_roots(vec![tmp.clone()]));
+        let only: toml::Table = toml::from_str("frames = [2]").unwrap();
+        let partial_rgba = loader.load("unit.flc", &only).unwrap();
+        let partial_idx = loader.indexed_shared("unit.flc", &only).unwrap().unwrap();
+        let partial_pal = loader.indexed_palettes("unit.flc", &only).unwrap().unwrap();
+        // Partial decode must NOT populate source_cache with truncated animations.
+        assert!(crate::source_cache::peek_indexed(&loader.files, "unit.flc").is_none());
+
+        // Full decode matches frame 2 identically.
+        let full_rgba = loader.load("unit.flc", &toml::Table::new()).unwrap();
+        assert_eq!(partial_rgba.len(), 12);
+        assert_eq!(partial_rgba[2], full_rgba[2]);
+        assert_eq!((partial_rgba[0].width, partial_rgba[0].height), (1, 1));
+        assert_eq!((partial_idx[2].pixels.width, partial_idx[2].pixels.height), (2, 2));
+        assert_eq!(partial_idx[2].pixels.pixels.as_slice(), &[2, 2, 2, 2]);
+        assert_eq!(partial_pal.len(), partial_idx.len());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dims_cache_avoids_rereading_and_invalidates_on_change() {
+        let tmp = std::env::temp_dir().join(format!("civ3-loader-dims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("icon.pcx");
+        let img1 = pcx::Indexed { width: 4, height: 3, pixels: vec![0; 12], palette: Palette::default() };
+        std::fs::write(&p, pcx::encode(&img1)).unwrap();
+
+        let loader = Civ3Loader::new(GameFiles::with_roots(vec![tmp.clone()]));
+        let opts = toml::Table::new();
+        assert_eq!(loader.sizes("icon.pcx", &opts).unwrap(), vec![(4, 3)]);
+        assert_eq!(loader.caches.dims_cache.read().unwrap().len(), 1);
+        assert_eq!(loader.sizes("icon.pcx", &opts).unwrap(), vec![(4, 3)]);
+
+        let img2 = pcx::Indexed { width: 8, height: 5, pixels: vec![1; 40], palette: Palette::default() };
+        std::fs::write(&p, pcx::encode(&img2)).unwrap();
+        assert_eq!(loader.sizes("icon.pcx", &opts).unwrap(), vec![(8, 5)]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

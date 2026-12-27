@@ -77,6 +77,18 @@ impl<'a> Mapper<'a> {
         Self { compiled, cache: RefCell::new(HashMap::new()) }
     }
 
+    /// Creates a `Mapper` reusing an existing lookup cache (valid across
+    /// growths that do not touch map layers).
+    pub fn with_cache(compiled: &'a Compiled, cache: HashMap<(usize, String, u32), u32>) -> Self {
+        Self { compiled, cache: RefCell::new(cache) }
+    }
+
+    /// Consumes the `Mapper` and returns its lookup cache so `compiled` can
+    /// be mutated by a growth without discarding map lookups.
+    pub fn into_cache(self) -> HashMap<(usize, String, u32), u32> {
+        self.cache.into_inner()
+    }
+
     fn put(&self, scene: &mut Scene, layer: &str, col: u32, row: u32, sprite: Option<String>) {
         self.put_in(scene, layer, col, row, sprite, 0);
     }
@@ -648,4 +660,76 @@ mod edge_fog_tests {
         let water = mapper.scene(&world, &Civ3View::default(), (576, 288), 0);
         assert!(blue_pixels(&render(&tile_viewer::scene_world(&compiled, &water))) > 0, "genuine water at the boundary stays water");
     }
+
+    #[test]
+    fn growth_affects_map_ignores_units_ui_fonts_and_catches_districts() {
+        struct SolidOnly;
+        impl render_desc::ImageLoader for SolidOnly {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                Err("solid only".into())
+            }
+        }
+        let base = "grid = { layout = 'orthogonal', step = [8, 8] }\n\
+            [images.a]\nsource = 'solid:1,2,3,255:8x8'\n[sheets.a]\nimage = 'a'\ncell = [8, 8]\ngroup = 'A'\n";
+        let (compiled, mut growing) = render_desc::Description::parse(base)
+            .unwrap()
+            .compile_growing(&SolidOnly, 256, false)
+            .unwrap();
+        let make_growth = |growing: &mut render_desc::Growing, group: &str, name: &str| {
+            let add = format!(
+                "[images.{name}]\nsource = 'solid:9,9,9,255:4x4'\n\
+                 [sheets.{name}]\nimage = '{name}'\ncell = [4, 4]\ngroup = '{group}'\n"
+            );
+            growing.grow(&compiled, &add, &SolidOnly).unwrap()
+        };
+        for (i, group) in [
+            "Screen@Art/Advisors/bg.pcx#0,0,10,10",
+            "ScreenIndexed@Art/Territory.pcx",
+            "Text@LucidaSans_12",
+            "TextLine@LucidaSans_12",
+            "UnitArt@Art/Units/Fighter/FighterDefault.flc",
+            "UnitShadow@Art/Units/Fighter/FighterDefault.flc",
+            "UnitSmoke@Art/Units/Fighter/FighterDefault.flc",
+            "Flc@Art/Flics/leader.flc",
+            "EffectArt@Art/Animations/fx.flc",
+        ].into_iter().enumerate() {
+            let g = make_growth(&mut growing, group, &format!("u{i}"));
+            assert!(!growth_affects_map(&g), "{group} must not trigger map rebuild");
+        }
+        let district_g = make_growth(&mut growing, "District@Art/Districts/wall.pcx#0,0,64,64@0,0", "d0");
+        assert!(growth_affects_map(&district_g), "district growth must trigger map rebuild");
+        let terrain_g = make_growth(&mut growing, "Std_Terrain_Images", "t0");
+        assert!(growth_affects_map(&terrain_g), "terrain growth must trigger map rebuild");
+    }
+}
+
+/// Whether `g` introduces any sprite that `Mapper` / map cell generation can
+/// reference (terrain, cities, districts, etc.). Unit, effect, UI, and font
+/// growths only populate free sprites and overlays, so they must not rebuild
+/// `Mapper` or invalidate `cells_memo`.
+pub fn growth_affects_map(g: &render_desc::Growth) -> bool {
+    const NON_MAP_PREFIXES: &[&str] = &[
+        "Screen",
+        "Fill@",
+        "Dynamic@",
+        "Text@",
+        "TextLine@",
+        "UnitArt@",
+        "UnitShadow@",
+        "UnitSmoke@",
+        "UnitAnim@",
+        "UnitShadowAnim@",
+        "UnitSmokeAnim@",
+        "UnitRing@",
+        "UnitHud_",
+        "Flc@",
+        "EffectArt@",
+        "EffectSmoke@",
+        "EffectShadow@",
+        "CitySite@",
+        "Viewer@",
+    ];
+    g.sprite_names.iter().any(|name| {
+        !name.is_empty() && !NON_MAP_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    })
 }

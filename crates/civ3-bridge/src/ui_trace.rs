@@ -688,6 +688,9 @@ struct CommittedCapture {
 /// nothing new (a change to it without a redraw is published that late at
 /// most).
 const NATIVE_REFRESH: std::time::Duration = std::time::Duration::from_millis(100);
+/// Longer refresh cadence on static modal screens (e.g. Preferences) when
+/// neither the presented frame nor the modal stack changed.
+const NATIVE_REFRESH_MODAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl CommittedCapture {
     /// The view of `model` as of its last present. At a present the native
@@ -695,11 +698,31 @@ impl CommittedCapture {
     /// last sample, or that was [`NATIVE_REFRESH`] ago: the game's controls
     /// change with what it draws, and a network game presents at every pass
     /// of its loop (hundreds a second) with nothing new.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn view(&mut self, model: &UiModel, present: bool, presented: Option<crate::city_screen::Presented>, now: std::time::Instant, sample: impl FnOnce(&UiModel) -> NativeUi) -> (UiView, bool) {
+        self.view_with_modal(model, present, presented, now, None, sample)
+    }
+
+    /// Like [`CommittedCapture::view`], throttling unchanged modal screens to
+    /// [`NATIVE_REFRESH_MODAL`] while still sampling immediately if
+    /// `modal_stack` changes.
+    fn view_with_modal(
+        &mut self,
+        model: &UiModel,
+        present: bool,
+        presented: Option<crate::city_screen::Presented>,
+        now: std::time::Instant,
+        modal_stack: Option<[u32; 4]>,
+        sample: impl FnOnce(&UiModel) -> NativeUi,
+    ) -> (UiView, bool) {
         let mut changed = false;
         if present {
             let revision = model.shown_revision();
-            let due = self.sampled.is_none_or(|(at, when)| at != revision || now.saturating_duration_since(when) >= NATIVE_REFRESH);
+            let modal_changed = modal_stack.is_some_and(|m| m != self.native.modal_stack);
+            let modal_open = modal_stack.map_or(self.native.modal_stack[0] != 0, |m| m[0] != 0);
+            let refresh = if modal_open { NATIVE_REFRESH_MODAL } else { NATIVE_REFRESH };
+            let due = modal_changed
+                || self.sampled.is_none_or(|(at, when)| at != revision || now.saturating_duration_since(when) >= refresh);
             if due {
                 let native = sample(model);
                 self.sampled = Some((revision, now));
@@ -773,7 +796,10 @@ fn with_model<R>(present: bool, f: impl FnOnce(&mut UiModel) -> R) -> Option<R> 
         }
         if present || (WANT_VIEW.load(Relaxed) && WANT_VIEW.swap(false, AcqRel)) {
             let viewed = std::time::Instant::now();
-            let (view, native_changed) = COMMITTED.with_borrow_mut(|committed| committed.view(model, present, PRESENTING.get(), std::time::Instant::now(), |m| {
+            let current_modal = present
+                .then(|| BUILD.get().and_then(|&b| civ3_sys::modal::modal_stack(&civ3_sys::controls::Live, b)))
+                .flatten();
+            let (view, native_changed) = COMMITTED.with_borrow_mut(|committed| committed.view_with_modal(model, present, PRESENTING.get(), std::time::Instant::now(), current_modal, |m| {
                 let sampled = std::time::Instant::now();
                 let native = NativeUi::read(m);
                 if present { PRESENT_PHASES.add(3, sampled); }
@@ -954,10 +980,12 @@ fn size_of(canvas: u32) -> Option<(i32, i32)> {
 /// `ct`: the colour table it is drawn through (0: its own palette).
 fn blit(sprite: u32, canvas: u32, x: u32, y: u32, add_crop: bool, ct: u32, clip: Option<[i32; 4]>) {
     if rerendered(canvas) { return; }
-    let (cx, cy) = if add_crop { obj::sprite_crop(sprite).map_or((0, 0), |c| (c.0, c.1)) } else { (0, 0) };
+    let crop = obj::sprite_crop(sprite);
+    let (cx, cy) = if add_crop { crop.map_or((0, 0), |c| (c.0, c.1)) } else { (0, 0) };
     // A frame of an FLC animation in its own colours (a leader head).
     if let Some((flic, chunk)) = h::flc_frame(sprite) {
-        emit(Event::FlcBlit { flic, chunk, canvas, x: x as i32 + cx, y: y as i32 + cy, clip, plain: true });
+        let size = crop.and_then(|c| (c.2 > 0 && c.3 > 0).then_some((c.2, c.3))).or_else(|| h::flc_header_size(flic));
+        emit(Event::FlcBlit { flic, chunk, canvas, x: x as i32 + cx, y: y as i32 + cy, clip, size, plain: true });
         return;
     }
     let palette = palette_from(sprite, ct);
@@ -1774,8 +1802,10 @@ pub fn on_colored(sprite: u32, canvas: u32, x: u32, y: u32, table: u32, ct: u32,
     if let Some((flic, chunk)) = h::flc_frame(sprite) {
         // The frame's image lies at its offset from (x, y), as for map
         // units (§10.3).
-        let (cx, cy) = obj::sprite_crop(sprite).map_or((0, 0), |c| (c.0, c.1));
-        emit(Event::FlcBlit { flic, chunk, canvas, x: x as i32 + cx, y: y as i32 + cy, clip, plain: false });
+        let crop = obj::sprite_crop(sprite);
+        let (cx, cy) = crop.map_or((0, 0), |c| (c.0, c.1));
+        let size = crop.and_then(|c| (c.2 > 0 && c.3 > 0).then_some((c.2, c.3))).or_else(|| h::flc_header_size(flic));
+        emit(Event::FlcBlit { flic, chunk, canvas, x: x as i32 + cx, y: y as i32 + cy, clip, size, plain: false });
         return;
     }
     // Through the shade tables (the territory borders in the tile
@@ -2151,6 +2181,48 @@ mod present_snapshot_tests {
         let (new, changed) = capture.view(&model, true, None, t0, |model| native(200, model));
         assert!(changed);
         assert_eq!(*new.native, native(200, &model));
+    }
+
+    #[test]
+    fn unchanged_modal_screen_throttles_native_refresh_until_modal_changes() {
+        let mut model = UiModel::default().with_screen(999);
+        let mut capture = CommittedCapture::default();
+        staged(&mut model, 100, "prefs");
+        model.apply(Event::Present { rect: None });
+        let t0 = std::time::Instant::now();
+        let modal = [0x1234_0000, 0, 0, 0];
+        let mut initial = native(100, &model);
+        initial.modal_stack = modal;
+        let _ = capture.view_with_modal(&model, true, None, t0, Some(modal), |_| initial.clone());
+
+        // Past NATIVE_REFRESH (100ms) but below NATIVE_REFRESH_MODAL (500ms):
+        // unchanged modal screen must NOT re-sample NativeUi::read.
+        model.apply(Event::Present { rect: None });
+        let (_, changed) = capture.view_with_modal(
+            &model,
+            true,
+            None,
+            t0 + NATIVE_REFRESH + std::time::Duration::from_millis(50),
+            Some(modal),
+            |_| panic!("modal screen sampled before NATIVE_REFRESH_MODAL"),
+        );
+        assert!(!changed);
+
+        // Changing modal_stack samples immediately without waiting for NATIVE_REFRESH_MODAL.
+        let modal2 = [0x1234_0000, 0x5678_0000, 0, 0];
+        let mut updated = native(200, &model);
+        updated.modal_stack = modal2;
+        model.apply(Event::Present { rect: None });
+        let (got, changed) = capture.view_with_modal(
+            &model,
+            true,
+            None,
+            t0 + std::time::Duration::from_millis(180),
+            Some(modal2),
+            |_| updated.clone(),
+        );
+        assert!(changed);
+        assert_eq!(got.native.modal_stack, modal2);
     }
 }
 

@@ -177,6 +177,10 @@ pub struct Fonts {
     /// The fonts the art has (see [`Fonts::addition`]); pruning does not
     /// take them out of it.
     described: BTreeSet<FontKey>,
+    /// Fonts genuinely rendered on screen (not speculatively preloaded).
+    /// Only these are persisted into `seen-art.txt` or carried across
+    /// `ArtFolders` switches into `whole_text`.
+    rendered: BTreeSet<FontKey>,
     /// Loading on a thread of its own (see [`Fonts::in_background`]): the
     /// requests, the fonts asked for and not loaded yet, the loaded ones.
     loader: Option<Loader>,
@@ -219,12 +223,19 @@ impl Fonts {
     /// Loads the fonts `runs` use that are not loaded yet (in the
     /// background: asks for them); true if any was loaded now.
     pub fn add(&mut self, files: &GameFiles, runs: &[TextRun]) -> bool {
+        self.add_internal(files, runs, true)
+    }
+
+    fn add_internal(&mut self, files: &GameFiles, runs: &[TextRun], rendered: bool) -> bool {
         if !files.roots().is_empty() && self.roots.as_slice() != files.roots() {
             self.roots = files.roots().to_vec();
         }
         let mut added = false;
         for r in runs {
             let key = key(r);
+            if rendered {
+                self.rendered.insert(key.clone());
+            }
             self.used.insert(key.clone(), std::time::Instant::now());
             if self.fonts.contains_key(&key) {
                 continue;
@@ -290,13 +301,54 @@ impl Fonts {
         };
         // A warmed font gets the normal finite retention window. Backdating
         // it allowed the next art rebuild to prune it before first upload.
-        self.add(files, std::slice::from_ref(&run))
+        // Preloaded fonts are NOT marked as genuinely rendered so they do not
+        // feed back into `seen-art.txt` or bloat replacement whole builds.
+        self.add_internal(files, std::slice::from_ref(&run), false)
     }
 
     /// The fonts the art has, as lines of an art list
     /// (`crate::preload::font_line`).
     pub fn lines(&self) -> String {
         self.described.iter().map(|(style, color, backdrop)| crate::preload::font_line(style, *color, *backdrop) + "\n").collect()
+    }
+
+    /// Only genuinely rendered (non-preloaded) fonts that are present in the
+    /// art, formatted as `seen-art.txt` lines.
+    pub fn rendered_lines(&self) -> String {
+        self.rendered
+            .iter()
+            .filter(|k| self.described.contains(*k) || self.fonts.get(*k).is_some_and(Option::is_some))
+            .map(|(style, color, backdrop)| crate::preload::font_line(style, *color, *backdrop) + "\n")
+            .collect()
+    }
+
+    /// Number of genuinely rendered fonts (for change detection before writing
+    /// `seen-art.txt`).
+    pub fn rendered_len(&self) -> usize {
+        self.rendered.len()
+    }
+
+    /// Drops off-screen preloaded fonts before building a replacement `whole_text`
+    /// on an `ArtFolders` switch so preload fills them asynchronously instead
+    /// of blocking the replacement whole compile.
+    pub fn drop_preloaded(&mut self) {
+        let rendered = &self.rendered;
+        self.fonts.retain(|k, _| rendered.contains(k));
+        self.used.retain(|k, _| rendered.contains(k));
+        self.described.retain(|k| rendered.contains(k));
+    }
+
+    /// Snapshot of which fonts are already described (for rollback when a
+    /// replacement whole description fails).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn described_snapshot(&self) -> BTreeSet<FontKey> {
+        self.described.clone()
+    }
+
+    /// Restores the described-font set after a failed replacement whole.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn restore_described(&mut self, snapshot: BTreeSet<FontKey>) {
+        self.described = snapshot;
     }
 
     /// Whether the font of `style` in `color` (on `backdrop`) is loaded.
@@ -1789,6 +1841,49 @@ mod fit_tests {
         let mut wider = [7, 7, 7, 7];
         fonts.fit(&run, &mut wider);
         assert_eq!(wider.iter().sum::<i32>(), 30);
+    }
+
+    #[test]
+    fn preloaded_fonts_are_excluded_from_rendered_lines_and_dropped_on_folder_switch() {
+        let mut fonts = Fonts::default();
+        let files = GameFiles::with_roots(Vec::new());
+        let shown_style = FontStyle { face: "Lucida Sans".into(), height: 12, weight: 400, italic: false };
+        let preloaded_style = FontStyle { face: "Lucida Sans".into(), height: 16, weight: 700, italic: false };
+        let shown_run = TextRun {
+            x: 0, y: 0, color: [10, 20, 30], face: shown_style.face.clone(),
+            height: -shown_style.height, weight: shown_style.weight, italic: false,
+            underline: false, text: "Hi".into(), backdrop: None,
+        };
+        let shown_key = key(&shown_run);
+        let preloaded_key = (
+            FontStyle { height: civ3_assets::fonts::available_height(&preloaded_style), ..preloaded_style.clone() },
+            [200, 100, 50],
+            None,
+        );
+        // Simulate a genuinely rendered font (`add`) and a speculatively preloaded font (`add_style`).
+        fonts.add(&files, &[shown_run]);
+        fonts.add_style(&files, preloaded_style, [200, 100, 50], None);
+        fonts.fonts.insert(shown_key.clone(), Some(super::readiness_tests::font("Hi").into()));
+        fonts.fonts.insert(preloaded_key.clone(), Some(super::readiness_tests::font("Hi").into()));
+        fonts.described.insert(shown_key.clone());
+        fonts.described.insert(preloaded_key.clone());
+
+        assert_eq!(fonts.rendered_len(), 1);
+        let rendered = fonts.rendered_lines();
+        assert!(rendered.contains("10,20,30"), "genuinely rendered font kept: {rendered}");
+        assert!(!rendered.contains("200,100,50"), "preloaded font must not enter seen-art.txt: {rendered}");
+
+        let snap = fonts.described_snapshot();
+        fonts.drop_preloaded();
+        assert_eq!(fonts.len(), 1);
+        assert!(fonts.fonts.contains_key(&shown_key));
+        assert!(!fonts.fonts.contains_key(&preloaded_key));
+        assert!(fonts.described.contains(&shown_key));
+        assert!(!fonts.described.contains(&preloaded_key));
+
+        // Rollback restores previously described keys cleanly.
+        fonts.restore_described(snap);
+        assert!(fonts.described.contains(&preloaded_key));
     }
 }
 

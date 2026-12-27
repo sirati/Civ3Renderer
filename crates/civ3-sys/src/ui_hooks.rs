@@ -1060,6 +1060,15 @@ pub fn flc_frame(sprite: u32) -> Option<(u32, u32)> {
     (frame >= 0 && block >= 0).then(|| (flic, (block * (fpd + 1) + frame) as u32))
 }
 
+/// Full FLC frame dimensions `(width, height)` from `Flic_Anim_Info`'s
+/// 128-byte header (`+0x58`), when positive.
+pub fn flc_header_size(flic: u32) -> Option<(i32, i32)> {
+    let header = Ptr32::<u32>::new(flic.checked_add(0x58)?).read().ok().filter(|&h| h != 0)?;
+    let width = Ptr32::<u16>::new(header.checked_add(8)?).read().ok()? as i32;
+    let height = Ptr32::<u16>::new(header.checked_add(10)?).read().ok()? as i32;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 /// A canvas's clip rectangle (its `JGL_Image`'s `Clip_Rect`, left, top,
 /// right, bottom), when it is smaller than the canvas.
 pub fn canvas_clip(image: u32) -> Option<[i32; 4]> {

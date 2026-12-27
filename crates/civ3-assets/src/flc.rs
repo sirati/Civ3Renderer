@@ -223,6 +223,14 @@ pub fn layout(bytes: &[u8]) -> Result<Layout, FlcError> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Flc, FlcError> {
+    decode_up_to(bytes, None)
+}
+
+/// Decodes FLC/FLI frames from `bytes`, stopping after frame index `max_frame`
+/// (inclusive) when `Some`. Because FLC frames only depend on earlier frames,
+/// callers that only need early frames (e.g. scenario preview stills or single
+/// unit frames) avoid decoding trailing frames.
+pub fn decode_up_to(bytes: &[u8], max_frame: Option<usize>) -> Result<Flc, FlcError> {
     if bytes.len() < 128 {
         return Err(FlcError::NotFlc);
     }
@@ -317,6 +325,9 @@ pub fn decode(bytes: &[u8]) -> Result<Flc, FlcError> {
             };
         }
         frames.push(Frame { pixels: canvas.clone(), palette: palette.clone(), delay_ms });
+        if max_frame.is_some_and(|limit| frames.len() > limit) {
+            break;
+        }
         r.at = match next_frame {
             Some(next) => next,
             None => break,
@@ -624,6 +635,36 @@ mod layout_reader_tests {
         assert_eq!(flc.frames.len(), 1);
         assert_eq!(flc.frames[0].palette.get(0), Rgb(11, 22, 33));
         assert_eq!(flc.frames[0].pixels, vec![5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn decode_up_to_matches_full_decode_prefix() {
+        let mut bytes = vec![0u8; 128];
+        bytes[4..6].copy_from_slice(&FLC_MAGIC.to_le_bytes());
+        bytes[6..8].copy_from_slice(&6u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&2u16.to_le_bytes());
+        bytes[12..14].copy_from_slice(&8u16.to_le_bytes());
+        bytes[80..84].copy_from_slice(&128u32.to_le_bytes());
+        for f in 0..6u8 {
+            let mut body = Vec::new();
+            body.extend_from_slice(&10u32.to_le_bytes());
+            body.extend_from_slice(&FLI_COPY.to_le_bytes());
+            body.extend_from_slice(&[f + 1, f + 2, f + 3, f + 4]);
+            let frame_size = (16 + body.len()) as u32;
+            bytes.extend_from_slice(&frame_size.to_le_bytes());
+            bytes.extend_from_slice(&FRAME_CHUNK.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&50u16.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 6]);
+            bytes.extend_from_slice(&body);
+        }
+        let full = decode(&bytes).unwrap();
+        assert_eq!(full.frames.len(), 6);
+        let partial = decode_up_to(&bytes, Some(2)).unwrap();
+        assert_eq!(partial.frames.len(), 3, "0..=2 decoded");
+        assert_eq!(partial.frames, full.frames[..3]);
+        assert_eq!(decode_up_to(&bytes, None).unwrap().frames, full.frames);
     }
 
     #[test]

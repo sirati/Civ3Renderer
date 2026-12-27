@@ -49,9 +49,22 @@ impl Interface {
 pub struct InterfaceHold {
     complete: Option<Interface>,
     waiting_since: Option<Instant>,
+    /// Set once a hold ends without the new interface becoming complete (either
+    /// `LIMIT` expired or `pending` dropped to false). Prevents subsequent
+    /// `art_retry` pulses from flipping back to the stale complete interface.
+    released: bool,
 }
 
 impl InterfaceHold {
+    /// Clears any retained interface and hold timer (e.g. on top-level screen
+    /// mode or `ArtFolders` transitions so a map frame can never snap back to
+    /// a stale title or scenario setup screen).
+    pub fn reset(&mut self) {
+        self.complete = None;
+        self.waiting_since = None;
+        self.released = false;
+    }
+
     /// `scene`, made from a frame whose visible art is all there
     /// (`complete`) or is still being made (`pending`): kept as it is, or
     /// with the last complete interface in place of its own. Whether it
@@ -60,14 +73,21 @@ impl InterfaceHold {
         if complete {
             self.complete = Some(Interface::of(scene));
             self.waiting_since = None;
+            self.released = false;
             return false;
         }
-        let Some(last) = self.complete.as_ref().filter(|_| pending) else {
-            self.waiting_since = None;
+        if !pending || self.released {
+            if self.waiting_since.is_some() {
+                self.released = true;
+            }
+            return false;
+        }
+        let Some(last) = self.complete.as_ref() else {
             return false;
         };
         let since = *self.waiting_since.get_or_insert(now);
         if now.duration_since(since) >= LIMIT {
+            self.released = true;
             return false;
         }
         last.put(scene);
@@ -133,5 +153,30 @@ mod tests {
         let mut s = scene(4, 0);
         assert!(!fresh.apply(&mut s, false, true, t));
         assert_eq!(ui(&s), 4);
+    }
+
+    #[test]
+    fn reset_clears_stale_interface_and_retry_pulses_do_not_reflip_after_release() {
+        let mut hold = InterfaceHold::default();
+        let t = Instant::now();
+        // Record a complete title interface, then switch modes (`reset()`).
+        hold.apply(&mut scene(1, 0), true, false, t);
+        hold.reset();
+        let mut map_first = scene(2, 100);
+        assert!(!hold.apply(&mut map_first, false, true, t + Duration::from_millis(16)));
+        assert_eq!(ui(&map_first), 2, "reset must prevent snapping back to previous mode's interface");
+
+        // Complete interface 10, then hold on missing art until LIMIT releases it.
+        hold.apply(&mut scene(10, 0), true, false, t);
+        assert!(hold.apply(&mut scene(11, 0), false, true, t + Duration::from_millis(50)));
+        let mut expired = scene(11, 0);
+        assert!(!hold.apply(&mut expired, false, true, t + Duration::from_millis(50) + LIMIT));
+        assert_eq!(ui(&expired), 11);
+
+        // Subsequent art_retry `pending = true` pulses must NOT flip back to stale interface 10.
+        let mut retry_pulse = scene(11, 0);
+        assert!(!hold.apply(&mut retry_pulse, false, false, t + Duration::from_millis(700)));
+        assert!(!hold.apply(&mut retry_pulse, false, true, t + Duration::from_millis(800)));
+        assert_eq!(ui(&retry_pulse), 11, "retry pulse after hold release must not re-engage stale interface");
     }
 }

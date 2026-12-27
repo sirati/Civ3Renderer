@@ -1,5 +1,5 @@
 //! ZSoft PCX, as used by Civilization III: version 5, 8 bits per pixel, one
-//! plane, RLE encoded, with a 256-colour palette appended to the file.
+//! plane (paletted) or three planes (24-bit RGB), RLE encoded.
 
 use crate::{Palette, Rgb};
 
@@ -41,15 +41,34 @@ impl Indexed {
     }
 }
 
+/// A decoded 24-bit RGB PCX image (stored as opaque RGBA pixels).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgb24 {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major RGBA pixels (`[r, g, b, 255]`).
+    pub pixels: Vec<[u8; 4]>,
+}
+
+/// Whether `header` describes a 24-bit planar RLE PCX (`8 bpp × 3 planes`).
+pub fn is_rgb24(header: &[u8]) -> bool {
+    header.len() >= 128
+        && header[0] == 0x0A
+        && header[2] == 1
+        && header[3] == 8
+        && header[65] == 3
+}
+
 /// The size of the image whose file starts with `header` (its first 128
-/// bytes, or more), as [`decode`] makes it.
+/// bytes, or more), supporting both 8-bit paletted (`8 bpp × 1 plane`) and
+/// 24-bit planar RGB (`8 bpp × 3 planes`) PCX files.
 pub fn dimensions(header: &[u8]) -> Result<(u32, u32), PcxError> {
     if header.len() < 128 || header[0] != 0x0A || header[2] != 1 {
         return Err(PcxError::NotPcx);
     }
     let bits = header[3];
     let planes = header[65];
-    if bits != 8 || planes != 1 {
+    if bits != 8 || (planes != 1 && planes != 3) {
         return Err(PcxError::Unsupported { bits, planes });
     }
     let word = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]) as u32;
@@ -88,6 +107,9 @@ pub fn read_palette_reader(file: &mut (impl std::io::Read + std::io::Seek)) -> R
 
 pub fn decode(bytes: &[u8]) -> Result<Indexed, PcxError> {
     let (width, height) = dimensions(bytes)?;
+    if bytes[65] != 1 {
+        return Err(PcxError::Unsupported { bits: bytes[3], planes: bytes[65] });
+    }
     let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u32;
     // Scanlines are padded to an even byte count.
     let stride = word(66).max(width) as usize;
@@ -137,6 +159,94 @@ pub fn decode(bytes: &[u8]) -> Result<Indexed, PcxError> {
     }
     let palette = read_palette(&bytes[tail..])?;
     Ok(Indexed { width, height, pixels, palette })
+}
+
+/// Decodes a 24-bit planar RLE PCX (`8 bpp × 3 planes`, R/G/B scanline
+/// planes, no trailing 256-colour palette) into opaque RGBA pixels.
+pub fn decode_rgb24(bytes: &[u8]) -> Result<Rgb24, PcxError> {
+    let (width, height) = dimensions(bytes)?;
+    if bytes[3] != 8 || bytes[65] != 3 {
+        return Err(PcxError::Unsupported { bits: bytes[3], planes: bytes[65] });
+    }
+    let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u32;
+    let stride = word(66).max(width) as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let total = w.checked_mul(h).ok_or(PcxError::Truncated)?;
+    let mut pixels = vec![[0u8, 0, 0, 255]; total];
+    let mut at = 128usize;
+    let len = bytes.len();
+    for y in 0..h {
+        let row = &mut pixels[y * w..(y + 1) * w];
+        for plane in 0..3 {
+            let mut x = 0usize;
+            while x < stride {
+                if at >= len {
+                    return Err(PcxError::Truncated);
+                }
+                let b = bytes[at];
+                at += 1;
+                if b & 0xC0 == 0xC0 {
+                    if at >= len {
+                        return Err(PcxError::Truncated);
+                    }
+                    let value = bytes[at];
+                    at += 1;
+                    let n = ((b & 0x3F) as usize).min(stride - x);
+                    if x < w {
+                        let vis = n.min(w - x);
+                        for px in &mut row[x..x + vis] {
+                            px[plane] = value;
+                        }
+                    }
+                    x += n;
+                } else {
+                    if x < w {
+                        row[x][plane] = b;
+                    }
+                    x += 1;
+                }
+            }
+        }
+    }
+    Ok(Rgb24 { width, height, pixels })
+}
+
+/// Encodes a 24-bit planar RLE PCX image (used for tests and tools).
+pub fn encode_rgb24(img: &Rgb24) -> Vec<u8> {
+    let stride = img.width.next_multiple_of(2) as usize;
+    let mut out = vec![0u8; 128];
+    out[0] = 0x0A;
+    out[1] = 5;
+    out[2] = 1;
+    out[3] = 8;
+    out[8..10].copy_from_slice(&((img.width - 1) as u16).to_le_bytes());
+    out[10..12].copy_from_slice(&((img.height - 1) as u16).to_le_bytes());
+    out[65] = 3;
+    out[66..68].copy_from_slice(&(stride as u16).to_le_bytes());
+    out[68] = 1;
+    let w = img.width as usize;
+    for y in 0..img.height as usize {
+        let row_pixels = &img.pixels[y * w..(y + 1) * w];
+        for plane in 0..3 {
+            let mut line: Vec<u8> = row_pixels.iter().map(|p| p[plane]).collect();
+            line.resize(stride, 0);
+            let mut i = 0;
+            while i < line.len() {
+                let v = line[i];
+                let mut n = 1;
+                while i + n < line.len() && line[i + n] == v && n < 63 {
+                    n += 1;
+                }
+                if n > 1 || v & 0xC0 == 0xC0 {
+                    out.push(0xC0 | n as u8);
+                }
+                out.push(v);
+                i += n;
+            }
+        }
+    }
+    out
 }
 
 /// Encodes an image as a PCX (used for tests and tools).
@@ -244,5 +354,28 @@ mod tests {
         assert_eq!(decoded.height, 2);
         assert_eq!(decoded.pixels, vec![42, 42, 42, 1, 2, 7]);
         assert_eq!(decoded.palette, palette);
+    }
+
+    #[test]
+    fn rgb24_dimensions_and_decode_handle_odd_width_stride() {
+        for (w, h) in [(1, 1), (3, 2), (5, 3), (131, 4)] {
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    // Mix literal bytes, >= 0xC0 bytes, and repeated runs across R/G/B planes.
+                    let r = if x % 3 == 0 { 0xC5 } else { (i * 11) as u8 };
+                    let g = if y % 2 == 0 { 0xFF } else { (i * 7 + 3) as u8 };
+                    let b = ((x + y * 5) * 19) as u8;
+                    pixels.push([r, g, b, 255]);
+                }
+            }
+            let img = Rgb24 { width: w, height: h, pixels };
+            let encoded = encode_rgb24(&img);
+            assert!(is_rgb24(&encoded));
+            assert_eq!(dimensions(&encoded).unwrap(), (w, h));
+            assert_eq!(decode_rgb24(&encoded).unwrap(), img);
+            assert!(matches!(decode(&encoded), Err(PcxError::Unsupported { bits: 8, planes: 3 })));
+        }
     }
 }

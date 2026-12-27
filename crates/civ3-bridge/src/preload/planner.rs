@@ -15,11 +15,18 @@ use crate::art::ArtStop;
 use crate::units::UnitArt;
 use crate::world::{Civ3View, Civ3World};
 
+struct FolderRequest {
+    epoch: u64,
+    list: ArtList,
+    files: GameFiles,
+    folders: ArtStop,
+    budget: u64,
+}
+
 struct Request {
     epoch: u64,
     world: Civ3World,
     view: Civ3View,
-    list: ArtList,
     files: GameFiles,
     folders: ArtStop,
     budget: u64,
@@ -33,16 +40,20 @@ struct Ready {
 
 #[derive(Default)]
 struct Shared {
+    folder_requests: Latest<FolderRequest>,
     requests: Latest<Request>,
     interface: Latest<Ready>,
     scenario: Latest<Ready>,
     units: Latest<Ready>,
+    folders_epoch: AtomicU64,
     epoch: AtomicU64,
     closed: AtomicBool,
     wake: Wake,
 }
 
-/// At most one worker, one pending game, and one result per planning phase.
+/// At most one worker, one pending folder plan and one pending unit plan, and
+/// one result per planning phase. Folder phases (interface + scenario icons)
+/// run once per `ArtFolders`; unit-only updates never cancel or re-scan them.
 /// File headers are read only on the worker. No GPU or publisher waits occur.
 pub struct Planner {
     shared: Arc<Shared>,
@@ -64,6 +75,63 @@ impl Planner {
         })
     }
 
+    /// Plans interface + scenario phases for a new `ArtFolders` (cancelling
+    /// any previous folder scan). Call once per `ArtFolders` change.
+    pub fn request_folders(
+        &mut self,
+        list: ArtList,
+        files: GameFiles,
+        folders: ArtStop,
+        budget: u64,
+    ) {
+        self.interface_taken = false;
+        self.scenario_taken = false;
+        let epoch = self.shared.folders_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.folder_requests.clear();
+        self.shared.interface.clear();
+        self.shared.scenario.clear();
+        if budget == 0 {
+            return;
+        }
+        self.shared.folder_requests.publish(FolderRequest {
+            epoch,
+            list,
+            files,
+            folders,
+            budget,
+        });
+        self.shared.wake.ring();
+    }
+
+    /// Plans the unit phase incrementally without cancelling or re-running the
+    /// interface or scenario `PediaIcons.txt` scan.
+    pub fn request_units(
+        &mut self,
+        world: Civ3World,
+        view: Civ3View,
+        files: GameFiles,
+        folders: ArtStop,
+        budget: u64,
+    ) {
+        let epoch = self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.requests.clear();
+        self.shared.units.clear();
+        if budget == 0 {
+            return;
+        }
+        self.shared.requests.publish(Request {
+            epoch,
+            world,
+            view,
+            files,
+            folders,
+            budget,
+        });
+        self.shared.wake.ring();
+    }
+
+    /// Plans all three phases (folders + units), replacing any in-flight plan.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn request(
         &mut self,
         world: Civ3World,
@@ -77,12 +145,19 @@ impl Planner {
         if budget == 0 {
             return;
         }
-        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        let folders_epoch = self.shared.folders_epoch.load(Ordering::Acquire);
+        let units_epoch = self.shared.epoch.load(Ordering::Acquire);
+        self.shared.folder_requests.publish(FolderRequest {
+            epoch: folders_epoch,
+            list,
+            files: files.clone(),
+            folders: folders.clone(),
+            budget,
+        });
         self.shared.requests.publish(Request {
-            epoch,
+            epoch: units_epoch,
             world,
             view,
-            list,
             files,
             folders,
             budget,
@@ -93,7 +168,9 @@ impl Planner {
     pub fn cancel(&mut self) {
         self.interface_taken = false;
         self.scenario_taken = false;
+        self.shared.folders_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.folder_requests.clear();
         self.shared.requests.clear();
         self.shared.interface.clear();
         self.shared.scenario.clear();
@@ -108,27 +185,29 @@ impl Planner {
             || self.shared.units.load().is_some()
     }
 
-    /// Interface is always taken before units, even when both finished
-    /// between publisher rounds. Late canceled results are never adopted.
+    /// Interface is always taken before scenario and units, even when both
+    /// finished between publisher rounds. Late canceled results are never
+    /// adopted. Once interface + scenario for the current folders have been
+    /// taken, incremental unit updates arrive immediately via `take()[2]`.
     pub fn take(&mut self) -> [Option<Preload>; 3] {
-        let take = |slot: &Latest<Ready>| {
+        let take_epoch = |slot: &Latest<Ready>, expected: u64| {
             // These slots have one consumer and the worker publishes owned
             // values without retaining an Arc, so taking never copies a plan.
             let ready = Arc::try_unwrap(slot.take()?).ok()?;
-            (ready.epoch == self.shared.epoch.load(Ordering::Acquire)
-                && !ready.folders.superseded())
-            .then_some(ready.plan)
+            (ready.epoch == expected && !ready.folders.superseded()).then_some(ready.plan)
         };
-        let interface = take(&self.shared.interface);
+        let f_epoch = self.shared.folders_epoch.load(Ordering::Acquire);
+        let u_epoch = self.shared.epoch.load(Ordering::Acquire);
+        let interface = take_epoch(&self.shared.interface, f_epoch);
         self.interface_taken |= interface.is_some();
         let scenario = self
             .interface_taken
-            .then(|| take(&self.shared.scenario))
+            .then(|| take_epoch(&self.shared.scenario, f_epoch))
             .flatten();
         self.scenario_taken |= scenario.is_some();
         let units = self
             .scenario_taken
-            .then(|| take(&self.shared.units))
+            .then(|| take_epoch(&self.shared.units, u_epoch))
             .flatten();
         [interface, scenario, units]
     }
@@ -144,68 +223,71 @@ impl Drop for Planner {
 
 fn run(shared: Arc<Shared>) {
     while !shared.closed.load(Ordering::Acquire) {
-        let Some(request) = shared.requests.take() else {
-            shared.wake.wait(crate::BOUNDED_WAIT);
-            continue;
-        };
-        let stop = || {
-            shared.closed.load(Ordering::Acquire)
-                || shared.epoch.load(Ordering::Acquire) != request.epoch
-                || request.folders.superseded()
-        };
-        if stop() {
-            continue;
-        }
-        let mut sources = Sources::new(&request.files);
-        let mut list = request.list.clone();
-        if !sources.retain(&mut list.screen, &stop) {
-            continue;
-        }
-        shared.interface.publish(Ready {
-            epoch: request.epoch,
-            folders: request.folders.clone(),
-            plan: Preload::interface(&list, request.budget),
-        });
-        crate::presenter::WAKE.ring();
-        // Scenario-specific small icons arrive before unit enumeration too.
-        let Some(icons) = sources.scenario_icons(&stop) else {
-            continue;
-        };
-        if stop() {
-            continue;
-        }
-        shared.scenario.publish(Ready {
-            epoch: request.epoch,
-            folders: request.folders.clone(),
-            plan: Preload::interface(
-                &ArtList {
-                    screen: icons,
-                    fonts: Vec::new(),
-                },
-                request.budget,
-            ),
-        });
-        crate::presenter::WAKE.ring();
-        if stop() {
-            continue;
-        }
-        let mut art = UnitArt::new(request.files.clone());
-        if let Some(plan) = Preload::units(
-            &request.world,
-            &request.view,
-            &mut art,
-            request.budget,
-            &stop,
-        ) {
+        if let Some(request) = shared.folder_requests.take() {
+            let stop = || {
+                shared.closed.load(Ordering::Acquire)
+                    || shared.folders_epoch.load(Ordering::Acquire) != request.epoch
+                    || request.folders.superseded()
+            };
             if !stop() {
-                shared.units.publish(Ready {
-                    epoch: request.epoch,
-                    folders: request.folders.clone(),
-                    plan,
-                });
-                crate::presenter::WAKE.ring();
+                let mut sources = Sources::new(&request.files);
+                let mut list = request.list.clone();
+                if sources.retain(&mut list.screen, &stop) {
+                    shared.interface.publish(Ready {
+                        epoch: request.epoch,
+                        folders: request.folders.clone(),
+                        plan: Preload::interface(&list, request.budget),
+                    });
+                    crate::presenter::WAKE.ring();
+                    // Scenario-specific small icons arrive before unit enumeration too.
+                    if let Some(icons) = sources.scenario_icons(&stop) {
+                        if !stop() {
+                            shared.scenario.publish(Ready {
+                                epoch: request.epoch,
+                                folders: request.folders.clone(),
+                                plan: Preload::interface(
+                                    &ArtList {
+                                        screen: icons,
+                                        fonts: Vec::new(),
+                                    },
+                                    request.budget,
+                                ),
+                            });
+                            crate::presenter::WAKE.ring();
+                        }
+                    }
+                }
             }
+            continue;
         }
+        if let Some(request) = shared.requests.take() {
+            let stop = || {
+                shared.closed.load(Ordering::Acquire)
+                    || shared.epoch.load(Ordering::Acquire) != request.epoch
+                    || request.folders.superseded()
+            };
+            if !stop() {
+                let mut art = UnitArt::new(request.files.clone());
+                if let Some(plan) = Preload::units(
+                    &request.world,
+                    &request.view,
+                    &mut art,
+                    request.budget,
+                    &stop,
+                ) {
+                    if !stop() {
+                        shared.units.publish(Ready {
+                            epoch: request.epoch,
+                            folders: request.folders.clone(),
+                            plan,
+                        });
+                        crate::presenter::WAKE.ring();
+                    }
+                }
+            }
+            continue;
+        }
+        shared.wake.wait(crate::BOUNDED_WAIT);
     }
 }
 
@@ -516,28 +598,34 @@ mod tests {
             folders(),
             1024,
         );
-        let epoch = planner.shared.epoch.load(Ordering::Acquire);
+        let folder_epoch = planner.shared.folders_epoch.load(Ordering::Acquire);
+        let unit_epoch = planner.shared.epoch.load(Ordering::Acquire);
         let stop = folders();
-        let ready = || Ready {
-            epoch,
+        let folder_ready = || Ready {
+            epoch: folder_epoch,
             folders: stop.clone(),
             plan: Preload::interface(&ArtList::default(), 1024),
         };
-        planner.shared.scenario.publish(ready());
-        planner.shared.units.publish(ready());
+        let unit_ready = || Ready {
+            epoch: unit_epoch,
+            folders: stop.clone(),
+            plan: Preload::interface(&ArtList::default(), 1024),
+        };
+        planner.shared.scenario.publish(folder_ready());
+        planner.shared.units.publish(unit_ready());
         assert!(
             planner.take().iter().all(Option::is_none),
             "a mid-take publisher race cannot lose a later phase"
         );
-        planner.shared.interface.publish(ready());
+        planner.shared.interface.publish(folder_ready());
         assert!(planner.take().iter().all(Option::is_some));
         planner.cancel();
-        planner.shared.interface.publish(ready());
+        planner.shared.interface.publish(folder_ready());
         assert!(planner.take().iter().all(Option::is_none));
-        let epoch = planner.shared.epoch.load(Ordering::Acquire);
+        let folder_epoch = planner.shared.folders_epoch.load(Ordering::Acquire);
         stop.now.fetch_add(1, Ordering::Release);
         planner.shared.interface.publish(Ready {
-            epoch,
+            epoch: folder_epoch,
             folders: stop,
             plan: Preload::none(),
         });
@@ -588,5 +676,40 @@ mod tests {
             assert!(used <= budget);
         }
         assert!(plan.finished());
+    }
+
+    #[test]
+    fn request_units_does_not_cancel_or_rescan_folders() {
+        let mut planner = planner();
+        let stop = folders();
+        planner.request_folders(ArtList::default(), GameFiles::with_roots(Vec::new()), stop.clone(), 4096);
+        let folder_epoch_1 = planner.shared.folders_epoch.load(Ordering::Acquire);
+        // Publish completed folder phases.
+        planner.shared.interface.publish(Ready {
+            epoch: folder_epoch_1,
+            folders: stop.clone(),
+            plan: Preload::interface(&ArtList::default(), 4096),
+        });
+        planner.shared.scenario.publish(Ready {
+            epoch: folder_epoch_1,
+            folders: stop.clone(),
+            plan: Preload::none(),
+        });
+        // Now trigger multiple unit-only updates (unit creation/death).
+        for seed in 1..=5 {
+            planner.request_units(
+                Civ3World { seed, ..Default::default() },
+                Civ3View::default(),
+                GameFiles::with_roots(Vec::new()),
+                stop.clone(),
+                4096,
+            );
+        }
+        // `folders_epoch` and queued/ready folder phases MUST stay untouched!
+        assert_eq!(planner.shared.folders_epoch.load(Ordering::Acquire), folder_epoch_1);
+        assert!(planner.shared.interface.load().is_some(), "request_units must not clear ready interface phase");
+        assert!(planner.shared.scenario.load().is_some(), "request_units must not clear ready scenario phase");
+        let taken = planner.take();
+        assert!(taken[0].is_some() && taken[1].is_some());
     }
 }

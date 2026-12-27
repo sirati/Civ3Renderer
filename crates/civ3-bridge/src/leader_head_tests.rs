@@ -148,7 +148,7 @@ fn dialog() -> UiModel {
 fn idle(m: &mut UiModel, head: &Head) {
     let (forward, chunk) = head.drawn();
     let flic = if forward { FORWARD } else { REVERSE };
-    m.apply(Event::FlcBlit { flic, chunk, canvas: HEAD, x: 0, y: 0, clip: None, plain: true });
+    m.apply(Event::FlcBlit { flic, chunk, canvas: HEAD, x: 0, y: 0, clip: None, size: None, plain: true });
     m.apply(Event::Copy { from: HEAD, src: [0, 0, 200, 240], canvas: DIALOG, x: 411, y: 59, keyed: true });
     m.apply(Event::PaintBegin);
     m.apply(Event::Composite { canvas: DIALOG, vtable: 1, origin: (0, 0), size: (1920, 1080), clip: [0, 0, 1920, 1080], keyed: false });
@@ -284,7 +284,7 @@ fn ten_minutes_of_a_head_keep_one_frame_and_the_dialog() {
 fn a_head_turning_back_drops_its_frame_from_the_other_file() {
     let mut m = dialog();
     for (flic, chunk) in [(FORWARD, 30), (REVERSE, 120 - 29), (FORWARD, 30)] {
-        m.apply(Event::FlcBlit { flic, chunk, canvas: HEAD, x: 0, y: 0, clip: None, plain: true });
+        m.apply(Event::FlcBlit { flic, chunk, canvas: HEAD, x: 0, y: 0, clip: None, size: None, plain: true });
         m.apply(Event::Copy { from: HEAD, src: [0, 0, 200, 240], canvas: DIALOG, x: 411, y: 59, keyed: true });
         m.apply(Event::PaintBegin);
         m.apply(Event::Composite { canvas: DIALOG, vtable: 1, origin: (0, 0), size: (1920, 1080), clip: [0, 0, 1920, 1080], keyed: false });

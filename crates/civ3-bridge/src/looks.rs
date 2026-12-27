@@ -239,6 +239,36 @@ fn find(hay: &[FreeSprite], needle: &[FreeSprite]) -> Option<(u32, u32)> {
     (0..=hay.len() - needle.len()).rev().find(|&i| hay[i] == needle[0] && hay[i..i + needle.len()] == *needle).map(|i| (i as u32, (i + needle.len()) as u32))
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Hash)]
+struct SpriteKey {
+    set: u32,
+    x: i32,
+    y: i32,
+    after_pass: u32,
+}
+
+fn sprite_key(s: &FreeSprite) -> SpriteKey {
+    SpriteKey { set: s.set, x: s.x, y: s.y, after_pass: s.after_pass }
+}
+
+fn find_indexed(
+    hay: &[FreeSprite],
+    index: &std::collections::HashMap<SpriteKey, Vec<usize>>,
+    needle: &[FreeSprite],
+) -> Option<(u32, u32)> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let positions = index.get(&sprite_key(&needle[0]))?;
+    let max_start = hay.len() - needle.len();
+    positions
+        .iter()
+        .rev()
+        .copied()
+        .find(|&i| i <= max_start && hay[i] == needle[0] && hay[i..i + needle.len()] == *needle)
+        .map(|i| (i as u32, (i + needle.len()) as u32))
+}
+
 /// What `draws` of the screen show in a view showing part `part` of it
 /// (x, y, w, h; none: all of it): clipped to it.
 pub fn in_part(draws: &[ScreenDraw], part: Option<[i32; 4]>) -> Vec<ScreenDraw> {
@@ -260,14 +290,64 @@ pub fn scene_looks<D>(
     views: &[(u32, Option<[i32; 4]>)],
     sprites_of: impl Fn(&D, Option<[i32; 4]>) -> Option<Vec<FreeSprite>>,
 ) -> Vec<scene::Looks> {
+    if controls.is_empty() || views.is_empty() {
+        return Vec::new();
+    }
+    let build_index = controls.len() >= 4;
+    let view_overlays: Vec<(u32, Option<[i32; 4]>, &[FreeSprite], Option<std::collections::HashMap<SpriteKey, Vec<usize>>>)> = views
+        .iter()
+        .filter_map(|&(view, part)| {
+            let overlay = scene.view(view).map(|v| v.overlay.as_slice())?;
+            if overlay.is_empty() {
+                return None;
+            }
+            let index = (build_index && overlay.len() >= 64).then(|| {
+                let mut map: std::collections::HashMap<SpriteKey, Vec<usize>> =
+                    std::collections::HashMap::with_capacity(overlay.len());
+                for (i, s) in overlay.iter().enumerate() {
+                    map.entry(sprite_key(s)).or_default().push(i);
+                }
+                map
+            });
+            Some((view, part, overlay, index))
+        })
+        .collect();
+    if view_overlays.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for c in controls {
         let mut looks = scene::Looks { id: c.id, select: c.select, shown: c.shown, views: Vec::new() };
-        for &(view, part) in views {
-            let Some(overlay) = scene.view(view).map(|v| &v.overlay) else { continue };
-            let Some(own) = sprites_of(&c.draws, part) else { continue };
-            let Some(sprites) = find(overlay, &own) else { continue };
-            let states: Vec<_> = c.states.iter().filter_map(|(s, d)| Some((*s, sprites_of(d, part)?))).collect();
+        let mut full_own: Option<Option<Vec<FreeSprite>>> = None;
+        let mut full_states: Option<Vec<(LookState, Vec<FreeSprite>)>> = None;
+        for &(view, part, overlay, ref index) in &view_overlays {
+            let own_slice: &[FreeSprite] = match part {
+                None => match full_own.get_or_insert_with(|| sprites_of(&c.draws, None)) {
+                    Some(v) => v.as_slice(),
+                    None => continue,
+                },
+                Some(_) => {
+                    let Some(own) = sprites_of(&c.draws, part) else { continue };
+                    let sprites = match index {
+                        Some(map) => find_indexed(overlay, map, &own),
+                        None => find(overlay, &own),
+                    };
+                    let Some(sprites) = sprites else { continue };
+                    let states: Vec<_> = c.states.iter().filter_map(|(s, d)| Some((*s, sprites_of(d, part)?))).collect();
+                    if !states.is_empty() {
+                        looks.views.push(scene::ViewLooks { view, sprites, states });
+                    }
+                    continue;
+                }
+            };
+            let sprites = match index {
+                Some(map) => find_indexed(overlay, map, own_slice),
+                None => find(overlay, own_slice),
+            };
+            let Some(sprites) = sprites else { continue };
+            let states = full_states
+                .get_or_insert_with(|| c.states.iter().filter_map(|(s, d)| Some((*s, sprites_of(d, None)?))).collect())
+                .clone();
             if !states.is_empty() {
                 looks.views.push(scene::ViewLooks { view, sprites, states });
             }
@@ -481,5 +561,45 @@ mod tests {
         assert_eq!(views, [(1, (1, 3)), (2, (1, 3))]);
         assert_eq!(got[0].views[1].states[0].1[0].clip, Some([0, 0, 300, 300]));
         assert_eq!(got[0].views[0].states[0].1[0].set, 32);
+    }
+
+    #[test]
+    fn scene_looks_indexed_path_matches_linear_scan_on_large_overlay() {
+        // Trigger the O(N+M) indexed path (controls.len() >= 4 && overlay.len() >= 64)
+        // and verify exact parity with rfind semantics (last occurrence wins).
+        let mut overlay = Vec::with_capacity(4096);
+        for i in 0..4000u32 {
+            overlay.push(FreeSprite { set: 10_000 + (i % 50), x: (i % 800) as i32, y: (i / 800) as i32, ..Default::default() });
+        }
+        let mut controls = Vec::new();
+        for c in 0..12u32 {
+            let base_set = 500 + c * 10;
+            let s0 = FreeSprite { set: base_set, x: (c * 40) as i32, y: 100, ..Default::default() };
+            let s1 = FreeSprite { set: base_set + 1, x: (c * 40 + 16) as i32, y: 100, ..Default::default() };
+            // Insert two occurrences so we also verify rightmost/latest match wins.
+            overlay.insert(50 + (c as usize) * 3, s0.clone());
+            overlay.insert(51 + (c as usize) * 3, s1.clone());
+            overlay.push(s0.clone());
+            overlay.push(s1.clone());
+            let alt = vec![FreeSprite { set: base_set + 5, x: (c * 40) as i32, y: 100, ..Default::default() }];
+            controls.push(ControlLooks {
+                id: u64::from(c + 1),
+                select: Select::None,
+                shown: NORMAL,
+                draws: vec![s0, s1],
+                states: vec![(HOVER, alt)],
+            });
+        }
+        let mut scene = scene::Scene::default();
+        scene.view_mut(1).overlay = overlay.clone();
+        let indexed = scene_looks(&scene, &controls, &[(1, None)], |d, _| Some(d.clone()));
+        assert_eq!(indexed.len(), 12);
+        // Compare each control against running scene_looks one-by-one (which uses the linear path).
+        for (i, ctrl) in controls.iter().enumerate() {
+            let single = scene_looks(&scene, std::slice::from_ref(ctrl), &[(1, None)], |d, _| Some(d.clone()));
+            assert_eq!(indexed[i], single[0], "control {i} indexed vs linear mismatch");
+            // Must point at the LAST occurrence in overlay (near the end, >= 4000).
+            assert!(indexed[i].views[0].sprites.0 >= 4000);
+        }
     }
 }

@@ -380,6 +380,11 @@ pub struct Prefs {
     /// The game runs on macOS (under Wine), which shows the settings only
     /// it has (`HOST_MACOS`).
     host_macos: bool,
+    /// Single-thread memo for `draws_arc` / `draws` (keyed by open rect,
+    /// confirming_discard, font revision, and panel state).
+    draws_cache: std::cell::RefCell<Option<(Option<[i32; 4]>, bool, u64, PanelState, std::sync::Arc<Vec<Draw>>)>>,
+    /// Single-thread memo for `looks_arc` / `looks`.
+    looks_cache: std::cell::RefCell<Option<(Option<[i32; 4]>, bool, bool, bool, u64, PanelState, std::sync::Arc<Vec<menu::panel::ControlLooks>>)>>,
 }
 
 /// Where the renderer's settings are kept: `CIV3R_SETTINGS` (a Windows path,
@@ -448,7 +453,7 @@ impl Prefs {
         }
         log::info!("settings: {}", path.display());
         let panels = Panels::parse(PANELS).inspect_err(|e| log::error!("preferences panel: {e}")).ok();
-        Prefs { panels, state: PanelState::default(), effective: settings.clone(), settings, preview: None, preview_session: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64, preview_id: 0, draft: None, previews: BTreeMap::new(), native_original: None, native_current: None, native_pending: false, native_mouse_held: false, native_delivery: delivery::Delivery::default(), native_buttons: Vec::new(), native_button_press: None, form: None, confirming_discard: false, closing: false, native_accept: false, dialog_keys: BTreeSet::new(), path, tab: TAB_GAME.into(), open: None, window: (0, 0), covered: false, covered_waiting: false, covered_releases: Vec::new(), deferred_inputs: VecDeque::new(), deferred_since: None, stale_releases: Vec::new(), last_modal: None, ctrl: false, shift: false, native: false, first_run, first_run_scale_pending: first_run, host_macos: host_macos() }
+        Prefs { panels, state: PanelState::default(), effective: settings.clone(), settings, preview: None, preview_session: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64, preview_id: 0, draft: None, previews: BTreeMap::new(), native_original: None, native_current: None, native_pending: false, native_mouse_held: false, native_delivery: delivery::Delivery::default(), native_buttons: Vec::new(), native_button_press: None, form: None, confirming_discard: false, closing: false, native_accept: false, dialog_keys: BTreeSet::new(), path, tab: TAB_GAME.into(), open: None, window: (0, 0), covered: false, covered_waiting: false, covered_releases: Vec::new(), deferred_inputs: VecDeque::new(), deferred_since: None, stale_releases: Vec::new(), last_modal: None, ctrl: false, shift: false, native: false, first_run, first_run_scale_pending: first_run, host_macos: host_macos(), draws_cache: std::cell::RefCell::new(None), looks_cache: std::cell::RefCell::new(None) }
     }
 
     /// Whether the first run's Preferences are still to be shown (the
@@ -1100,18 +1105,56 @@ impl Prefs {
         values
     }
 
+    /// Active opaque cover rectangle in screen coordinates when a custom
+    /// Preferences tab replaces the native body (`[49, 79, 924, 611]` or
+    /// `[49, 83, 924, 607]` relative to the Preferences background).
+    pub fn active_cover_rect(&self) -> Option<[i32; 4]> {
+        let [ax, ay, _, _] = self.open?;
+        if self.covered {
+            return None;
+        }
+        match self.tab.as_str() {
+            TAB_RESOLUTION | TAB_LAYOUT | TAB_ZOOM | TAB_CLEAN_MAP => Some([ax + 49, ay + 79, 924, 611]),
+            TAB_ACCESSIBILITY => Some([ax + 49, ay + 83, 924, 607]),
+            _ => None,
+        }
+    }
+
+    /// Active opaque cover rectangle of the discard-confirmation dialog, if open.
+    pub fn discard_cover_rect(&self) -> Option<[i32; 4]> {
+        let [ax, ay, _, _] = self.open.filter(|_| self.confirming_discard && !self.covered)?;
+        Some([ax + 160, ay + 206, 704, 356])
+    }
+
+    /// What the panel draws now (nothing while the screen is closed), text
+    /// measured with `fonts` where they are loaded, memoized across rounds.
+    pub fn draws_arc(&self, fonts: &Fonts) -> std::sync::Arc<Vec<Draw>> {
+        let rev = fonts.revision();
+        if let Some((open, discard, font_rev, state, cached)) = self.draws_cache.borrow().as_ref() {
+            if *open == self.open && *discard == self.confirming_discard && *font_rev == rev && *state == self.state {
+                return std::sync::Arc::clone(cached);
+            }
+        }
+        let draws = (|| {
+            let (Some(area), Some(panels)) = (self.open, self.panels.as_ref()) else { return Vec::new() };
+            let Some(panel) = panels.panel(PANEL) else { return Vec::new() };
+            let mut draws = panels.draw(panel, &self.state, area, &measurer(fonts));
+            if self.confirming_discard {
+                if let Some(confirm) = panels.panel(DISCARD_PANEL) {
+                    draws.extend(panels.draw(confirm, &self.state, area, &measurer(fonts)));
+                }
+            }
+            draws
+        })();
+        let arc = std::sync::Arc::new(draws);
+        *self.draws_cache.borrow_mut() = Some((self.open, self.confirming_discard, rev, self.state.clone(), std::sync::Arc::clone(&arc)));
+        arc
+    }
+
     /// What the panel draws now (nothing while the screen is closed), text
     /// measured with `fonts` where they are loaded.
     pub fn draws(&self, fonts: &Fonts) -> Vec<Draw> {
-        let (Some(area), Some(panels)) = (self.open, self.panels.as_ref()) else { return Vec::new() };
-        let Some(panel) = panels.panel(PANEL) else { return Vec::new() };
-        let mut draws = panels.draw(panel, &self.state, area, &measurer(fonts));
-        if self.confirming_discard {
-            if let Some(confirm) = panels.panel(DISCARD_PANEL) {
-                draws.extend(panels.draw(confirm, &self.state, area, &measurer(fonts)));
-            }
-        }
-        draws
+        (*self.draws_arc(fonts)).clone()
     }
 
     /// Keep native targets only where the visible panel leaves them
@@ -1129,22 +1172,45 @@ impl Prefs {
         controls.retain(|c| !panels.covers_any(panel, &self.state, area, c.rect));
     }
 
+    /// Memoized [`Prefs::looks`] returning a shared `Arc` to avoid cloning on
+    /// unchanged rounds.
+    pub fn looks_arc(&self, fonts: &Fonts) -> std::sync::Arc<Vec<menu::panel::ControlLooks>> {
+        let rev = fonts.revision();
+        if let Some((open, covered, discard, closing, font_rev, state, cached)) = self.looks_cache.borrow().as_ref() {
+            if *open == self.open
+                && *covered == self.covered
+                && *discard == self.confirming_discard
+                && *closing == self.closing
+                && *font_rev == rev
+                && *state == self.state
+            {
+                return std::sync::Arc::clone(cached);
+            }
+        }
+        let looks = (|| {
+            let (Some(area), Some(panels), false) = (self.open, self.panels.as_ref(), self.covered) else { return Vec::new() };
+            let Some(panel) = panels.panel(if self.confirming_discard { DISCARD_PANEL } else { PANEL }) else { return Vec::new() };
+            if self.closing { return Vec::new(); }
+            let mut looks = panels.looks(panel, &self.state, area, &measurer(fonts));
+            // Selection changes also affect derived readouts and dependent draft controls.
+            // Their selected state belongs to the complete published panel.
+            for look in &mut looks {
+                if matches!(look.select, scene::Select::Pick { .. } | scene::Select::Toggle) { look.select = scene::Select::None; }
+            }
+            looks
+        })();
+        let arc = std::sync::Arc::new(looks);
+        *self.looks_cache.borrow_mut() = Some((self.open, self.covered, self.confirming_discard, self.closing, rev, self.state.clone(), std::sync::Arc::clone(&arc)));
+        arc
+    }
+
     /// The panel's controls (topmost first) with their draws now and in
     /// their other states (`menu::panel::Panels::looks`): things to point
     /// at that the viewer shows hovered or pressed at once. Content-switching
     /// choices commit their selection with the complete panel. A modal popup
     /// takes the pointer over the whole panel, including the tabs.
     pub fn looks(&self, fonts: &Fonts) -> Vec<menu::panel::ControlLooks> {
-        let (Some(area), Some(panels), false) = (self.open, self.panels.as_ref(), self.covered) else { return Vec::new() };
-        let Some(panel) = panels.panel(if self.confirming_discard { DISCARD_PANEL } else { PANEL }) else { return Vec::new() };
-        if self.closing { return Vec::new(); }
-        let mut looks = panels.looks(panel, &self.state, area, &measurer(fonts));
-        // Selection changes also affect derived readouts and dependent draft controls.
-        // Their selected state belongs to the complete published panel.
-        for look in &mut looks {
-            if matches!(look.select, scene::Select::Pick { .. } | scene::Select::Toggle) { look.select = scene::Select::None; }
-        }
-        looks
+        (*self.looks_arc(fonts)).clone()
     }
 }
 
@@ -1216,6 +1282,190 @@ pub fn items(draws: &[Draw]) -> Vec<Item> {
             Draw::Text(t) => Item::Text(text_run(&t.style, &t.text, (t.x, t.y)), t.clip, false),
         })
         .collect()
+}
+
+fn rect_intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+}
+
+fn rect_non_empty(r: [i32; 4]) -> bool {
+    r[2] > r[0] && r[3] > r[1]
+}
+
+fn rect_subtract(rect: [i32; 4], hole: [i32; 4]) -> Vec<[i32; 4]> {
+    let inter = rect_intersect(rect, hole);
+    if !rect_non_empty(inter) {
+        return vec![rect];
+    }
+    let mut out = Vec::with_capacity(4);
+    let candidates = [
+        [rect[0], rect[1], rect[2], inter[1]],       // top
+        [rect[0], inter[3], rect[2], rect[3]],       // bottom
+        [rect[0], inter[1], inter[0], inter[3]],     // left
+        [inter[2], inter[1], rect[2], inter[3]],     // right
+    ];
+    for c in candidates {
+        if rect_non_empty(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn item_bounds_and_clip(item: &Item) -> Option<([i32; 4], [i32; 4])> {
+    use menu::screen::Element;
+    match item {
+        Item::Element(Element::Image { region, at: (x, y), clip }, _)
+        | Item::Element(Element::OpacityImage { region, at: (x, y), clip, .. }, _) => {
+            Some(([*x, *y, x + region.rect[2], y + region.rect[3]], *clip))
+        }
+        Item::Element(Element::ResizedImage { at: (x, y), size: (w, h), clip, .. }, _) => {
+            Some(([*x, *y, x + w, y + h], *clip))
+        }
+        Item::Element(Element::Indexed { region, indices, at: (x, y), clip }, _) => {
+            let (w, h) = indices.size(region.rect);
+            Some(([*x, *y, x + w, y + h], *clip))
+        }
+        Item::Element(Element::Fill { rect: [x, y, w, h], clip, .. }, _) => {
+            Some(([*x, *y, x + w, y + h], *clip))
+        }
+        Item::Element(Element::Dynamic { rect, at: (x, y), clip, .. }, _) => {
+            Some(([*x, *y, x + rect[2], y + rect[3]], *clip))
+        }
+        Item::Element(Element::Sprite { .. } | Element::PaletteAlphaSprite { .. }, _) => None,
+        Item::Text(run, clip, _) => {
+            let h = run.height.abs().max(1);
+            let w = h.saturating_mul(run.text.chars().count() as i32).max(h);
+            Some(([run.x, run.y - h, run.x.saturating_add(w), run.y + h / 3 + 1], *clip))
+        }
+    }
+}
+
+fn with_item_clip(item: &Item, new_clip: [i32; 4]) -> Item {
+    use menu::screen::Element;
+    let mut cloned = item.clone();
+    match &mut cloned {
+        Item::Element(
+            Element::Image { clip, .. }
+            | Element::OpacityImage { clip, .. }
+            | Element::ResizedImage { clip, .. }
+            | Element::Indexed { clip, .. }
+            | Element::Fill { clip, .. }
+            | Element::Dynamic { clip, .. }
+            | Element::Sprite { clip, .. }
+            | Element::PaletteAlphaSprite { clip, .. },
+            _,
+        )
+        | Item::Text(_, clip, _) => *clip = new_clip,
+    }
+    cloned
+}
+
+/// Clips out `hole` (`[x, y, w, h]`) from all underlying items in
+/// `items[..before_index]`, dropping items completely occluded by the opaque
+/// Preferences cover and splitting partially covered items (such as the native
+/// `1024x768` `x_pref background.pcx`) via `clip` rectangles only so no new
+/// `ScreenArt` regions are created and `sampling_origin` remains exact.
+pub fn punch_out_cover(items: &mut Vec<Item>, before_index: usize, hole: [i32; 4]) {
+    let before = before_index.min(items.len());
+    if before == 0 || hole[2] <= 0 || hole[3] <= 0 {
+        return;
+    }
+    let h = [hole[0], hole[1], hole[0] + hole[2], hole[1] + hole[3]];
+    let tail = items.split_off(before);
+    let prefix = std::mem::take(items);
+    items.reserve(prefix.len() + tail.len() + 4);
+    for item in prefix {
+        let Some((bounds, clip)) = item_bounds_and_clip(&item) else {
+            items.push(item);
+            continue;
+        };
+        let vis = rect_intersect(bounds, clip);
+        if !rect_non_empty(vis) {
+            continue;
+        }
+        let overlap = rect_intersect(vis, h);
+        if !rect_non_empty(overlap) {
+            items.push(item);
+            continue;
+        }
+        // Fully occluded by the opaque cover.
+        if vis[0] >= h[0] && vis[1] >= h[1] && vis[2] <= h[2] && vis[3] <= h[3] {
+            continue;
+        }
+        // Partially overlapped: split clip into up to 4 disjoint bands around `h`.
+        for band in rect_subtract(clip, h) {
+            if rect_non_empty(rect_intersect(bounds, band)) {
+                items.push(with_item_clip(&item, band));
+            }
+        }
+    }
+    items.extend(tail);
+}
+
+/// Drops the opaque `cover_backing` fill (and its duplicate border fills) from
+/// `prefs_items` once all `Art/PopUpandMenuBackground.pcx` `cover` regions are
+/// resident in `compiled`, eliminating a redundant full-panel overdraw pass.
+pub fn drop_ready_cover_backing(
+    prefs_items: &mut Vec<Item>,
+    cover_rects: &[[i32; 4]],
+    compiled: &render_desc::Compiled,
+) {
+    use menu::screen::Element;
+    if cover_rects.is_empty() || prefs_items.is_empty() {
+        return;
+    }
+    let cover_images: Vec<&Item> = prefs_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                Item::Element(Element::Image { region, .. }, _)
+                    if region.source.eq_ignore_ascii_case("Art/PopUpandMenuBackground.pcx")
+            )
+        })
+        .collect();
+    if cover_images.is_empty() {
+        return;
+    }
+    if !crate::ui_screen::unready_art(cover_images.into_iter(), compiled).is_empty() {
+        return;
+    }
+    // `cover_backing` emits: 1 opaque fill [226, 216, 184] covering `cover_rect`,
+    // followed immediately by 4 border fills [99, 98, 79] around `cover_rect`.
+    const BACKING_RGB: [u8; 3] = [226, 216, 184];
+    const BORDER_RGB: [u8; 3] = [99, 98, 79];
+    let mut keep = vec![true; prefs_items.len()];
+    let mut i = 0;
+    while i < prefs_items.len() {
+        if let Item::Element(Element::Fill { rect, rgb, alpha: 255, .. }, _) = &prefs_items[i] {
+            if *rgb == BACKING_RGB && cover_rects.contains(rect) {
+                keep[i] = false;
+                let mut j = i + 1;
+                let mut borders = 0;
+                while j < prefs_items.len() && borders < 4 {
+                    if let Item::Element(Element::Fill { rgb: b_rgb, alpha: 255, .. }, _) = &prefs_items[j] {
+                        if *b_rgb == BORDER_RGB {
+                            keep[j] = false;
+                            borders += 1;
+                            j += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut idx = 0;
+    prefs_items.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
 }
 
 #[cfg(test)]
@@ -4091,6 +4341,110 @@ mod tests {
         assert_eq!(p.editing().display.cursor_size, viewer_settings::Display::SYSTEM_CURSOR_SIZE);
         assert_eq!(Settings::load(&path).unwrap().display.cursor_size, viewer_settings::Display::SYSTEM_CURSOR_SIZE);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn punch_out_cover_splits_background_and_drops_occluded_controls() {
+        use menu::screen::{Element, Region};
+        let bg = Item::Element(
+            Element::Image {
+                region: Region { source: "Art/x_pref background.pcx".into(), rect: [0, 0, 1024, 768], keyed: false, mask: None, palette: None },
+                at: (0, 0),
+                clip: [0, 0, 1024, 768],
+            },
+            false,
+        );
+        let hidden_ctrl = Item::Element(
+            Element::Fill { rect: [100, 150, 200, 30], rgb: [10, 20, 30], alpha: 255, clip: [0, 0, 1024, 768] },
+            false,
+        );
+        let outside_btn = Item::Element(
+            Element::Fill { rect: [950, 720, 30, 30], rgb: [40, 50, 60], alpha: 255, clip: [0, 0, 1024, 768] },
+            false,
+        );
+        let overlay_item = Item::Element(
+            Element::Fill { rect: [49, 79, 924, 611], rgb: [226, 216, 184], alpha: 255, clip: [0, 0, 1024, 768] },
+            false,
+        );
+        let mut items = vec![bg, hidden_ctrl, outside_btn.clone(), overlay_item.clone()];
+        punch_out_cover(&mut items, 3, [49, 79, 924, 611]);
+        // Background splits into 4 disjoint frame strips with identical region.rect (zero new ScreenArt);
+        // hidden_ctrl is dropped; outside_btn and overlay_item survive intact.
+        assert_eq!(items.len(), 6, "{items:?}");
+        assert_eq!(items[4], outside_btn);
+        assert_eq!(items[5], overlay_item);
+        for strip in &items[..4] {
+            let Item::Element(Element::Image { region, clip, .. }, _) = strip else { panic!("{strip:?}") };
+            assert_eq!(region.rect, [0, 0, 1024, 768], "region rect unchanged so no new atlas sprites");
+            // Clip must not overlap the punched-out interior [49, 79, 973, 690].
+            let ix = rect_intersect(*clip, [49, 79, 973, 690]);
+            assert!(!rect_non_empty(ix), "strip clip {clip:?} overlaps hole");
+        }
+    }
+
+    #[test]
+    fn drop_ready_cover_backing_removes_backing_only_when_cover_is_resident() {
+        use menu::screen::{Element, Region};
+        let cover_rect = [49, 79, 924, 611];
+        let cover_region = Region {
+            source: "Art/PopUpandMenuBackground.pcx".into(),
+            rect: [0, 0, 64, 64],
+            keyed: false,
+            mask: None,
+            palette: None,
+        };
+        let make_items = || {
+            vec![
+                Item::Element(Element::Fill { rect: cover_rect, rgb: [226, 216, 184], alpha: 255, clip: [0, 0, 1024, 768] }, false),
+                Item::Element(Element::Fill { rect: [49, 79, 924, 1], rgb: [99, 98, 79], alpha: 255, clip: [0, 0, 1024, 768] }, false),
+                Item::Element(Element::Fill { rect: [49, 689, 924, 1], rgb: [99, 98, 79], alpha: 255, clip: [0, 0, 1024, 768] }, false),
+                Item::Element(Element::Fill { rect: [49, 79, 1, 611], rgb: [99, 98, 79], alpha: 255, clip: [0, 0, 1024, 768] }, false),
+                Item::Element(Element::Fill { rect: [972, 79, 1, 611], rgb: [99, 98, 79], alpha: 255, clip: [0, 0, 1024, 768] }, false),
+                Item::Element(Element::Image { region: cover_region.clone(), at: (49, 79), clip: [49, 79, 973, 690] }, false),
+            ]
+        };
+        struct DummyCover;
+        impl render_desc::ImageLoader for DummyCover {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<tile_render::RgbaImage>, String> {
+                Ok(vec![tile_render::RgbaImage::from_fn(64, 64, |_, _| [200, 190, 160, 255])])
+            }
+        }
+        // Empty compiled atlas: cover is NOT ready -> cover_backing stays.
+        let empty = render_desc::Description::parse("grid = { layout = 'orthogonal', step = [8, 8] }")
+            .unwrap()
+            .compile(&DummyCover, 256)
+            .unwrap();
+        let mut not_ready = make_items();
+        drop_ready_cover_backing(&mut not_ready, &[cover_rect], &empty);
+        assert_eq!(not_ready.len(), 6, "backing stays while cover texture is not resident");
+
+        // Compiled atlas with the cover region resident -> cover_backing + its 4 borders drop!
+        let mut art = menu::screen::ScreenArt::default();
+        art.add(&[Element::Image { region: cover_region.clone(), at: (49, 79), clip: [49, 79, 973, 690] }]);
+        let desc = format!("grid = {{ layout = 'orthogonal', step = [8, 8] }}\n{}", crate::ui_screen::description(&art));
+        let ready = render_desc::Description::parse(&desc).unwrap().compile(&DummyCover, 256).unwrap();
+        let mut with_ready = make_items();
+        drop_ready_cover_backing(&mut with_ready, &[cover_rect], &ready);
+        assert_eq!(with_ready.len(), 1, "backing and border fills drop once cover is resident");
+    }
+
+    #[test]
+    fn draws_arc_and_looks_arc_memoize_with_pointer_equality() {
+        let (mut p, path) = open_prefs("memo-arc");
+        click(&mut p, 220, 55); // Resolution tab (has active_cover_rect)
+        assert_eq!(p.active_cover_rect(), Some([49, 79, 924, 611]));
+        let fonts = Fonts::default();
+        let d1 = p.draws_arc(&fonts);
+        let d2 = p.draws_arc(&fonts);
+        assert!(std::sync::Arc::ptr_eq(&d1, &d2), "draws_arc must return cached Arc when unchanged");
+        let l1 = p.looks_arc(&fonts);
+        let l2 = p.looks_arc(&fonts);
+        assert!(std::sync::Arc::ptr_eq(&l1, &l2), "looks_arc must return cached Arc when unchanged");
+        // Changing tab invalidates the cache.
+        click(&mut p, 330, 55);
+        let d3 = p.draws_arc(&fonts);
+        assert!(!std::sync::Arc::ptr_eq(&d1, &d3));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
 }

@@ -501,6 +501,7 @@ impl Needed {
     /// Adds animation file `path` in colour table `table`.
     pub fn add_file(&mut self, art: &mut UnitArt, path: &str, table: i32) {
         if let Some(file) = art.file_at(path) {
+            self.stills.remove(&file.path);
             self.files.entry(file.path.clone()).or_insert_with(|| (file.clone(), BTreeSet::new())).1.insert(Recolor::civ(table));
         }
     }
@@ -3267,5 +3268,38 @@ group = "smoke"
         assert_eq!(wrapped_offset(-1280 + 64, true, 1280), 64);
         assert_eq!(wrapped_offset(1240, false, 1280), 1240);
         assert_eq!(wrapped_offset(100_000, false, 0), i16::MAX);
+    }
+
+    #[test]
+    fn add_file_promotes_still_entry_to_whole() {
+        let tmp = std::env::temp_dir().join(format!("civ3-units-add-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Minimal valid 1-frame 8-bit FLC header (128 bytes + 16-byte empty frame chunk).
+        let mut flc = vec![0u8; 128 + 16];
+        flc[4..6].copy_from_slice(&0xAF12u16.to_le_bytes());
+        flc[6..8].copy_from_slice(&1u16.to_le_bytes());
+        flc[8..10].copy_from_slice(&4u16.to_le_bytes());
+        flc[10..12].copy_from_slice(&4u16.to_le_bytes());
+        flc[12..14].copy_from_slice(&8u16.to_le_bytes());
+        flc[80..84].copy_from_slice(&128u32.to_le_bytes());
+        flc[128..132].copy_from_slice(&16u32.to_le_bytes());
+        flc[132..134].copy_from_slice(&0xF1FAu16.to_le_bytes());
+        let rel = "Art/Units/Fighter/FighterDefault.flc";
+        let full = tmp.join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, &flc).unwrap();
+
+        let mut art = UnitArt::new(civ3_assets::GameFiles::with_roots(vec![tmp.clone()]));
+        let mut needed = Needed::default();
+        let file = art.file_at(rel).unwrap().clone();
+        needed.stills.insert(file.path.clone(), BTreeSet::from([0]));
+        assert!(needed.stills.contains_key(&file.path));
+
+        needed.add_file(&mut art, rel, 0);
+        assert!(!needed.stills.contains_key(&file.path), "add_file must remove stale stills entry");
+        assert!(needed.files.contains_key(&file.path), "add_file must promote file to whole files map");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

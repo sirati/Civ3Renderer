@@ -653,8 +653,18 @@ impl Trace {
                         x: v[0],
                         y: v[1],
                         clip: [v[2], v[3], v[4], v[5]],
+                        size: None,
                         plain: kind == "ui_flc_plain",
                     });
+                }
+                Some("ui_flc_size") if f.len() >= 3 => {
+                    if let (Ok(w), Ok(h), Some(crate::ui::ScreenDraw::Flc { size, .. })) =
+                        (f[1].parse::<i32>(), f[2].parse::<i32>(), t.ui.as_mut().and_then(|u| u.draws.last_mut()))
+                    {
+                        if w > 0 && h > 0 {
+                            *size = Some((w, h));
+                        }
+                    }
                 }
                 Some("ui_underlay") => {
                     let range = n(1)? as usize..n(2)? as usize;
@@ -1076,6 +1086,24 @@ mod navigator_trace_tests {
         let draw=&trace.ui.unwrap().draws[0];
         assert!(matches!(draw,crate::ui::ScreenDraw::ResizedImage { path,rect:[8,4,49,49],size:(31,31),sample_step:[100352,100352],opacity:128,palette:Some(p),mask:Some(m),.. }
             if path=="Art/icon with spaces.pcx" && p.image=="Art/palette file.pcx" && p.count==64 && m.path=="Art/mask file.pcx" && m.at==(2,3)));
+    }
+
+    #[test]
+    fn ui_flc_trace_preserves_optional_size_and_legacy_lines() {
+        let text = "ui_flc 1864 1929 1800 1900 2000 2040 0 Art/Units/Fighter/FighterDefault.flc\nui_flc_size 60 67\nui_flc_plain 100 200 0 0 1024 768 3 Art/Flics/leader.flc\n";
+        let trace = Trace::parse(text).unwrap();
+        let draws = trace.ui.unwrap().draws;
+        assert_eq!(draws.len(), 2);
+        assert!(matches!(
+            &draws[0],
+            crate::ui::ScreenDraw::Flc { x: 1864, y: 1929, clip: [1800, 1900, 2000, 2040], chunk: 0, plain: false, size: Some((60, 67)), path }
+            if path == "Art/Units/Fighter/FighterDefault.flc"
+        ));
+        assert!(matches!(
+            &draws[1],
+            crate::ui::ScreenDraw::Flc { x: 100, y: 200, clip: [0, 0, 1024, 768], chunk: 3, plain: true, size: None, path }
+            if path == "Art/Flics/leader.flc"
+        ));
     }
 
 }

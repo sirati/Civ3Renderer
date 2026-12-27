@@ -241,9 +241,10 @@ pub fn reach(d: &ScreenDraw) -> Option<[i32; 4]> {
         ScreenDraw::ResizedImage { x, y, size: (w, h), clip, .. } => ([*x, *y, x + w, y + h], clip),
         ScreenDraw::Fill { rect, clip, .. } => ([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]], clip),
         ScreenDraw::Text { run, clip } => ([run.x, run.y - 1, run.x + 1, run.y], clip),
-        // Leader animations carry their exact window clip. Unit FLCs
-        // belong to the world and cannot define a dialog's UI bounds.
-        ScreenDraw::Flc { x, y, clip, plain: true, .. } => ([(*x).max(clip[0]), (*y).max(clip[1]), clip[2], clip[3]], clip),
+        // Leader animations carry their exact window clip (and optional size).
+        // Unit FLCs belong to the world and cannot define a dialog's UI bounds.
+        ScreenDraw::Flc { x, y, clip, size: Some((w, h)), plain: true, .. } => ([*x, *y, x + w, y + h], clip),
+        ScreenDraw::Flc { x, y, clip, size: None, plain: true, .. } => ([(*x).max(clip[0]), (*y).max(clip[1]), clip[2], clip[3]], clip),
         ScreenDraw::Flc { plain: false, .. } => return None,
     };
     let r = intersect(r, *clip);
@@ -522,7 +523,7 @@ mod tests {
     fn a_plain_leader_animation_defines_the_visible_bounds_of_its_full_canvas_popup() {
         let frame = Frame {
             forms: vec![(0x123, 2, (0, 0), (1920, 1080))],
-            draws: vec![ScreenDraw::Flc { path: "Art/Flics/leader.flc".into(), chunk: 3, x: 411, y: 59, clip: [411, 59, 611, 299], plain: true }],
+            draws: vec![ScreenDraw::Flc { path: "Art/Flics/leader.flc".into(), chunk: 3, x: 411, y: 59, clip: [411, 59, 611, 299], size: None, plain: true }],
             form_draws: vec![(2, 0..1)],
             ..Default::default()
         };

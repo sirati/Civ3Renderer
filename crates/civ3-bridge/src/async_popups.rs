@@ -42,8 +42,17 @@ use std::sync::Arc;
 use crate::ui::Frame;
 
 /// The generic popup's class (`PopupForm`, `get_popup_form` 0x49FCE0
-/// returns one at 0x9B7510, Main_GUI's summary one is at 0x9B4E28).
+/// returns one at 0x9B7510).
 pub const POPUP_VTABLE: u32 = 0x66_6408;
+/// `Main_GUI`'s advisor summary popup subclass (`0x9B4E28`, constructed at
+/// 0x49FD70, installs vtable 0x668A40 over `PopupForm` and inherits
+/// `text_key` at `+0x580`).
+pub const SUMMARY_POPUP_VTABLE: u32 = 0x66_8A40;
+
+/// Whether `vtable` is a generic popup or `Main_GUI`'s summary popup subclass.
+pub fn is_popup_vtable(vtable: u32) -> bool {
+    matches!(vtable, POPUP_VTABLE | SUMMARY_POPUP_VTABLE)
+}
 /// `PopupForm::text_key` (`char*`, set by `set_text_key_and_flags`,
 /// 0x610D20 stores it at +0x580; the script file's path is at +0x57C).
 pub const TEXT_KEY: u32 = 0x580;
@@ -116,7 +125,7 @@ pub enum Verdict {
 /// Civilopedia) and nothing else to click, no choice rows or lists.
 pub fn classify(key: Option<&str>, vtable: u32, controls: &[civ3_sys::controls::Control]) -> Verdict {
     use civ3_sys::controls::ControlKind;
-    if vtable != POPUP_VTABLE {
+    if !is_popup_vtable(vtable) {
         return Verdict::Modal("not the generic popup");
     }
     let Some(key) = key else { return Verdict::Modal("no text key") };
@@ -298,7 +307,7 @@ mod live {
         }
         let form = dialog.modal_form;
         let Ok(vtable) = inproc::Ptr32::<u32>::new(form).read() else { return false };
-        if vtable != super::POPUP_VTABLE {
+        if !super::is_popup_vtable(vtable) {
             return false;
         }
         let key = popup_text_key(form);
@@ -487,5 +496,21 @@ mod tests {
         assert_eq!(relative([110, 220, 32, 16], [100, 200, 300, 100]), [10, 20, 32, 16]);
         close_all();
         assert!(super::shown().0.is_empty());
+    }
+
+    #[test]
+    fn summary_popup_vtable_0x668a40_is_classified_as_queued_report() {
+        let ok = button(0x9B_4E28 + 0x5DC, [600, 400, 32, 32]);
+        assert!(is_popup_vtable(POPUP_VTABLE));
+        assert!(is_popup_vtable(SUMMARY_POPUP_VTABLE));
+        assert!(!is_popup_vtable(0x66_F5C8));
+        assert_eq!(
+            classify(Some("SUMMARY_THEY_DECLARE_WAR_ON_US"), SUMMARY_POPUP_VTABLE, &[ok]),
+            Verdict::Queue { button: [600, 400, 32, 32] }
+        );
+        assert_eq!(
+            classify(Some("NOTENOUGHGOLD"), SUMMARY_POPUP_VTABLE, &[ok]),
+            Verdict::Modal("not a report")
+        );
     }
 }

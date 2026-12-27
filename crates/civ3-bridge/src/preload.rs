@@ -353,30 +353,6 @@ impl Preload {
                 .iter()
                 .map(|(s, c, b)| Item::Font(s.clone(), *c, *b)),
         );
-        // The list's common styles in its common colours too: text the
-        // screens show in another colour (a tooltip, a popup) finds its
-        // font there.
-        let mut styles: std::collections::BTreeMap<&FontStyle, usize> = Default::default();
-        let mut colours: std::collections::BTreeMap<[u8; 3], usize> = Default::default();
-        for (s, c, b) in &list.fonts {
-            *styles.entry(s).or_default() += 1;
-            if b.is_none() {
-                *colours.entry(*c).or_default() += 1;
-            }
-        }
-        let listed: BTreeSet<(&FontStyle, [u8; 3])> = list
-            .fonts
-            .iter()
-            .filter(|(_, _, b)| b.is_none())
-            .map(|(s, c, _)| (s, *c))
-            .collect();
-        for (style, _) in styles.iter().filter(|(_, n)| **n >= 3) {
-            for (colour, _) in colours.iter().filter(|(_, n)| **n >= 2) {
-                if !listed.contains(&(*style, *colour)) {
-                    interface.push_back(Item::Font((*style).clone(), *colour, None));
-                }
-            }
-        }
         Self::from_tiers(
             [Tier {
                 name: "interface",
@@ -1228,5 +1204,28 @@ mod phase_tests {
             5,
             "obsolete scans stop between individual animation headers"
         );
+    }
+
+    #[test]
+    fn interface_plan_does_not_cartesian_expand_fonts() {
+        let style_a = FontStyle { face: "Lucida Sans".into(), height: 12, weight: 400, italic: false };
+        let style_b = FontStyle { face: "Lucida Sans".into(), height: 16, weight: 700, italic: false };
+        let list = ArtList {
+            screen: Default::default(),
+            fonts: vec![
+                (style_a, [255, 255, 255], None),
+                (style_b, [0, 0, 0], None),
+            ],
+        };
+        let mut plan = Preload::interface(&list, 64 << 20);
+        let mut font_items = Vec::new();
+        while let Some((_, items)) = plan.next(0, 64 << 20, |_| false) {
+            for item in items {
+                if matches!(item, Item::Font(..)) {
+                    font_items.push(item);
+                }
+            }
+        }
+        assert_eq!(font_items.len(), 2, "must not Cartesian-expand styles x colors into 4+ fonts");
     }
 }

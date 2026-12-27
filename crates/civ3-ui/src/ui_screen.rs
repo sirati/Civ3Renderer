@@ -81,13 +81,33 @@ pub fn menus_from(frame: &Frame) -> usize {
     }
     // A button: no larger than this each way.
     const BUTTON: i32 = 64;
+    // Main screen and map HUD shell forms (`Main_Screen_Form`, `Main_GUI` in
+    // PCGames/GOG and Steam builds): always stay in `frame_ui`, never menus.
+    const MAIN_SCREEN_VTABLES: [u32; 4] = [0x66_B3D8, 0x66_B570, 0x68_84D0, 0x68_8668];
+    // Popups and context menus must never be mistaken for bottom HUD panels.
+    const POPUP_OR_MENU_VTABLES: [u32; 6] = [0x66_6408, 0x66_8A40, 0x67_1AC0, 0x66_B240, 0x68_EDCC, 0x68_8340];
     let screen = frame.forms.first().map(|f| (f.2, f.3));
     let mut buttons = false;
-    let first_menu = frame.forms.iter().position(|&(_, _, origin, size)| {
+    let first_menu = frame.forms.iter().position(|&(vtable, _, origin, size)| {
+        if MAIN_SCREEN_VTABLES.contains(&vtable) {
+            return false;
+        }
         let full = !buttons && Some((origin, size)) == screen;
         let button = size.0 <= BUTTON && size.1 <= BUTTON;
         buttons |= button;
-        !full && !button
+        let map_hud_panel = !POPUP_OR_MENU_VTABLES.contains(&vtable)
+            && screen.is_some_and(|((sx, sy), (sw, sh))| {
+                sw >= 640
+                    && sh >= 480
+                    && size.0 > 0
+                    && size.1 > 0
+                    && size.0 <= 360
+                    && size.1 <= 200
+                    && origin.1 >= sy + sh - 260
+                    && origin.1 + size.1 >= sy + sh - 200
+                    && (origin.0 <= sx + 360 || origin.0 + size.0 >= sx + sw - 360)
+            });
+        !full && !button && !map_hud_panel
     });
     let Some(first_menu) = first_menu else { return frame.draws.len() };
     let canvases: Vec<u32> = frame.forms[first_menu..].iter().map(|f| f.1).collect();
@@ -185,5 +205,42 @@ mod tests {
         // An opaque screen (cut from its first draw): all menu but the
         // underlays carried along.
         assert_eq!(menus_from(&from_draw(&frame, 7)), 4);
+    }
+
+    #[test]
+    fn map_hud_minimap_and_main_gui_after_buttons_stay_out_of_menus_from() {
+        let fill = |i| ScreenDraw::Fill { rect: [i, 0, 1, 1], rgb: [0; 3], alpha: 255, clip: [0; 4] };
+        let full = (1920, 1080);
+        // Main_Screen_Form, corner button, then Main_GUI after buttons, plus
+        // bottom-left minimap (230x108) and bottom-right info box (299x137):
+        // none of these may split into MENU_VIEW.
+        let hud_only = Frame {
+            overlay_draws: 0..0,
+            draws: (0..10).map(fill).collect(),
+            forms: vec![
+                (0x66_B3D8, 1, (0, 0), full),
+                (0x66_56C0, 2, (10, 10), (36, 30)),
+                (0x66_B570, 3, (0, 0), full),
+                (0x66_9999, 4, (0, 972), (230, 108)),
+                (0x66_999A, 5, (1621, 943), (299, 137)),
+            ],
+            form_draws: vec![(1, 0..2), (2, 2..4), (3, 4..6), (4, 6..8), (5, 8..10)],
+            underlay_draws: vec![],
+        };
+        assert_eq!(menus_from(&hud_only), 10, "Main_GUI and docked HUD panels stay in frame_ui");
+
+        // Steam Main_GUI vtable after buttons also stays in frame_ui.
+        let mut steam_hud = hud_only.clone();
+        steam_hud.forms[2].0 = 0x68_8668;
+        assert_eq!(menus_from(&steam_hud), 10);
+
+        // Popups (0x66_6408 and 0x66_8A40) near the bottom corners MUST still split into menus!
+        for popup_vt in [0x66_6408u32, 0x66_8A40u32] {
+            let mut with_popup = hud_only.clone();
+            with_popup.draws.push(fill(10));
+            with_popup.forms.push((popup_vt, 9, (1650, 920), (240, 120)));
+            with_popup.form_draws.push((9, 10..11));
+            assert_eq!(menus_from(&with_popup), 10, "popup {popup_vt:#x} must still split into MENU_VIEW");
+        }
     }
 }

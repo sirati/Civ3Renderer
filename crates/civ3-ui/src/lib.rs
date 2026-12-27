@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blit;
+pub mod cache_writer;
 pub mod draw;
 pub mod interface_parts;
 pub mod loading_cursor;

@@ -26,10 +26,27 @@ pub fn items(frame: &Frame, roots: &[PathBuf], generated: &[(u32, &str)], unit_c
 /// [`items`] with `extra` (index, items) among them: over the draws before
 /// that index, under the others.
 pub fn items_with(frame: &Frame, roots: &[PathBuf], generated: &[(u32, &str)], unit_colors: i32, extra: Option<(usize, Vec<Item>)>) -> Vec<Item> {
+    items_with_cover(frame, roots, generated, unit_colors, extra, None)
+}
+
+/// [`items_with`] that also clips out an opaque cover rectangle (`cover_hole`)
+/// from all underlying items before `extra`'s insertion slot.
+pub fn items_with_cover(
+    frame: &Frame,
+    roots: &[PathBuf],
+    generated: &[(u32, &str)],
+    unit_colors: i32,
+    extra: Option<(usize, Vec<Item>)>,
+    cover_hole: Option<[i32; 4]>,
+) -> Vec<Item> {
     let mut out = Vec::new();
     let (at, mut extra) = extra.map_or((usize::MAX, None), |(at, items)| (at, Some(items)));
     for (i, d) in frame.draws.iter().enumerate() {
         if i == at {
+            if let Some(hole) = cover_hole {
+                let before = out.len();
+                crate::prefs::punch_out_cover(&mut out, before, hole);
+            }
             out.extend(extra.take().unwrap_or_default());
         }
         if let Some(element) = crate::loading_cursor::at_draw(frame, i) {
@@ -84,11 +101,11 @@ pub fn items_with(frame: &Frame, roots: &[PathBuf], generated: &[(u32, &str)], u
             // Unit pictures, from our unit art in the viewing player's
             // colours (§16.9), over their shadow as on the map.
             // Leader heads: in their own colours.
-            ScreenDraw::Flc { path, chunk, x, y, clip, plain: true } => {
+            ScreenDraw::Flc { path, chunk, x, y, clip, plain: true, .. } => {
                 let source = relative_path(path, roots);
                 Element::Sprite { name: format!("Flc@{source}/{chunk}"), at: (*x, *y), clip: *clip, scale_den: 0, palette: String::new() }
             }
-            ScreenDraw::Flc { path, chunk, x, y, clip, plain: false } => {
+            ScreenDraw::Flc { path, chunk, x, y, clip, plain: false, .. } => {
                 let source = relative_path(path, roots);
                 let path = source;
                 let shadow = format!("UnitShadow@{path}/{chunk}");
@@ -105,7 +122,13 @@ pub fn items_with(frame: &Frame, roots: &[PathBuf], generated: &[(u32, &str)], u
         };
         out.push(Item::Element(element, under));
     }
-    out.extend(extra.unwrap_or_default());
+    if let Some(items) = extra {
+        if let Some(hole) = cover_hole {
+            let before = out.len();
+            crate::prefs::punch_out_cover(&mut out, before, hole);
+        }
+        out.extend(items);
+    }
     out
 }
 
@@ -354,13 +377,75 @@ pub fn add_present_art<'a>(items: impl IntoIterator<Item = &'a Item>, art: &mut 
             let Item::Element(element, _) = item else { return true };
             let known = match element {
                 Element::Image { region, .. } | Element::OpacityImage { region, .. } => art.regions.contains(region),
-                Element::ResizedImage { region, size, sample_step, .. } => art.resized_regions.contains(&(region.clone(), (size.0 as u32, size.1 as u32), *sample_step)),
+                Element::ResizedImage { region, size, sample_step, .. } => {
+                    art.resized_regions.iter().any(|(r, s, step)| r == region && *s == (size.0 as u32, size.1 as u32) && *step == *sample_step)
+                }
                 Element::Indexed { region, indices, .. } => art.indexed.iter().any(|(r, i)| i == indices && r.source == region.source && r.rect == region.rect && r.palette == region.palette),
                 _ => true,
             };
             known || element.is_empty() || region_of(element).is_none_or(|region| absent.present(region, files))
         })
         .collect();
+    add_art(kept, art, fonts, files)
+}
+
+/// Like [`add_present_art`], and also records genuinely rendered (non-preloaded)
+/// elements into `rendered` so `seen-art.txt` and replacement `whole_text`
+/// builds keep only actually-shown art.
+pub fn add_rendered_art<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    art: &mut ScreenArt,
+    rendered: &mut ScreenArt,
+    fonts: &mut Fonts,
+    files: &civ3_assets::GameFiles,
+    absent: &mut AbsentArt,
+) -> bool {
+    let mut kept = Vec::new();
+    let mut newly_rendered = Vec::new();
+    for item in items {
+        let keep = match item {
+            Item::Text(..) => true,
+            Item::Element(element, _) => {
+                let known = match element {
+                    Element::Image { region, .. } | Element::OpacityImage { region, .. } => art.regions.contains(region),
+                    Element::ResizedImage { region, size, sample_step, .. } => {
+                        art.resized_regions.iter().any(|(r, s, step)| r == region && *s == (size.0 as u32, size.1 as u32) && *step == *sample_step)
+                    }
+                    Element::Indexed { region, indices, .. } => art.indexed.iter().any(|(r, i)| i == indices && r.source == region.source && r.rect == region.rect && r.palette == region.palette),
+                    _ => true,
+                };
+                known || element.is_empty() || region_of(element).is_none_or(|region| absent.present(region, files))
+            }
+        };
+        if keep {
+            if let Item::Element(element, _) = item
+                && !element.is_empty()
+                && !absent.covers(item)
+            {
+                let recorded = match element {
+                    Element::Image { region, .. } | Element::OpacityImage { region, .. } => rendered.regions.contains(region),
+                    Element::ResizedImage { region, size, sample_step, .. } => {
+                        rendered.resized_regions.iter().any(|(r, s, step)| r == region && *s == (size.0 as u32, size.1 as u32) && *step == *sample_step)
+                    }
+                    Element::Indexed { region, indices, .. } => {
+                        rendered.indexed.iter().any(|(r, i)| i == indices && r.source == region.source && r.rect == region.rect && r.palette == region.palette)
+                    }
+                    Element::Fill { rect, rgb, alpha, .. } => {
+                        rendered.fills.contains(&([rgb[0], rgb[1], rgb[2], *alpha], (rect[2].max(0) as u32, rect[3].max(0) as u32)))
+                    }
+                    Element::Dynamic { name, size, .. } => rendered.dynamic.iter().any(|(n, s)| n == name && s == size),
+                    Element::Sprite { .. } | Element::PaletteAlphaSprite { .. } => true,
+                };
+                if !recorded {
+                    newly_rendered.push(element.clone());
+                }
+            }
+            kept.push(item);
+        }
+    }
+    if !newly_rendered.is_empty() {
+        rendered.add(&newly_rendered);
+    }
     add_art(kept, art, fonts, files)
 }
 

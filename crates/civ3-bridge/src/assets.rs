@@ -107,6 +107,86 @@ pub fn compile_growing_cached(
         .map(|(compiled, growing, _)| (compiled, growing))
 }
 
+/// Deferred `.rdcache` disk write payload returned by
+/// [`compile_growing_with_loader_async`] so the caller can hand `Arc<Compiled>`
+/// to the viewer first and offload stamping, compression, and disk I/O to
+/// `civ3r-cache-writer`.
+pub struct PendingWholeCache {
+    pub dir: PathBuf,
+    pub path: PathBuf,
+    pub key_u64: u64,
+    pub paths: Vec<PathBuf>,
+    pub max_files: usize,
+}
+
+/// Deferred `.rdgrow` disk write payload returned by
+/// [`grow_cached_with_loader_async`].
+pub struct PendingGrowthCache {
+    pub dir: PathBuf,
+    pub path: PathBuf,
+    pub key_u64: u64,
+    pub paths: Vec<PathBuf>,
+    pub delta: render_desc::cache::GrowingDelta,
+    pub max_files: usize,
+}
+
+/// [`compile_growing_with_cache`] using a caller-owned persistent [`Civ3Loader`]
+/// and returning any deferred `.rdcache` write payload instead of blocking on
+/// disk I/O before the caller delivers `Compiled` to the viewer.
+pub fn compile_growing_with_loader_async(
+    text: &str,
+    loader: &Civ3Loader,
+    pixels: bool,
+    max_page: u32,
+    cache_dir: Option<PathBuf>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<(Compiled, render_desc::Growing, bool, Option<PendingWholeCache>), DescError> {
+    let stop_loader = render_desc::StopWhen::new(loader.clone(), stop);
+    let cache_target = cache_dir.map(|dir| {
+        let key_hex = civ3_ui::viewer::atlas_base_cache_key(text, loader.files.roots(), max_page);
+        let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
+        let path = dir.join(format!("{key_hex}.rdcache"));
+        (dir, path, key_u64)
+    });
+
+    if let Some((_, ref cache_path, key_u64)) = cache_target {
+        let hit = if pixels {
+            render_desc::cache::read_cache_stamped(
+                cache_path,
+                key_u64,
+                &stop_loader,
+                civ3_ui::viewer::validate_file_stamps,
+            )
+        } else {
+            render_desc::cache::read_cache_metadata_stamped(
+                cache_path,
+                key_u64,
+                &stop_loader,
+                civ3_ui::viewer::validate_file_stamps,
+            )
+        };
+        if let Some((compiled, growing)) = hit {
+            if stop() {
+                return Err(DescError::Image { name: String::new(), message: STOPPED.to_owned() });
+            }
+            return Ok((compiled, growing, true, None));
+        }
+    }
+
+    let desc = Description::parse(text)?;
+    let (compiled, growing) = desc.compile_growing_parallel(&stop_loader, max_page, pixels)?;
+    let pending = if pixels && !stop() {
+        cache_target.and_then(|(dir, path, key_u64)| {
+            civ3_assets::loader::collect_description_files(&desc, &loader.files).map(|paths| {
+                PendingWholeCache { dir, path, key_u64, paths, max_files: ATLAS_CACHE_MAX_FILES }
+            })
+        })
+    } else {
+        None
+    };
+    Ok((compiled, growing, false, pending))
+}
+
 /// [`compile_growing_cached`] with an explicit cache directory, also reporting
 /// whether the result came from cache. Checks embedded file stamps inside
 /// `.rdcache` before parsing TOML or resolving files so warm startup hits
@@ -119,61 +199,24 @@ pub fn compile_growing_with_cache(
     cache_dir: Option<PathBuf>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<(Compiled, render_desc::Growing, bool), DescError> {
-    let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
-    let cache_target = cache_dir.map(|dir| {
-        let key_hex = civ3_ui::viewer::atlas_base_cache_key(text, files.roots(), max_page);
-        let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
-        let path = dir.join(format!("{key_hex}.rdcache"));
-        (dir, path, key_u64)
-    });
-
-    if let Some((_, ref cache_path, key_u64)) = cache_target {
-        let hit = if pixels {
-            render_desc::cache::read_cache_stamped(
-                cache_path,
-                key_u64,
-                &loader,
-                civ3_ui::viewer::validate_file_stamps,
-            )
+    let loader = Civ3Loader::new(files);
+    let (compiled, growing, hit, pending) =
+        compile_growing_with_loader_async(text, &loader, pixels, max_page, cache_dir, stop)?;
+    if let Some(pending) = pending {
+        let stamps = civ3_ui::viewer::collect_file_stamps(&pending.paths);
+        if let Err(e) = render_desc::cache::write_cache_stamped(
+            &pending.path,
+            pending.key_u64,
+            &stamps,
+            &compiled,
+            &growing,
+        ) {
+            log::warn!("writing atlas cache {}: {e}", pending.path.display());
         } else {
-            render_desc::cache::read_cache_metadata_stamped(
-                cache_path,
-                key_u64,
-                &loader,
-                civ3_ui::viewer::validate_file_stamps,
-            )
-        };
-        if let Some((compiled, growing)) = hit {
-            if stop() {
-                return Err(DescError::Image { name: String::new(), message: STOPPED.to_owned() });
-            }
-            return Ok((compiled, growing, true));
+            civ3_ui::viewer::prune_atlas_cache(&pending.dir, pending.max_files);
         }
     }
-
-    let desc = Description::parse(text)?;
-    let (compiled, growing) = desc.compile_growing_parallel(&loader, max_page, pixels)?;
-    if pixels {
-        if let Some((dir, cache_path, key_u64)) = cache_target {
-            if !stop() {
-                if let Some(paths) = civ3_assets::loader::collect_description_files(&desc, &files) {
-                    let stamps = civ3_ui::viewer::collect_file_stamps(&paths);
-                    if let Err(e) = render_desc::cache::write_cache_stamped(
-                        &cache_path,
-                        key_u64,
-                        &stamps,
-                        &compiled,
-                        &growing,
-                    ) {
-                        log::warn!("writing atlas cache {}: {e}", cache_path.display());
-                    } else {
-                        civ3_ui::viewer::prune_atlas_cache(&dir, ATLAS_CACHE_MAX_FILES);
-                    }
-                }
-            }
-        }
-    }
-    Ok((compiled, growing, false))
+    Ok((compiled, growing, hit))
 }
 
 /// What a compile given up says (see [`compile_growing`]).
@@ -205,6 +248,77 @@ pub fn grow_cached(
     .map(|(g, _)| g)
 }
 
+/// [`grow_cached_with_dir`] using a caller-owned persistent [`Civ3Loader`] and
+/// returning any deferred `.rdgrow` write payload instead of blocking on disk
+/// I/O before handing `Growth` to the viewer.
+pub fn grow_cached_with_loader_async(
+    growing: &mut render_desc::Growing,
+    compiled: &Compiled,
+    addition: &str,
+    loader: &Civ3Loader,
+    max_page: u32,
+    cache_dir: Option<PathBuf>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<(render_desc::Growth, bool, Option<PendingGrowthCache>), DescError> {
+    let stop_loader = render_desc::StopWhen::new(loader.clone(), stop);
+    let cache_target = cache_dir.map(|dir| {
+        let key_hex = civ3_ui::viewer::growth_cache_key(
+            growing.state_hash(),
+            addition,
+            loader.files.roots(),
+            max_page,
+        );
+        let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
+        let path = dir.join(format!("{key_hex}.rdgrow"));
+        (dir, path, key_u64)
+    });
+
+    if let Some((_, ref cache_path, key_u64)) = cache_target {
+        let hit = if growing.pixels() {
+            render_desc::cache::read_growth_cache(
+                cache_path,
+                key_u64,
+                &stop_loader,
+                civ3_ui::viewer::validate_file_stamps,
+            )
+        } else {
+            render_desc::cache::read_growth_cache_metadata(
+                cache_path,
+                key_u64,
+                &stop_loader,
+                civ3_ui::viewer::validate_file_stamps,
+            )
+        };
+        if let Some((growth, delta)) = hit {
+            if stop() {
+                return Err(DescError::Image { name: String::new(), message: STOPPED.to_owned() });
+            }
+            growing.apply_cached_delta(delta);
+            return Ok((growth, true, None));
+        }
+    }
+
+    let parsed = render_desc::Addition::parse(addition)?;
+    if growing.pixels() {
+        if let Some((dir, path, key_u64)) = cache_target {
+            if let Some(paths) = civ3_assets::loader::collect_addition_files(&parsed, &loader.files) {
+                let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &stop_loader)?;
+                let pending = (!stop()).then_some(PendingGrowthCache {
+                    dir,
+                    path,
+                    key_u64,
+                    paths,
+                    delta,
+                    max_files: GROWTH_CACHE_MAX_FILES,
+                });
+                return Ok((growth, false, pending));
+            }
+        }
+    }
+    let growth = growing.grow_addition_parallel(compiled, parsed, &stop_loader)?;
+    Ok((growth, false, None))
+}
+
 /// [`grow_cached`] with an explicit cache directory, also reporting whether
 /// the growth came from disk cache.
 pub fn grow_cached_with_dir(
@@ -216,65 +330,31 @@ pub fn grow_cached_with_dir(
     cache_dir: Option<PathBuf>,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Result<(render_desc::Growth, bool), DescError> {
-    let loader = render_desc::StopWhen::new(Civ3Loader::new(files.clone()), stop);
-    let cache_target = cache_dir.map(|dir| {
-        let key_hex =
-            civ3_ui::viewer::growth_cache_key(growing.state_hash(), addition, files.roots(), max_page);
-        let key_u64 = civ3_ui::viewer::atlas_cache_u64(&key_hex);
-        let path = dir.join(format!("{key_hex}.rdgrow"));
-        (dir, path, key_u64)
-    });
-
-    if let Some((_, ref cache_path, key_u64)) = cache_target {
-        let hit = if growing.pixels() {
-            render_desc::cache::read_growth_cache(
-                cache_path,
-                key_u64,
-                &loader,
-                civ3_ui::viewer::validate_file_stamps,
-            )
+    let loader = Civ3Loader::new(files);
+    let (growth, hit, pending) = grow_cached_with_loader_async(
+        growing,
+        compiled,
+        addition,
+        &loader,
+        max_page,
+        cache_dir,
+        stop,
+    )?;
+    if let Some(pending) = pending {
+        let stamps = civ3_ui::viewer::collect_file_stamps(&pending.paths);
+        if let Err(e) = render_desc::cache::write_growth_cache(
+            &pending.path,
+            pending.key_u64,
+            &stamps,
+            &growth,
+            &pending.delta,
+        ) {
+            log::warn!("writing growth cache {}: {e}", pending.path.display());
         } else {
-            render_desc::cache::read_growth_cache_metadata(
-                cache_path,
-                key_u64,
-                &loader,
-                civ3_ui::viewer::validate_file_stamps,
-            )
-        };
-        if let Some((growth, delta)) = hit {
-            if stop() {
-                return Err(DescError::Image { name: String::new(), message: STOPPED.to_owned() });
-            }
-            growing.apply_cached_delta(delta);
-            return Ok((growth, true));
+            civ3_ui::viewer::prune_growth_cache(&pending.dir, pending.max_files);
         }
     }
-
-    let parsed = render_desc::Addition::parse(addition)?;
-    if growing.pixels() {
-        if let Some((dir, cache_path, key_u64)) = cache_target {
-            if let Some(paths) = civ3_assets::loader::collect_addition_files(&parsed, &files) {
-                let (growth, delta) = growing.grow_addition_with_delta_parallel(compiled, parsed, &loader)?;
-                if !stop() {
-                    let stamps = civ3_ui::viewer::collect_file_stamps(&paths);
-                    if let Err(e) = render_desc::cache::write_growth_cache(
-                        &cache_path,
-                        key_u64,
-                        &stamps,
-                        &growth,
-                        &delta,
-                    ) {
-                        log::warn!("writing growth cache {}: {e}", cache_path.display());
-                    } else {
-                        civ3_ui::viewer::prune_growth_cache(&dir, GROWTH_CACHE_MAX_FILES);
-                    }
-                }
-                return Ok((growth, false));
-            }
-        }
-    }
-    let growth = growing.grow_addition_parallel(compiled, parsed, &loader)?;
-    Ok((growth, false))
+    Ok((growth, hit))
 }
 
 #[cfg(test)]

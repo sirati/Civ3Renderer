@@ -43,9 +43,9 @@ const FONT_KEPT: Duration = Duration::from_secs(60);
 /// through the list never queues the menu's art behind such a build.
 const PREVIEW_ART_REST: Duration = Duration::from_millis(250);
 /// About how many bytes of pixels an addition of art made ahead has
-/// (`crate::preload`): large enough to amortize parallel compile and GPU
-/// upload batches while staying under `GROWTH_TRANSFER_BUDGET`.
-const PRELOAD_CHUNK: u64 = 28 << 20;
+/// (`crate::preload`): bounded to `GROWTH_TRANSFER_BUDGET` (4 MiB) so
+/// interactive preload uploads stay smooth.
+const PRELOAD_CHUNK: u64 = 4 << 20;
 /// How often new interface art is written to the remembered list at most
 /// (`crate::preload::Remembered`).
 const REMEMBER_EVERY: Duration = Duration::from_secs(5);
@@ -357,8 +357,8 @@ impl Compiler {
 
     /// A job for the art thread (`generation`: `Presenter::prepare_assets`).
     #[allow(clippy::too_many_arguments)]
-    fn job(&self, folders: &ArtFolders, work: Work, pixels: bool, generation: u64, token: Option<u64>, reason: String, wanted: std::time::Instant) -> ArtJob {
-        ArtJob { name: self.name.clone(), files: self.files(folders), work, pixels, max_page: self.max_page, generation, token, reason, wanted, context: String::new(), stop: None }
+    fn job(&self, folders: &ArtFolders, work: Work, pixels: bool, generation: u64, base_generation: Option<u64>, token: Option<u64>, reason: String, wanted: std::time::Instant) -> ArtJob {
+        ArtJob { name: self.name.clone(), files: self.files(folders), work, pixels, max_page: self.max_page, generation, base_generation, token, reason, wanted, context: String::new(), stop: None }
     }
 }
 
@@ -458,8 +458,9 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
         render_errors::report(render_errors::Kind::Gpu, "texture limit unknown", format_args!("atlas pages of at most {}", render_desc::ANY_DEVICE_PAGE));
         render_desc::ANY_DEVICE_PAGE
     });
-    // (Screen pictures are at most the game's screen.)
-    let largest = crate::game_window::game_screen().map_or(0, |(w, h)| w.max(h));
+    // Keep atlas pages at the default 2048x2048 ceiling instead of inflating
+    // every page to the host desktop width (e.g. 3328 -> 2.64x larger pages).
+    let largest = 0;
     let compiler = Compiler { install, files: handoff::Latest::new(), name, text, ring_override, max_page, largest };
     let folders = ArtFolders::of(&game);
     // Playing in the viewer's own views while a menu is open
@@ -555,11 +556,20 @@ pub fn start(game: Civ3) -> Result<(), LiveError> {
     log::info!("renderer {}", presenter.describe());
     presenter.adopt_assets(&compiled, initial_generation);
     presenter.forward_log();
-    let compiled = compiled.without_pixels();
-    let art_thread = ArtThread::start(Some((compiled.without_pixels(), growing))).map_err(LiveError::Install)?;
+    let compiled_tables = compiled.without_pixels();
+    let art_tables = match Arc::try_unwrap(compiled) {
+        Ok(c) if c.atlas.pages.is_empty() && c.atlas.index_pages.is_empty() => c,
+        Ok(c) => c.without_pixels(),
+        Err(arc) => arc.without_pixels(),
+    };
+    let compiled = compiled_tables;
+    let art_thread = ArtThread::start(Some((initial_generation, art_tables, growing))).map_err(LiveError::Install)?;
     let timing = crate::art_schedule::Timing::GROWING;
     // The game quitting closes the viewer before it frees its world.
     crate::session_end::install(game);
+    // Decoupled host heartbeat thread so slow scene-building rounds never
+    // trigger false "host appears busy" warnings.
+    presenter::start_heartbeat(HOST_EVERY, pixels);
     // Mirror all installed hooks into post-R28 C3X baseline snapshots (if
     // already allocated) so `restore_memory_snapshot` on scenario load keeps
     // Civ3Renderer hooks intact.
@@ -668,6 +678,7 @@ fn publish(
         text::Fonts::default()
     });
     let mut screen_art = menu::screen::ScreenArt::default();
+    let mut rendered_screen = menu::screen::ScreenArt::default();
     let mut district_art = crate::district_art::DistrictArt::default();
     let mut label_env = crate::city_labels::SystemTextEnv::new(crate::city_labels::FileEnv::new(Box::new(compiler.files(&folders))));
     let mut table_colors = std::collections::HashMap::new();
@@ -687,6 +698,10 @@ fn publish(
     // Optional preview metadata cannot use an atlas from another scenario.
     let mut compiled_folders = folders.clone();
     let mut whole_folders = std::collections::HashMap::new();
+    // Snapshot of the `described_*` sets before the latest replacement `Whole`
+    // build, restored if that build fails with a non-`STOPPED` error so future
+    // additions against the recovered previous table stay consistent.
+    let mut whole_fallback = None;
     // Growths a renderer compiling its own art may not have yet (scenes
     // use them once it has).
     // (With the request they cover, `ArtSchedule::done` once they are used.)
@@ -707,7 +722,8 @@ fn publish(
     let mut remembered_count = 0usize;
     let mut remembered_at = std::time::Instant::now();
     let mut preload = crate::preload::Preload::none();
-    let mut preload_for = None;
+    let mut preload_folders: Option<ArtFolders> = None;
+    let mut preload_units = None;
     let budget = crate::preload::budget(if pixels { PRELOAD_MIB_IN_PROCESS } else { PRELOAD_MIB_NATIVE });
     let mut planner = if budget == 0 { None } else {
         crate::preload::Planner::new().map_err(|e| log::error!("preload: planning: {e}")).ok()
@@ -728,7 +744,7 @@ fn publish(
     let mut prefs = crate::prefs::Prefs::load(crate::prefs::settings_path());
     prefs.launched(fullscreen);
     civ3_sys::combat_speed::set_speed_quarters((prefs.settings().animation.effective_combat_speed() * 4.0) as u8);
-    let mut published_prefs: (Vec<menu::panel::Draw>, Option<viewer_settings::Settings>, Option<scene::SettingsPreview>) = (Vec::new(), None, None);
+    let mut published_prefs: (Arc<Vec<menu::panel::Draw>>, Option<viewer_settings::Settings>, Option<scene::SettingsPreview>) = (Arc::new(Vec::new()), None, None);
     let mut directplay = crate::directplay::DirectPlayGuard::new();
     let mut published_directplay: Vec<menu::panel::Draw> = Vec::new();
     // The open popup's canvas and where it is anchored (`scene::Interface::popup_anchor`).
@@ -763,8 +779,10 @@ fn publish(
     // Since when the screen shows without some of its art (still loading).
     let mut partial_since: Option<std::time::Instant> = None;
     // The last interface whose art was complete, shown while a newer one's
-    // art is made (`crate::interface_hold`).
+    // art is made (`crate::interface_hold`), reset on mode or folder changes.
     let mut interface_hold = crate::interface_hold::InterfaceHold::default();
+    let mut last_mode_kind: Option<u8> = None;
+    let mut hold_suppress_retry = false;
     // Every command's order button in every state, as items: made ahead
     // of any hover (`crate::lit_orders::all_states`; once an order button
     // is drawn).
@@ -783,8 +801,10 @@ fn publish(
     let mut cells_memo = Memo::default();
     let mut labels_memo = Memo::default();
     let mut ui_sprites_memo = Memo::default();
+    let mut menu_sprites_memo = Memo::default();
     let mut label_sprites_memo = Memo::default();
     let mut minimap_memo = Memo::default();
+    let mut prefs_scene_looks_memo = Memo::default();
     // The Load Scenario screen's map of the scenario (`minimap::scenario_map`).
     let mut scenario_map_memo = Memo::default();
     // The previewed world's scene (`crate::preview::scene_with`).
@@ -810,6 +830,7 @@ fn publish(
     // in views of their own (corner, hint, screen, popup).
     let mut items_memos: [Memo<_, Vec<ui_screen::Item>>; 4] = Default::default();
     let mut part_memos: [Memo<_, Vec<scene::FreeSprite>>; 4] = Default::default();
+    let mut popup_part_memos: [Memo<_, Vec<scene::FreeSprite>>; 4] = Default::default();
     // The kept popups' sprites, per slot (`crate::detached`).
     let mut detached_memos: [Memo<_, Vec<scene::FreeSprite>>; crate::detached::MAX_KEPT] = Default::default();
     // The queued reports' items and sprites, per slot (`crate::async_popups`).
@@ -821,9 +842,11 @@ fn publish(
     let mut bar_sprites_memo: Memo<_, Vec<scene::FreeSprite>> = Default::default();
     // The list views' sprites (`crate::list_views`), by their draws.
     let mut list_sprites_memo: Memo<_, Vec<Vec<scene::FreeSprite>>> = Default::default();
-    // Bumped whenever `compiled` changes (new art, a growth): the memos of
-    // what is made of the art key on it.
+    // Bumped whenever `compiled` changes (new art, a growth): UI/unit memos
+    // key on `art_generation`; map cell memos key on `map_art_generation` so
+    // unit, UI, and font growths do not rebuild `Mapper` or map cells.
     let mut art_generation = 0u64;
+    let mut map_art_generation = 0u64;
     // Where the publisher's time goes (`CIV3R_PROFILE=1`, or the viewer's
     // `TILE_VIEWER_PROFILE=1`), logged every 5 s.
     let mut profile = (tile_viewer::profile::env_on("CIV3R_PROFILE") || tile_viewer::profile::env_on("TILE_VIEWER_PROFILE"))
@@ -885,7 +908,9 @@ fn publish(
         // while nothing changes: the viewer's busy indicator.
         if host_sent.elapsed() >= HOST_EVERY {
             host_sent = std::time::Instant::now();
-            presenter.send_host();
+            if !presenter::heartbeat_active() {
+                presenter.send_host();
+            }
             // How much of a stall of the game's thread our hooks took.
             if let Some(line) = stalls.poll(crate::heartbeat::stale_now(), stall_clock.elapsed().as_millis() as u64, inproc::hook_time::snapshot) {
                 log::info!("{line}");
@@ -926,19 +951,20 @@ fn publish(
                 log::info!("memory: ui mirror {detail}");
             }
             if let Some(path) = &art_list_out {
-                let lines = format!("{}{}{}", art_list_header(), screen_art.to_lines(), fonts.lines());
+                let lines = format!("{}{}{}", art_list_header(), rendered_screen.to_lines(), fonts.rendered_lines());
                 if let Err(e) = std::fs::write(path, lines) {
                     log::warn!("art list {}: {e}", path.display());
                 }
             }
         }
-        // New interface art showed: remembered for the next start.
-        let count = screen_art.regions.len() + screen_art.resized_regions.len() + screen_art.indexed.len()
-            + screen_art.fills.len() + screen_art.dynamic.len() + fonts.len();
+        // Only genuinely rendered (non-preloaded) interface art and fonts are
+        // persisted into `seen-art.txt`.
+        let count = rendered_screen.regions.len() + rendered_screen.resized_regions.len() + rendered_screen.indexed.len()
+            + rendered_screen.fills.len() + rendered_screen.dynamic.len() + fonts.rendered_len();
         if count != remembered_count && remembered_at.elapsed() >= REMEMBER_EVERY {
             remembered_count = count;
             remembered_at = std::time::Instant::now();
-            remembered.note(REMEMBERED_HEADER, &format!("{}{}", screen_art.to_lines(), fonts.lines()));
+            remembered.note(REMEMBERED_HEADER, &format!("{}{}", rendered_screen.to_lines(), fonts.rendered_lines()));
         }
         // Art built: from now on the scenes use it.
         while let Some(done) = art_thread.try_done() {
@@ -953,7 +979,9 @@ fn publish(
                         art_summary(&c, pixels),
                         now.duration_since(done.wanted).as_millis()
                     );
-                    let c = Arc::new(c);
+                    if whole_fallback.as_ref().is_some_and(|(g, _)| *g == done.generation) {
+                        whole_fallback = None;
+                    }
                     // (A newer whole description replaced it in the
                     // renderer: scenes keep naming the table there was
                     // until that one is built.)
@@ -970,6 +998,7 @@ fn publish(
                     // The viewer has the pixels; this side needs the rest only.
                     compiled = c.without_pixels();
                     art_generation += 1;
+                    map_art_generation += 1;
                     mapper = Mapper::new(&compiled);
                     menus = menus_of(&compiled);
                     for (_, _, token) in pending_growths.drain(..) {
@@ -1002,13 +1031,33 @@ fn publish(
                 }
                 Err(e) => {
                     if built_folders.is_some() {
-                        presenter.abandon_assets(done.generation);
-                    }
-                    if e.contains(crate::assets::STOPPED) {
-                        log::info!("art: a whole description for art folders no longer shown stopped after {} ms", done.took.as_millis());
-                        // The renderer may still build it, but scenes
-                        // cannot name it or any of its additions.
+                        if e.contains(crate::assets::STOPPED) {
+                            presenter.abandon_assets(done.generation);
+                            if whole_fallback.as_ref().is_some_and(|(g, _)| *g == done.generation) {
+                                whole_fallback = None;
+                            }
+                            log::info!("art: a whole description for art folders no longer shown stopped after {} ms", done.took.as_millis());
+                            // The renderer may still build it, but scenes
+                            // cannot name it or any of its additions.
+                        } else {
+                            log::error!("art for {}: {e}", done.reason);
+                            if presenter.recover_failed_whole(done.generation) {
+                                if let Some((g, (prev_units, prev_screen, prev_districts, prev_fonts))) = whole_fallback.take() {
+                                    if g == done.generation {
+                                        described_units = prev_units;
+                                        described_screen = prev_screen;
+                                        described_districts = prev_districts;
+                                        fonts.restore_described(prev_fonts);
+                                    } else {
+                                        whole_fallback = Some((g, (prev_units, prev_screen, prev_districts, prev_fonts)));
+                                    }
+                                }
+                            } else {
+                                presenter.abandon_assets(done.generation);
+                            }
+                        }
                     } else {
+                        presenter.fail_growth(done.generation);
                         log::error!("art for {}: {e}", done.reason);
                     }
                     if let Some(token) = done.token {
@@ -1017,7 +1066,7 @@ fn publish(
                 }
             }
             if pixels {
-                let page = 2048u64 * 2048;
+                let page = crate::presenter::atlas_page_area(&compiled);
                 atlas_used = done.pages.0 as u64 * 4 * page + done.pages.1 as u64 * page;
             }
             new_art = true;
@@ -1027,11 +1076,14 @@ fn publish(
         let ready = presenter.art_status().unwrap_or(u64::MAX);
         if pending_growths.front().is_some_and(|(generation, _, _)| *generation <= ready || presenter.assets_superseded(*generation)) {
             let now = std::time::Instant::now();
+            let mut mapper_cache = mapper.into_cache();
+            let mut map_changed = false;
             while pending_growths.front().is_some_and(|(generation, _, _)| *generation <= ready || presenter.assets_superseded(*generation)) {
                 let Some((generation, g, token)) = pending_growths.pop_front() else { break };
                 // (Of a table scenes no longer name: not applied here
                 // either, its sprite ids would mean other art.)
                 if presenter.adopt_growth(&g, generation) {
+                    map_changed |= crate::scene_map::growth_affects_map(&g);
                     compiled.apply(&g);
                     art_generation += 1;
                 }
@@ -1041,8 +1093,14 @@ fn publish(
                     previews.art_done(token);
                 }
             }
-            mapper = Mapper::new(&compiled);
-            menus = menus_of(&compiled);
+            if map_changed {
+                map_art_generation += 1;
+                mapper_cache.clear();
+            }
+            mapper = Mapper::with_cache(&compiled, mapper_cache);
+            if menus.is_none() {
+                menus = menus_of(&compiled);
+            }
             new_art = true;
         }
         if !schedule.pending() && !schedule.running() {
@@ -1141,6 +1199,8 @@ fn publish(
         if now != folders {
             rebuild_stopped = false;
             folders = now;
+            interface_hold.reset();
+            hold_suppress_retry = false;
             folders_changed.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             art = resolved_art.unwrap_or_else(|| units::UnitArt::new(compiler.files(&folders)));
             label_env = crate::city_labels::SystemTextEnv::new(crate::city_labels::FileEnv::new(Box::new(compiler.files(&folders))));
@@ -1151,6 +1211,11 @@ fn publish(
             have = units::Needed::default();
             absent_art.clear();
             art_retry.clear();
+            // Drop off-screen preloaded screen art and fonts before the
+            // replacement whole compile so preload fills them asynchronously
+            // rather than bloating `whole_text`.
+            screen_art = rendered_screen.clone();
+            fonts.drop_preloaded();
             // (Looked up once per art folders: going back and forth between
             // scenarios does not look up every screen file again.)
             let files = compiler.files(&folders);
@@ -1265,6 +1330,16 @@ fn publish(
                 continue;
             }
         };
+        let mode_kind = match &shown {
+            Shown::Map(..) => 0u8,
+            Shown::Title(_) => 1u8,
+            Shown::Preview(..) => 2u8,
+        };
+        if last_mode_kind != Some(mode_kind) {
+            last_mode_kind = Some(mode_kind);
+            interface_hold.reset();
+            hold_suppress_retry = false;
+        }
         ui_trace::set_skipping(matches!(shown, Shown::Map(..)));
         let mut inputs = inputs;
         first_run_round.pending = prefs.first_run_pending();
@@ -1283,10 +1358,13 @@ fn publish(
             || game.modal_form().ok().map(|modal| modal.filter(|&m| m != 0)));
         // Combat timing receives committed values; draft-only settings never project here.
         civ3_sys::combat_speed::set_speed_quarters((prefs.settings().animation.effective_combat_speed() * 4.0) as u8);
-        let prefs_draws = prefs.draws(&fonts);
+        let prefs_draws = prefs.draws_arc(&fonts);
         let directplay_draws = directplay.draws(&fonts);
         mark(&mut profile, "controls: prefs", &mut t);
-        let prefs_changed = published_prefs.0 != prefs_draws || published_prefs.1.as_ref() != Some(prefs.settings()) || published_prefs.2 != prefs.settings_preview() || published_directplay != directplay_draws;
+        let prefs_changed = (!Arc::ptr_eq(&published_prefs.0, &prefs_draws) && *published_prefs.0 != *prefs_draws)
+            || published_prefs.1.as_ref() != Some(prefs.settings())
+            || published_prefs.2 != prefs.settings_preview()
+            || published_directplay != directplay_draws;
         let texts = if ui.is_some() { Vec::new() } else { trace::recent_texts() };
         // What can be clicked (for the viewer's button snapping): our own
         // title menu's buttons, else the game's controls.
@@ -1335,10 +1413,10 @@ fn publish(
             controls.clear();
         }
         // Our preferences tabs' and missing-DirectPlay dialog's controls are over the game's.
-        let prefs_looks = prefs.looks(&fonts);
+        let prefs_looks = prefs.looks_arc(&fonts);
         let directplay_looks = directplay.looks(&fonts);
         let mut interactables: Vec<scene::Interactable> =
-            directplay_looks.iter().chain(&prefs_looks).map(|l| scene::Interactable { region: l.region, alt_right_click: false, anchor: l.anchor, rect: l.rect, kind: l.kind, id: l.id }).collect();
+            directplay_looks.iter().chain(prefs_looks.iter()).map(|l| scene::Interactable { region: l.region, alt_right_click: false, anchor: l.anchor, rect: l.rect, kind: l.kind, id: l.id }).collect();
         interactables.extend(match own_title {
             Some((ms, m)) => ms.interactables(m, input.viewport),
             None => ui_screen::interactables(&controls),
@@ -1348,20 +1426,26 @@ fn publish(
             // controls or the fonts change, not in every round.)
             // (The production list's entries end with the unit's statistics.)
             let stat_lists: Vec<u32> = civ3_sys::build_queue::order_list_form(&civ3_sys::controls::Live).into_iter().collect();
-            interactables = anchors_memo.get((frame.clone(), fonts.revision(), controls.clone(), interactables.clone(), stat_lists.clone()), || {
-                let mut anchored = interactables.clone();
-                ui_screen::content_anchors(frame, &fonts, &controls, &mut anchored, &stat_lists);
-                // The science advisor's advances: a spot an earlier
-                // advance's box takes (Currency's icon under Philosophy's
-                // box) moved onto its own advance.
-                let cells: Vec<(u64, [i32; 4], (i32, i32))> = anchored.iter()
-                    .map(|t| (t.id, t.rect, t.anchor.map_or((t.rect[0] + t.rect[2] / 2, t.rect[1] + t.rect[3] / 2), |[x, y]| (x, y))))
-                    .collect();
-                for (k, (x, y)) in civ3_sys::controls::advisors::science_spots(&civ3_sys::controls::Live, &cells) {
-                    anchored[k].anchor = Some([x, y]);
-                }
-                anchored
-            });
+            interactables = anchors_memo.get_ref(
+                |k: &(crate::ui::Frame, u64, Vec<civ3_sys::controls::Control>, Vec<scene::Interactable>, Vec<u32>)| {
+                    k.1 == fonts.revision() && k.4 == stat_lists && k.2 == controls && k.3 == interactables && k.0 == *frame
+                },
+                || (frame.clone(), fonts.revision(), controls.clone(), interactables.clone(), stat_lists.clone()),
+                || {
+                    let mut anchored = interactables.clone();
+                    ui_screen::content_anchors(frame, &fonts, &controls, &mut anchored, &stat_lists);
+                    // The science advisor's advances: a spot an earlier
+                    // advance's box takes (Currency's icon under Philosophy's
+                    // box) moved onto its own advance.
+                    let cells: Vec<(u64, [i32; 4], (i32, i32))> = anchored.iter()
+                        .map(|t| (t.id, t.rect, t.anchor.map_or((t.rect[0] + t.rect[2] / 2, t.rect[1] + t.rect[3] / 2), |[x, y]| (x, y))))
+                        .collect();
+                    for (k, (x, y)) in civ3_sys::controls::advisors::science_spots(&civ3_sys::controls::Live, &cells) {
+                        anchored[k].anchor = Some([x, y]);
+                    }
+                    anchored
+                },
+            );
             mark(&mut profile, "controls: anchors", &mut t);
         }
         if let Some(f) = ui.as_ref() {
@@ -1668,7 +1752,12 @@ fn publish(
         // part of the interface that draws it (the screen may be the popup
         // split off), under what the game draws over it (a popup over it,
         // e.g. C3X's info box, and that popup's frame).
+        let cover_hole = prefs.active_cover_rect();
+        let cover_rects: Vec<[i32; 4]> = [cover_hole, prefs.discard_cover_rect()].into_iter().flatten().collect();
         let mut prefs_items = Some(crate::prefs::items(&prefs_draws)).filter(|i| !i.is_empty());
+        if let Some(items) = prefs_items.as_mut() {
+            crate::prefs::drop_ready_cover_backing(items, &cover_rects, &compiled);
+        }
         let popup_canvas = modal.filter(|&m| prefs_form.is_none_or(|f| f.form != m)).map(|m| m + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4);
         // (Made again only when their frame, the tabs in it or the colours
         // change: units animating change none of them.)
@@ -1676,9 +1765,24 @@ fn publish(
         let mut with_tabs = |memo: &mut Memo<_, _>, f: &crate::ui::Frame| {
             let at = prefs_form.as_ref().and_then(|form| crate::prefs::tabs_slot(f, form, popup_canvas));
             let extra = at.and_then(|at| prefs_items.take().map(|items| (at, items)));
-            memo.get((f.clone(), extra.clone(), unit_colors), || ui_screen::items_with(f, files.roots(), generated, unit_colors, extra))
+            let hole = extra.as_ref().and(cover_hole);
+            memo.get_ref(
+                |k: &(crate::ui::Frame, Option<(usize, Vec<ui_screen::Item>)>, Option<[i32; 4]>, i32)| {
+                    k.3 == unit_colors && k.2 == hole && k.1 == extra && k.0 == *f
+                },
+                || (f.clone(), extra.clone(), hole, unit_colors),
+                || ui_screen::items_with_cover(f, files.roots(), generated, unit_colors, extra.clone(), hole),
+            )
         };
-        let mut ui_items = frame_ui.as_ref().map(|f| frame_memo.get((f.clone(), None, unit_colors), || ui_screen::items(f, files.roots(), generated, unit_colors))).unwrap_or_default();
+        let mut ui_items = frame_ui.as_ref().map(|f| {
+            frame_memo.get_ref(
+                |k: &(crate::ui::Frame, Option<(usize, Vec<ui_screen::Item>)>, Option<[i32; 4]>, i32)| {
+                    k.3 == unit_colors && k.2.is_none() && k.1.is_none() && k.0 == *f
+                },
+                || (f.clone(), None, None, unit_colors),
+                || ui_screen::items(f, files.roots(), generated, unit_colors),
+            )
+        }).unwrap_or_default();
         // An isolated active screen replaces the menus below it. Keeping
         // an underlying advisor here would cover the world when this
         // screen is placed in a pane of its own.
@@ -1855,13 +1959,13 @@ fn publish(
             }
         }
         if let Some(items) = &order_states {
-            looks_art |= ui_screen::add_present_art(items, &mut screen_art, &mut fonts, &files, &mut absent_art);
+            looks_art |= ui_screen::add_rendered_art(items, &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art);
         }
         for (_, draws) in control_looks.iter().flat_map(|c| &c.states) {
-            looks_art |= ui_screen::add_present_art(&looks_items(draws), &mut screen_art, &mut fonts, &files, &mut absent_art);
+            looks_art |= ui_screen::add_rendered_art(&looks_items(draws), &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art);
         }
         for (_, draws) in prefs_looks.iter().chain(&directplay_looks).flat_map(|c| &c.states) {
-            looks_art |= ui_screen::add_present_art(&crate::prefs::items(draws), &mut screen_art, &mut fonts, &files, &mut absent_art);
+            looks_art |= ui_screen::add_rendered_art(&crate::prefs::items(draws), &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art);
         }
         mark(&mut profile, "ui items: control source lookup", &mut t);
         if looks_art {
@@ -1872,28 +1976,28 @@ fn publish(
             texts.iter().cloned().map(|run| ui_screen::Item::Text(run, [i32::MIN, i32::MIN, i32::MAX, i32::MAX], false)).collect()
         } else { Vec::new() };
         let mandatory = ui_screen::mandatory_items([&ui_items, &menu_items, &popup_items, &screen_items, &corner_items, &plain_text], &notice_items);
-        if ui_screen::add_present_art(mandatory.clone(), &mut screen_art, &mut fonts, &files, &mut absent_art) {
+        if ui_screen::add_rendered_art(mandatory.clone(), &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art) {
             screen_recompile = true;
             wanted_for.push("interface");
         }
         mark(&mut profile, "ui items: visible source lookup", &mut t);
-        if ui_screen::add_present_art(bar_items.iter().chain(queued_items.iter().flatten()).chain(detached_items.iter().flatten()), &mut screen_art, &mut fonts, &files, &mut absent_art) {
+        if ui_screen::add_rendered_art(bar_items.iter().chain(queued_items.iter().flatten()).chain(detached_items.iter().flatten()), &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art) {
             screen_recompile = true;
             wanted_for.push("loading bar, queued reports, kept tile boxes");
         }
-        if ui_screen::add_present_art(&hint.1, &mut screen_art, &mut fonts, &files, &mut absent_art) {
+        if ui_screen::add_rendered_art(&hint.1, &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art) {
             recompile = true;
             wanted_for.push("hint");
         }
-        if ui_screen::add_present_art(&label_items, &mut screen_art, &mut fonts, &files, &mut absent_art) {
+        if ui_screen::add_rendered_art(&label_items, &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art) {
             recompile = true;
             wanted_for.push("city labels");
         }
-        if ui_screen::add_present_art(&target_items, &mut screen_art, &mut fonts, &files, &mut absent_art) {
+        if ui_screen::add_rendered_art(&target_items, &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art) {
             recompile = true;
             wanted_for.push("go-to turns");
         }
-        if ui_screen::add_present_art(&stack_items, &mut screen_art, &mut fonts, &files, &mut absent_art) {
+        if ui_screen::add_rendered_art(&stack_items, &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art) {
             recompile = true;
             wanted_for.push("stack labels");
         }
@@ -1906,6 +2010,7 @@ fn publish(
             if !again.is_empty() {
                 described_screen = described_screen.minus(&again);
                 screen_recompile = true;
+                hold_suppress_retry = true;
                 wanted_for.push("visible art not resident");
             }
         }
@@ -1970,39 +2075,47 @@ fn publish(
             art_wanted.get_or_insert(now);
             reasons.extend(wanted_for.iter().copied());
         }
-        // Interface work is ready before exhaustive unit planning. A single
-        // worker keeps only the latest game request and stops obsolete reads.
-        // Title menus can prewarm too; disabling preload starts no planner.
+        // Interface + scenario phases are planned once per `ArtFolders`; unit
+        // creation/death updates only the unit phase without cancelling or
+        // re-scanning 2,395 interface PCX headers or `PediaIcons.txt`.
         if let Some(planner) = planner.as_mut() {
-            let key = Some((folders.clone(), match shown {
-                Shown::Map(world, _) => Some(crate::preload::game_key(world)),
-                _ => None,
-            }));
-            if preload_for != key {
-                preload_for = key;
+            if preload_folders.as_ref() != Some(&folders) {
+                preload_folders = Some(folders.clone());
                 preload = crate::preload::Preload::none();
-                let (world, view) = match shown {
-                    Shown::Map(world, view) => (crate::preload::planning_world(world), *view),
-                    _ => (Civ3World::default(), Civ3View::default()),
-                };
                 let stop = crate::art::ArtStop {
                     started: folders_changed.load(std::sync::atomic::Ordering::Acquire), now: folders_changed.clone(),
                 };
-                planner.request(world, view, art_list.clone(), compiler.files(&folders), stop, budget);
+                planner.request_folders(art_list.clone(), compiler.files(&folders), stop, budget);
+            }
+            let units_key = Some((folders.clone(), match shown {
+                Shown::Map(world, _) => Some(crate::preload::game_key(world)),
+                _ => None,
+            }));
+            if preload_units != units_key {
+                preload_units = units_key;
+                if let Shown::Map(world, view) = shown {
+                    let stop = crate::art::ArtStop {
+                        started: folders_changed.load(std::sync::atomic::Ordering::Acquire), now: folders_changed.clone(),
+                    };
+                    planner.request_units(crate::preload::planning_world(world), *view, compiler.files(&folders), stop, budget);
+                }
             }
             let [interface, scenario, units] = planner.take();
             let received = interface.is_some() || scenario.is_some() || units.is_some();
-            if let Some(plan) = interface { preload = plan; }
+            if let Some(plan) = interface {
+                if preload.finished() {
+                    preload = plan;
+                } else {
+                    let existing = std::mem::replace(&mut preload, plan);
+                    preload.append(existing);
+                }
+            }
             for phase in [scenario, units].into_iter().flatten() { preload.append(phase); }
             if received {
-                // Reserve once per additional phase. The inbox keeps its
-                // high-water record, including after requests are consumed.
-                let page = 2048 * 2048;
+                let page = crate::presenter::atlas_page_area(&compiled);
                 let used = atlas_used.max(sent_bytes);
                 let ahead = preload.left().min(budget.saturating_sub(used));
-                let room = used.saturating_add(ahead.saturating_mul(5) / 4).min(budget.max(used));
-                let index_pages = u32::try_from(room / page).unwrap_or(u32::MAX).saturating_add(1);
-                presenter.reserve(0, index_pages);
+                presenter.reserve(0, crate::presenter::reserve_index_pages(used, ahead, budget, page));
             }
         }
         // What art asked for now is for: the context of its render errors.
@@ -2020,7 +2133,9 @@ fn publish(
             }
             let wanted = art_wanted.unwrap_or(now);
             let reason = std::mem::take(&mut reasons).into_iter().collect::<Vec<_>>().join(", ");
+            let mut saved_for_whole = None;
             let work = if std::mem::take(&mut whole_wanted) {
+                saved_for_whole = Some((described_units.clone(), described_screen.clone(), described_districts.clone(), fonts.described_snapshot()));
                 described_units = have.clone();
                 described_screen = screen_art.clone();
                 described_districts = district_art.clone();
@@ -2037,13 +2152,31 @@ fn publish(
                         Work::Addition(t) => (t, true),
                     };
                     // A renderer that compiles its own copy starts at once.
+                    let base_generation = append.then(|| presenter.latest_whole());
                     let generation = presenter.prepare_assets(&scene::wire::Assets { context: art_context.clone(), ..compiler.wire(&folders, text, append) });
                     if !append {
                         whole_folders.insert(generation, folders.clone());
+                        if let Some(saved) = saved_for_whole {
+                            whole_fallback = Some((generation, saved));
+                        }
                     }
                     let stop = matches!(work, Work::Whole(_)).then(|| crate::art::ArtStop { started: folders_changed.load(std::sync::atomic::Ordering::Acquire), now: folders_changed.clone() });
-                    if !art_thread.send(crate::art::ArtJob { stop, context: art_context.clone(), ..compiler.job(&folders, work, pixels, generation, Some(token), reason, wanted) }) {
+                    if !art_thread.send(crate::art::ArtJob { stop, context: art_context.clone(), ..compiler.job(&folders, work, pixels, generation, base_generation, Some(token), reason, wanted) }) {
                         whole_folders.remove(&generation);
+                        if !append {
+                            if presenter.recover_failed_whole(generation) {
+                                if let Some((g, (prev_units, prev_screen, prev_districts, prev_fonts))) = whole_fallback.take() {
+                                    if g == generation {
+                                        described_units = prev_units;
+                                        described_screen = prev_screen;
+                                        described_districts = prev_districts;
+                                        fonts.restore_described(prev_fonts);
+                                    }
+                                }
+                            }
+                        } else {
+                            presenter.fail_growth(generation);
+                        }
                         log::error!("the art thread is gone");
                         render_errors::report(render_errors::Kind::ArtHandOver, "the art thread is gone", format_args!("art {generation}"));
                         schedule.done(now, token);
@@ -2084,11 +2217,13 @@ fn publish(
                     }
                 }
                 if let Some(text) = addition(&have, &mut described_units, &screen_art, &mut described_screen, &district_art, &mut described_districts, &mut fonts) {
+                    let base_generation = Some(presenter.latest_whole());
                     let generation = presenter.prepare_assets(&scene::wire::Assets { context: format!("preload ({tier})"), ..compiler.wire(&folders, &text, true) });
-                    let job = compiler.job(&folders, Work::Addition(text), pixels, generation, None, format!("preload ({tier})"), now);
+                    let job = compiler.job(&folders, Work::Addition(text), pixels, generation, base_generation, None, format!("preload ({tier})"), now);
                     if art_thread.send(crate::art::ArtJob { context: job.reason.clone(), ..job }) {
                         preload_dispatched = true;
                     } else {
+                        presenter.fail_growth(generation);
                         log::error!("the art thread is gone");
                         render_errors::report(render_errors::Kind::ArtHandOver, "the art thread is gone", format_args!("art {generation}"));
                     }
@@ -2122,6 +2257,9 @@ fn publish(
             ui_screen::Publication::Complete => {
                 retry_wanted = false;
                 partial_reported = false;
+                if !screen_half_open {
+                    hold_suppress_retry = false;
+                }
                 if let Some(since) = partial_since.take() {
                     log::info!("scene: all visible art arrived {} ms after the screen showed without it", since.elapsed().as_millis());
                 }
@@ -2142,7 +2280,7 @@ fn publish(
         let mut scene = match shown {
             Shown::Map(world, view) => {
                 // (Only what units do changes most of the time.)
-                let mut scene = cells_memo.get((still.clone(), *view, art_generation), || mapper.scene(world, view, (0, 0), 0));
+                let mut scene = cells_memo.get((still.clone(), *view, map_art_generation), || mapper.scene(world, view, (0, 0), 0));
                 // World labels replace mirrored underlays, including city-site
                 // lines. Draw those from the current mouse/selection state.
                 if ui.is_none() || world_labels() {
@@ -2219,15 +2357,24 @@ fn publish(
         let outlines = !scene.zooms.is_empty();
         // (The art, its fonts and the items give the sprites.)
         let art_key = (art_generation, fonts.revision(), outlines);
-        scene.sprites.extend(ui_sprites_memo.get((ui_items.clone(), art_key), || {
-            let mut sprites = ui_screen::sprites(&ui_items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines);
-            for sprite in sprites.iter_mut().filter(|s| s.after_pass != u32::MAX) {
-                sprite.category = viewer_settings::clean_map::CITIES;
-            }
-            sprites
-        }));
+        scene.sprites.extend(ui_sprites_memo.get_ref(
+            |k: &(Vec<ui_screen::Item>, (u64, u64, bool))| k.1 == art_key && k.0 == ui_items,
+            || (ui_items.clone(), art_key),
+            || {
+                let mut sprites = ui_screen::sprites(&ui_items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines);
+                for sprite in sprites.iter_mut().filter(|s| s.after_pass != u32::MAX) {
+                    sprite.category = viewer_settings::clean_map::CITIES;
+                }
+                sprites
+            },
+        ));
+        let has_title_menu = !title_menu.is_empty();
         let mut menu_sprites = title_menu;
-        menu_sprites.extend(ui_screen::sprites(&menu_items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines));
+        menu_sprites.extend(menu_sprites_memo.get_ref(
+            |k: &(Vec<ui_screen::Item>, (u64, u64, bool))| k.1 == art_key && k.0 == menu_items,
+            || (menu_items.clone(), art_key),
+            || ui_screen::sprites(&menu_items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines),
+        ));
         // Each world camera chooses the label layout for its own scale.
         // Preview labels are already part of their separately built scene.
         let label_items = if matches!(shown, Shown::Preview(..)) { WorldItems::default() } else { label_items };
@@ -2289,13 +2436,18 @@ fn publish(
         crate::scene_map::overlay_menus(&mut scene, menu_sprites);
         // The parts of the interface the viewer arranges, in views of their
         // own (the corner's buttons a copy, the popup not in the interface).
-        let [corner_memo, hint_memo, screen_part_memo, popup_part_memo] = &mut part_memos;
-        let part_sprites = |memo: &mut Memo<_, _>, items: &[ui_screen::Item]| {
-            memo.get((items.to_vec(), art_key), || ui_screen::sprites(items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines))
+        let [corner_memo, hint_memo, screen_part_memo, _] = &mut part_memos;
+        let part_sprites = |memo: &mut Memo<(Vec<ui_screen::Item>, (u64, u64, bool)), Vec<scene::FreeSprite>>, items: &[ui_screen::Item]| {
+            memo.get_ref(
+                |k| k.1 == art_key && k.0.as_slice() == items,
+                || (items.to_vec(), art_key),
+                || ui_screen::sprites(items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines),
+            )
         };
-        if let Some(r) = corner {
+        let corner_rev = corner.map(|r| {
             crate::interface_parts::part_view(&mut scene, crate::interface_parts::CORNER_VIEW, r, part_sprites(corner_memo, &corner_items));
-        }
+            corner_memo.rev()
+        });
         // The hint how to let a captured mouse go, in the corner buttons'
         // place: also while a screen hides them, its world beside it (the
         // mouse can be captured there to play on, `crate::modal`).
@@ -2309,20 +2461,31 @@ fn publish(
         if preview_hint {
             crate::interface_parts::part_view(&mut scene, crate::interface_parts::HINT_VIEW, hint.0, part_sprites(hint_memo, &hint.1));
         }
-        if let Some((_, r)) = screen_part {
+        let mut lists_attached = false;
+        let screen_rev = screen_part.map(|(_, r)| {
             crate::interface_parts::part_view(&mut scene, crate::interface_parts::SCREEN_VIEW, r, part_sprites(screen_part_memo, &screen_items));
             // The lists the viewer shows whole (`crate::list_views`), in
             // the screen's part.
             if let Some(lists) = crate::list_views::latest().filter(|l| !l.is_empty()) {
+                lists_attached = true;
                 let key: Vec<usize> = lists.iter().map(|l| std::sync::Arc::as_ptr(&l.draws) as usize).collect();
                 let sprites = list_sprites_memo.get((key, art_key), || {
                     lists.iter().map(|l| ui_screen::sprites(&ui_screen::items(&crate::list_views::frame(l), files.roots(), generated, unit_colors), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)).collect::<Vec<_>>()
                 });
                 crate::list_views::views(&mut scene, &lists, crate::interface_parts::SCREEN_VIEW, &sprites);
             }
-        }
-        for (id, rect, items) in &popup_layers {
-            crate::interface_parts::part_view(&mut scene, *id, *rect, part_sprites(popup_part_memo, items));
+            screen_part_memo.rev()
+        });
+        let mut popup_revs = Vec::with_capacity(popup_layers.len());
+        for (idx, (id, rect, items)) in popup_layers.iter().enumerate() {
+            let sprites = if let Some(memo) = popup_part_memos.get_mut(idx) {
+                let s = part_sprites(memo, items);
+                popup_revs.push(memo.rev());
+                s
+            } else {
+                ui_screen::sprites(items, &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)
+            };
+            crate::interface_parts::part_view(&mut scene, *id, *rect, sprites);
         }
         // The tile boxes the viewer keeps (`crate::detached`), over the map
         // only: a screen opening over it closes them.
@@ -2409,7 +2572,7 @@ fn publish(
                 let screen_class = screen_open.and_then(|(i, _)| ui.as_ref()?.forms.get(i).map(|f| f.0));
                 let modal_popup = modal.and_then(|m| {
                     let class = inproc::Ptr32::<u32>::new(m).read().ok()?;
-                    Some((class, (class == crate::async_popups::POPUP_VTABLE).then(|| crate::async_popups::popup_text_key(m)).flatten()))
+                    Some((class, crate::async_popups::is_popup_vtable(class).then(|| crate::async_popups::popup_text_key(m)).flatten()))
                 });
                 crate::interface_parts::releases_pointer(game.build, screen_class, modal_popup.as_ref().map(|(c, k)| (*c, k.as_deref())))
             },
@@ -2446,12 +2609,48 @@ fn publish(
         ].into_iter().chain(popup_layers.iter().map(|(id, _, _)| (*id, None))).collect::<Vec<_>>();
         scene.looks = crate::looks::scene_looks(&scene, &control_looks, &looks_views, |d, part| Some(ui_screen::sprites(&looks_items(&crate::looks::in_part(d, part)), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)));
         // Our preferences tabs', missing-DirectPlay dialog's, and title menu's controls.
-        let prefs_looks: Vec<crate::looks::ControlLooks<Vec<menu::panel::Draw>>> = prefs_looks
-            .into_iter()
-            .chain(directplay_looks)
-            .map(|l| crate::looks::ControlLooks { id: l.id, select: l.select, shown: l.shown, draws: l.draws, states: l.states })
-            .collect();
-        scene.looks.extend(crate::looks::scene_looks(&scene, &prefs_looks, &looks_views, |d, _| Some(ui_screen::sprites(&crate::prefs::items(d), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines))));
+        if !prefs_looks.is_empty() || !directplay_looks.is_empty() {
+            let can_memo_prefs_looks = directplay_looks.is_empty()
+                && !has_title_menu
+                && texts.is_empty()
+                && popup_layers.len() <= popup_part_memos.len()
+                && !lists_attached;
+            if can_memo_prefs_looks {
+                let overlay_revs = (ui_sprites_memo.rev(), menu_sprites_memo.rev(), corner_rev, screen_rev, popup_revs);
+                let cached = prefs_scene_looks_memo.get_ref(
+                    |k: &(Arc<Vec<menu::panel::ControlLooks>>, (u64, u64, bool), Vec<(u32, Option<[i32; 4]>)>, (u64, u64, Option<u64>, Option<u64>, Vec<u64>))| {
+                        Arc::ptr_eq(&k.0, &prefs_looks) && k.1 == art_key && k.2 == looks_views && k.3 == overlay_revs
+                    },
+                    || (Arc::clone(&prefs_looks), art_key, looks_views.clone(), overlay_revs.clone()),
+                    || {
+                        let converted: Vec<crate::looks::ControlLooks<Vec<menu::panel::Draw>>> = prefs_looks
+                            .iter()
+                            .map(|l| crate::looks::ControlLooks {
+                                id: l.id,
+                                select: l.select,
+                                shown: l.shown,
+                                draws: l.draws.clone(),
+                                states: l.states.clone(),
+                            })
+                            .collect();
+                        crate::looks::scene_looks(&scene, &converted, &looks_views, |d, _| {
+                            Some(ui_screen::sprites(&crate::prefs::items(d), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines))
+                        })
+                    },
+                );
+                scene.looks.extend(cached);
+            } else {
+                let converted: Vec<crate::looks::ControlLooks<Vec<menu::panel::Draw>>> = prefs_looks
+                    .iter()
+                    .cloned()
+                    .chain(directplay_looks)
+                    .map(|l| crate::looks::ControlLooks { id: l.id, select: l.select, shown: l.shown, draws: l.draws, states: l.states })
+                    .collect();
+                scene.looks.extend(crate::looks::scene_looks(&scene, &converted, &looks_views, |d, _| {
+                    Some(ui_screen::sprites(&crate::prefs::items(d), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines))
+                }));
+            }
+        }
         if let (Some((ms, m)), Shown::Title(state)) = (own_title, shown) {
             let title_looks: Vec<crate::looks::ControlLooks<Vec<scene::FreeSprite>>> = ms
                 .looks(m, state, input.viewport, u32::MAX)
@@ -2490,8 +2689,9 @@ fn publish(
             continue;
         }
         // Never an interface with art not made yet: the last complete one
-        // meanwhile, for a moment (`crate::interface_hold`).
-        if interface_hold.apply(&mut scene, art_complete && !screen_half_open, art_pending || screen_half_open, std::time::Instant::now()) {
+        // meanwhile, for a moment (`crate::interface_hold`), without flipping
+        // back across `art_retry` pulses.
+        if interface_hold.apply(&mut scene, art_complete && !screen_half_open, (art_pending && !hold_suppress_retry) || screen_half_open, std::time::Instant::now()) {
             log::debug!("scene: the last complete interface kept while the new one's art is made");
         }
         // Held back while the renderer is busy: publish again next time.
@@ -2534,9 +2734,9 @@ fn publish(
         last = published.then_some(state);
         // (Held back: again soon, the renderer is about to take the last.)
         wait = if published { POLL } else { BUSY_RETRY };
-        // (The world held back for the menu, or preload chunks continuing
-        // without sleeping POLL between consecutive chunks: next, at once.)
-        if preview_deferred || preload_dispatched || (preload_allowed && !preload.finished() && !pending_growths.is_empty()) {
+        // (The world held back for the menu, or a preload chunk just dispatched:
+        // next, at once; waiting on `pending_growths` wakes via `presenter::WAKE`.)
+        if preview_deferred || preload_dispatched {
             wait = Duration::ZERO;
         }
     }
@@ -2636,11 +2836,12 @@ fn looks_log() -> bool {
 /// same (made again otherwise).
 struct Memo<K, V> {
     last: Option<(K, V)>,
+    rev: u64,
 }
 
 impl<K, V> Default for Memo<K, V> {
     fn default() -> Self {
-        Self { last: None }
+        Self { last: None, rev: 0 }
     }
 }
 
@@ -2650,10 +2851,29 @@ impl<K: PartialEq, V: Clone> Memo<K, V> {
             Some((k, v)) if *k == key => v.clone(),
             _ => {
                 let v = make();
+                self.rev = self.rev.wrapping_add(1);
                 self.last = Some((key, v.clone()));
                 v
             }
         }
+    }
+}
+
+impl<K, V: Clone> Memo<K, V> {
+    fn get_ref(&mut self, eq: impl FnOnce(&K) -> bool, to_key: impl FnOnce() -> K, make: impl FnOnce() -> V) -> V {
+        match &self.last {
+            Some((k, v)) if eq(k) => v.clone(),
+            _ => {
+                let v = make();
+                self.rev = self.rev.wrapping_add(1);
+                self.last = Some((to_key(), v.clone()));
+                v
+            }
+        }
+    }
+
+    fn rev(&self) -> u64 {
+        self.rev
     }
 }
 

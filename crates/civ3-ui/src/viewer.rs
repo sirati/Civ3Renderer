@@ -12,18 +12,18 @@ pub const ORACLE: tile_render::reference::Oracle<'static> = tile_render::referen
     effect: Some(&glass::ORACLE), painter: Some(&marker::PAINTER),
 };
 
-/// Initial `(rgba_pages, index_pages)` reserved on startup so early atlas
-/// growths do not trigger repeated `PageArray` resizes.
-pub const INITIAL_ATLAS_RESERVE: (u32, u32) = (4, 16);
+/// Initial `(rgba_pages, index_pages)` reserved on startup (`2 * 16 MiB + 12 * 4 MiB = 80 MiB`)
+/// so early atlas growths do not trigger repeated `PageArray` resizes without
+/// over-allocating hundreds of MiB of VRAM at launch.
+pub const INITIAL_ATLAS_RESERVE: (u32, u32) = (2, 12);
 
 /// Startup GPU transfer batch budget in bytes (48 MiB) so initial art uploads
 /// complete in a single submission on hardware GPUs.
 pub const STARTUP_TRANSFER_BUDGET: u64 = 48 << 20;
 
-/// Incremental growth GPU transfer batch budget in bytes (36 MiB) so preload
-/// chunks upload in one submission per chunk on hardware GPUs while software
-/// renderers stay capped at 4 MiB.
-pub const GROWTH_TRANSFER_BUDGET: u64 = 36 << 20;
+/// Incremental growth GPU transfer batch budget in bytes (4 MiB) so interactive
+/// background preload and runtime growths upload smoothly without frame hitches.
+pub const GROWTH_TRANSFER_BUDGET: u64 = 4 << 20;
 
 /// Defaults for a viewer hosted by this application, including its effect.
 pub fn config() -> tile_viewer::ViewerConfig {
@@ -149,17 +149,46 @@ fn non_empty_os(val: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
     val.filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
 }
 
-fn cache_root_from(
+/// Converts a Wine `Z:\...` or `\??\Z:\...` path into a Unix `/...` path when
+/// running on non-Windows hosts, and strips `\??\` on Windows (Wine guest).
+fn host_path_from_wine(raw: std::ffi::OsString, is_windows: bool) -> Option<std::path::PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let s = raw.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\??\").or_else(|| s.strip_prefix(r"\\?\")).unwrap_or(&s);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !is_windows {
+        if let Some(rest) = trimmed.strip_prefix("Z:").or_else(|| trimmed.strip_prefix("z:")) {
+            let unix = rest.replace('\\', "/");
+            if unix.starts_with('/') {
+                return Some(std::path::PathBuf::from(unix));
+            }
+        }
+    }
+    Some(std::path::PathBuf::from(trimmed))
+}
+
+fn cache_root_with_wine(
     civ3r_cache_dir: Option<std::ffi::OsString>,
     xdg_cache_home: Option<std::ffi::OsString>,
+    wine_home: Option<std::ffi::OsString>,
     local_appdata: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
+    is_windows: bool,
 ) -> Option<std::path::PathBuf> {
-    if let Some(dir) = non_empty_os(civ3r_cache_dir) {
+    if let Some(dir) = civ3r_cache_dir.and_then(|v| host_path_from_wine(v, is_windows)) {
         return Some(dir);
     }
-    if let Some(xdg) = non_empty_os(xdg_cache_home) {
+    if let Some(xdg) = xdg_cache_home.and_then(|v| host_path_from_wine(v, is_windows)) {
         return Some(xdg.join("civ3r"));
+    }
+    // Under Wine, `WINEHOMEDIR` points to the Unix host home (`\??\Z:\Users\...`),
+    // allowing the 32-bit Wine bridge and native viewer to share one atlas-cache.
+    if let Some(wh) = wine_home.and_then(|v| host_path_from_wine(v, is_windows)) {
+        return Some(wh.join(".cache").join("civ3r"));
     }
     if let Some(local) = non_empty_os(local_appdata) {
         return Some(local.join("civ3r"));
@@ -167,12 +196,24 @@ fn cache_root_from(
     non_empty_os(home).map(|h| h.join(".cache").join("civ3r"))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn cache_root_from(
+    civ3r_cache_dir: Option<std::ffi::OsString>,
+    xdg_cache_home: Option<std::ffi::OsString>,
+    local_appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    cache_root_with_wine(civ3r_cache_dir, xdg_cache_home, None, local_appdata, home, cfg!(windows))
+}
+
 fn cache_root() -> Option<std::path::PathBuf> {
-    cache_root_from(
+    cache_root_with_wine(
         std::env::var_os("CIV3R_CACHE_DIR"),
         std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("WINEHOMEDIR"),
         std::env::var_os("LOCALAPPDATA"),
         std::env::var_os("HOME"),
+        cfg!(windows),
     )
 }
 
@@ -315,6 +356,53 @@ impl Sha256 {
     }
 }
 
+/// Normalizes Wine (`Z:\...`, `\\?\Z:\...`, `\??\Z:\...`, `$WINEPREFIX/dosdevices/c:/...`)
+/// and Unix (`/...`) root paths into one canonical lowercase slash-separated key so
+/// the 32-bit Wine bridge and native viewer produce identical `.rdcache` / `.rdgrow` keys.
+pub fn normalize_cache_root(root: &std::path::Path) -> String {
+    let raw = root.to_string_lossy();
+    let mut s = raw.replace('\\', "/");
+    for prefix in ["//?/", "/??/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_owned();
+            break;
+        }
+    }
+    // Collapse Wine `.../dosdevices/<drive>:/...` to `<drive>:/...`.
+    let lower_probe = s.to_ascii_lowercase();
+    if let Some(idx) = lower_probe.find("/dosdevices/") {
+        let after = &s[idx + "/dosdevices/".len()..];
+        let bytes = after.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+            s = after.to_owned();
+        }
+    }
+    // Strip Wine's Z: root mapping (`Z:/Users/...` -> `/Users/...`).
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3 && (bytes[0] == b'Z' || bytes[0] == b'z') && bytes[1] == b':' && bytes[2] == b'/' {
+        s = s[2..].to_owned();
+    }
+    // Collapse repeated slashes and trim trailing slash (keeping root `/`).
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(c);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
 /// Computes a deterministic SHA-256 hex cache key over the `render_desc::cache`
 /// format tag, `max_page`, full description text, search `roots`, and
 /// `(path, len, mtime)` metadata of every resolved file in `extra_files`.
@@ -330,7 +418,7 @@ pub fn atlas_cache_key(
     h.update_len_prefixed(description.as_bytes());
     h.update(&(roots.len() as u64).to_le_bytes());
     for root in roots {
-        h.update_len_prefixed(root.to_string_lossy().as_bytes());
+        h.update_len_prefixed(normalize_cache_root(root).as_bytes());
     }
     h.update(&(extra_files.len() as u64).to_le_bytes());
     for file in extra_files {
@@ -378,7 +466,7 @@ pub fn atlas_base_cache_key(
     h.update_len_prefixed(description.as_bytes());
     h.update(&(roots.len() as u64).to_le_bytes());
     for root in roots {
-        h.update_len_prefixed(root.to_string_lossy().as_bytes());
+        h.update_len_prefixed(normalize_cache_root(root).as_bytes());
     }
     h.finish_hex()
 }
@@ -399,7 +487,7 @@ pub fn growth_cache_key(
     h.update_len_prefixed(addition.as_bytes());
     h.update(&(roots.len() as u64).to_le_bytes());
     for root in roots {
-        h.update_len_prefixed(root.to_string_lossy().as_bytes());
+        h.update_len_prefixed(normalize_cache_root(root).as_bytes());
     }
     h.finish_hex()
 }
@@ -459,8 +547,29 @@ pub fn collect_file_stamps(paths: &[std::path::PathBuf]) -> Vec<render_desc::cac
     out
 }
 
+fn stamp_path_for_host(raw: &str, is_windows: bool) -> std::borrow::Cow<'_, str> {
+    if is_windows {
+        if raw.starts_with('/') {
+            return std::borrow::Cow::Owned(format!("Z:{}", raw.replace('/', "\\")));
+        }
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let trimmed = raw
+        .strip_prefix(r"\??\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(raw);
+    if let Some(rest) = trimmed.strip_prefix("Z:").or_else(|| trimmed.strip_prefix("z:")) {
+        let unix = rest.replace('\\', "/");
+        if unix.starts_with('/') {
+            return std::borrow::Cow::Owned(unix);
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 fn stamp_matches(s: &render_desc::cache::FileStamp) -> bool {
-    match std::fs::metadata(&s.path) {
+    let path = stamp_path_for_host(&s.path, cfg!(windows));
+    match std::fs::metadata(path.as_ref()) {
         Ok(meta) => {
             if !s.exists || meta.len() != s.len {
                 return false;
@@ -706,6 +815,58 @@ mod tests {
         assert_eq!(cfg.initial_atlas_reserve, super::INITIAL_ATLAS_RESERVE);
         assert_eq!(cfg.startup_transfer_budget, super::STARTUP_TRANSFER_BUDGET);
         assert_eq!(cfg.growth_transfer_budget, super::GROWTH_TRANSFER_BUDGET);
+        assert_eq!(super::INITIAL_ATLAS_RESERVE, (2, 12));
+        assert_eq!(super::STARTUP_TRANSFER_BUDGET, 48 * 1024 * 1024);
+        assert_eq!(super::GROWTH_TRANSFER_BUDGET, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn normalize_cache_root_and_wine_home_align_wine_and_unix_cache_keys() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+        let unix_roots = vec![
+            PathBuf::from("/Users/alice/Games/Civ3/Conquests"),
+            PathBuf::from("/Users/alice/Games/Civ3"),
+        ];
+        let wine_roots = vec![
+            PathBuf::from(r"Z:\Users\alice\Games\Civ3\Conquests"),
+            PathBuf::from(r"\??\Z:\Users\alice\Games\Civ3"),
+        ];
+        let dosdev_roots = vec![
+            PathBuf::from("/Users/alice/.wine/dosdevices/z:/Users/alice/Games/Civ3/Conquests/"),
+            PathBuf::from("/Users/alice/.wine/dosdevices/z:/Users/alice/Games/Civ3"),
+        ];
+        assert_eq!(
+            super::atlas_base_cache_key("desc", &unix_roots, 2048),
+            super::atlas_base_cache_key("desc", &wine_roots, 2048),
+        );
+        assert_eq!(
+            super::atlas_base_cache_key("desc", &unix_roots, 2048),
+            super::atlas_base_cache_key("desc", &dosdev_roots, 2048),
+        );
+        assert_eq!(
+            super::growth_cache_key(42, "add", &unix_roots, 2048),
+            super::growth_cache_key(42, "add", &wine_roots, 2048),
+        );
+        // WINEHOMEDIR takes precedence over Wine's LOCALAPPDATA so bridge and native share one cache directory.
+        let wine_cache_win = super::cache_root_with_wine(
+            None,
+            None,
+            Some(OsString::from(r"\??\Z:\home\alice")),
+            Some(OsString::from(r"C:\users\alice\AppData\Local")),
+            None,
+            true,
+        );
+        assert_eq!(wine_cache_win, Some(PathBuf::from(r"Z:\home\alice").join(".cache").join("civ3r")));
+        let wine_cache_unix = super::cache_root_with_wine(
+            None,
+            None,
+            Some(OsString::from(r"\??\Z:\home\alice")),
+            Some(OsString::from(r"C:\users\alice\AppData\Local")),
+            None,
+            false,
+        );
+        assert_eq!(wine_cache_unix, Some(PathBuf::from("/home/alice/.cache/civ3r")));
     }
 
     #[test]

@@ -92,7 +92,7 @@ pub const REALLY_QUIT: &str = "REALLYQUIT";
 pub fn releases_pointer(build: civ3_sys::Build, screen: Option<u32>, modal: Option<(u32, Option<&str>)>) -> bool {
     let menu = civ3_sys::ui_hooks::screen_forms(build).iter().find(|s| s.1 == "Menu").map(|s| s.0);
     let game_menu = screen.is_some_and(|class| Some(class) == menu);
-    let really_quit = modal.is_some_and(|(class, key)| class == crate::async_popups::POPUP_VTABLE && key == Some(REALLY_QUIT));
+    let really_quit = modal.is_some_and(|(class, key)| crate::async_popups::is_popup_vtable(class) && key == Some(REALLY_QUIT));
     game_menu || really_quit
 }
 
@@ -316,7 +316,7 @@ mod tests {
             draws: vec![
                 fill(0, 0, 1920, 1080),
                 image("Art/Diplomacy/talk_offer.pcx", 297, 50, 438, 517),
-                ScreenDraw::Flc { path: "Art/Flics/leader.flc".into(), chunk: 1, x: 411, y: 59, clip: [411, 59, 611, 299], plain: true },
+                ScreenDraw::Flc { path: "Art/Flics/leader.flc".into(), chunk: 1, x: 411, y: 59, clip: [411, 59, 611, 299], size: None, plain: true },
                 image("Art/SmallHeads/popupForeign.pcx", 907, 0, 91, 109),
                 image("Art/Advisors/diplowinbox.pcx", 807, 99, 206, 102),
             ],
