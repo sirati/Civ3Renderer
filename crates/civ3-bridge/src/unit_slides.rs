@@ -96,14 +96,44 @@ const TOLD: usize = 64;
 impl Slide {
     /// How this slide shows its unit at `now`, the unit standing on
     /// `tile`; `None` once it no longer decides that.
-    pub fn shown(&self, now: Instant, tile: (i32, i32)) -> Option<Shown> {
+    ///
+    /// When `push_active` is true (GPU `tile_motion_cs` receives `Update::Walk`
+    /// directly), the slide stays `Shown::Sliding` continuously without
+    /// churning through `Shown::Held(end)` at `8/9 * ms` before `Unit::move`
+    /// commits `(u.x, u.y)` — the GPU kernel already clamps at `end`.
+    /// `Shown::Held` is retained only as a fallback when push is unavailable.
+    pub fn shown_with_push(&self, now: Instant, tile: (i32, i32), push_active: bool) -> Option<Shown> {
         let elapsed = now.saturating_duration_since(self.started);
         let length = Duration::from_millis(self.ms.into());
-        let end = (self.from_pixel.0 + self.way.0, self.from_pixel.1 + self.way.1);
-        if tile == self.from_tile && elapsed >= length.mul_f64(8.0 / 9.0) && elapsed < length + HOLD {
-            return Some(Shown::Held(end));
+        if tile == self.from_tile {
+            if push_active {
+                return (elapsed < length + HOLD).then_some(Shown::Sliding { serial: self.serial, from: self.from_pixel });
+            }
+            let end = (self.from_pixel.0 + self.way.0, self.from_pixel.1 + self.way.1);
+            if elapsed >= length.mul_f64(8.0 / 9.0) && elapsed < length + HOLD {
+                return Some(Shown::Held(end));
+            }
         }
         (elapsed < length + AFTER).then_some(Shown::Sliding { serial: self.serial, from: self.from_pixel })
+    }
+
+    /// How this slide shows its unit at `now` with GPU walk push active.
+    pub fn shown(&self, now: Instant, tile: (i32, i32)) -> Option<Shown> {
+        self.shown_with_push(now, tile, true)
+    }
+
+    /// Whether this slide is still active (either on its start tile within
+    /// `HOLD` or after moving within `AFTER`) at `now`, plus whether the
+    /// legacy non-push fallback is currently in `Held`.
+    fn active_state(&self, now: Instant, push_active: bool) -> Option<bool> {
+        let elapsed = now.saturating_duration_since(self.started);
+        let length = Duration::from_millis(self.ms.into());
+        let limit = length + HOLD.max(AFTER);
+        if elapsed >= limit {
+            return None;
+        }
+        let held = !push_active && elapsed >= length.mul_f64(8.0 / 9.0) && elapsed < length + HOLD;
+        Some(held)
     }
 }
 
@@ -132,15 +162,40 @@ impl Slides {
         self.0.iter().any(|s| now.saturating_duration_since(s.started) < Duration::from_millis(u64::from(s.ms)) + AFTER)
     }
 
+    /// Event-driven publisher state key for active slides at `now`: stays
+    /// constant throughout an active GPU-pushed slide (avoiding forced 33 ms
+    /// scene rebuilds), changing only when slides start/end or expire (or
+    /// enter legacy `Held` when `push_active` is false).
+    pub fn state_key(&self, revision: u64, now: Instant, push_active: bool) -> (u64, Vec<(u64, bool)>) {
+        let mut active = Vec::new();
+        for s in &self.0 {
+            if let Some(held) = s.active_state(now, push_active) {
+                active.push((s.serial, held));
+            }
+        }
+        (revision, active)
+    }
+
     /// How the slides show their units at `now`, given each unit's (id,
     /// tile): by unit id.
     pub fn shown(&self, now: Instant, units: impl IntoIterator<Item = (i32, (i32, i32))>) -> std::collections::HashMap<i32, Shown> {
+        self.shown_with_push(now, units, true)
+    }
+
+    /// Like [`Slides::shown`], parameterized by whether immediate walk push is
+    /// active (`false` retains legacy `Shown::Held` fallback).
+    pub fn shown_with_push(
+        &self,
+        now: Instant,
+        units: impl IntoIterator<Item = (i32, (i32, i32))>,
+        push_active: bool,
+    ) -> std::collections::HashMap<i32, Shown> {
         if self.0.is_empty() {
             return Default::default();
         }
         units.into_iter().filter_map(|(id, tile)| {
             let slide = self.0.iter().rev().find(|s| s.unit == id)?;
-            Some((id, slide.shown(now, tile)?))
+            Some((id, slide.shown_with_push(now, tile, push_active)?))
         }).collect()
     }
 
@@ -172,6 +227,7 @@ pub fn clock_ms(at: Instant) -> u64 {
 /// The game's slides: the game thread alone records them (`record`), the
 /// publisher reads the latest copy.
 static SLIDES: handoff::Latest<Slides> = handoff::Latest::new();
+static SLIDES_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg_attr(not(windows), allow(dead_code))]
 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -188,23 +244,30 @@ fn slides() -> std::sync::Arc<Slides> {
 }
 
 /// Changes the slides (the game's thread, the only writer: the read and
-/// the publish do not race) and hands the unit's walk as it is now to the
-/// viewer at once (`crate::presenter::push`).
+/// the publish do not race) and enqueues the unit's walk onto the lock-free
+/// push mailbox (`crate::presenter::enqueue_push`) so the game thread never
+/// runs `encode_updates` or blocks on `CALL_PUSH`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn change(unit: i32, f: impl FnOnce(&mut Slides)) {
     let mut slides = SLIDES.load().map(|s| (*s).clone()).unwrap_or_default();
     f(&mut slides);
     let walk = slides.walk(unit);
     SLIDES.publish(slides);
+    SLIDES_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
     if let Some(walk) = walk {
-        crate::presenter::push(vec![scene::Update::Walk(walk)]);
+        crate::presenter::enqueue_push(scene::Update::Walk(walk));
     }
 }
 
-/// Whether a slide still has its unit drawn to be moved at `now`: the
-/// publisher then goes on publishing, though the game's state may look
-/// unchanged to it (a unit beyond the game's camera is read at the
-/// animator's frames, which the slide no longer draws).
+/// Event-driven slide state key for `live.rs`'s `unchanged` check: avoids
+/// forced 33 ms scene rebuilds during active GPU-interpolated slides while
+/// still waking on slide start, `ends()`, and post-slide expiry.
+pub fn state_key(now: Instant) -> (u64, Vec<(u64, bool)>) {
+    let rev = SLIDES_REVISION.load(std::sync::atomic::Ordering::Acquire);
+    slides().state_key(rev, now, crate::presenter::push_available())
+}
+
+/// Whether a slide still has its unit drawn to be moved at `now`.
 pub fn busy(now: Instant) -> bool {
     slides().busy(now)
 }
@@ -212,7 +275,7 @@ pub fn busy(now: Instant) -> bool {
 /// How the game's slides show their units at `now`, given each unit's
 /// (id, tile): by unit id.
 pub fn shown(now: Instant, units: impl IntoIterator<Item = (i32, (i32, i32))>) -> std::collections::HashMap<i32, Shown> {
-    slides().shown(now, units)
+    slides().shown_with_push(now, units, crate::presenter::push_available())
 }
 
 #[cfg(windows)]
@@ -369,12 +432,58 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_slide_holds_its_unit_at_the_next_tile_until_the_game_moves_it() {
+    fn gpu_pushed_slide_never_churns_through_held_before_unit_move() {
         let t0 = Instant::now();
         let s = slide(t0);
-        assert_eq!(s.shown(t0 + Duration::from_millis(89), (10, 20)), Some(Shown::Held((768, 704))));
-        assert_eq!(s.shown(t0 + Duration::from_millis(599), (10, 20)), Some(Shown::Held((768, 704))));
-        assert_eq!(s.shown(t0 + Duration::from_millis(600), (10, 20)), None, "a move that never followed lets go");
+        // With push active, staying on `from_tile` past 8/9 of `ms` remains
+        // `Sliding` (GPU `tile_motion_cs` clamps smoothly at `end`), never
+        // churning `Sliding -> Held(end) -> Sliding`.
+        for ms in [0, 25, 88, 89, 100, 300, 599] {
+            assert_eq!(s.shown_with_push(t0 + Duration::from_millis(ms), (10, 20), true), Some(SLIDING), "{ms} ms in");
+        }
+        assert_eq!(s.shown_with_push(t0 + Duration::from_millis(600), (10, 20), true), None, "a move that never followed lets go");
+        // Without push (legacy fallback), Held still engages at 8/9 * ms.
+        assert_eq!(s.shown_with_push(t0 + Duration::from_millis(89), (10, 20), false), Some(Shown::Held((768, 704))));
+        assert_eq!(s.shown_with_push(t0 + Duration::from_millis(599), (10, 20), false), Some(Shown::Held((768, 704))));
+        assert_eq!(s.shown_with_push(t0 + Duration::from_millis(600), (10, 20), false), None, "a move that never followed lets go");
+    }
+
+    #[test]
+    fn slide_state_key_is_constant_mid_slide_and_changes_only_on_events_or_expiry() {
+        let t0 = Instant::now();
+        let mut slides = Slides::default();
+        let before = slides.state_key(0, t0, true);
+        slides.record(slide(t0));
+        let start = slides.state_key(1, t0, true);
+        assert_ne!(start, before, "starting a slide changes the publisher key once");
+        for ms in [10, 33, 66, 89, 100, 250, 499, 599] {
+            assert_eq!(slides.state_key(1, t0 + Duration::from_millis(ms), true), start, "no churn at {ms} ms");
+        }
+        let expired = slides.state_key(1, t0 + Duration::from_millis(600), true);
+        assert_ne!(expired, start, "expiry changes the publisher key once for cleanup");
+        assert!(expired.1.is_empty());
+    }
+
+    #[test]
+    fn change_enqueues_walks_into_lock_free_mailbox_without_blocking_game_thread() {
+        // Clear any leftover items from parallel tests.
+        let _ = crate::presenter::drain_pending_pushes();
+        let t0 = Instant::now();
+        change(77, |s| s.record(Slide { unit: 77, serial: 101, started: t0, planned: 2, ..slide(t0) }));
+        change(88, |s| s.record(Slide { unit: 88, serial: 102, started: t0 + Duration::from_millis(10), planned: 0, ..slide(t0) }));
+        change(77, |s| s.ends(77));
+        let drained = crate::presenter::drain_pending_pushes();
+        let walks: Vec<&scene::Walk> = drained.iter().filter_map(|u| match u {
+            scene::Update::Walk(w) if w.key == 77 || w.key == 88 => Some(w),
+            _ => None,
+        }).collect();
+        // Multiple updates for unit 77 coalesce to its latest walk (planned = 0),
+        // while distinct unit 88 stays intact.
+        assert_eq!(walks.len(), 2);
+        assert_eq!(walks[0].key, 77);
+        assert_eq!(walks[0].planned, 0);
+        assert_eq!(walks[1].key, 88);
+        assert_eq!(walks[1].serial, 102);
     }
 
     #[test]

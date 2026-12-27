@@ -752,6 +752,10 @@ fn publish(
     let mut last: Option<(Shown, Vec<text::TextRun>, Option<crate::ui::Frame>, Vec<scene::Interactable>, (scene::Cursor, Option<(i32, i32)>), Option<Arc<ui_trace::NativeUi>>)> = None;
     let mut last_camera_focus = None;
     let mut last_camera_arrival = None;
+    let mut last_queued: (Vec<u64>, u32) = (Vec::new(), 0);
+    let mut last_detached: Vec<u64> = Vec::new();
+    let mut last_detached_pending = false;
+    let mut last_slide_key: Option<(u64, Vec<(u64, bool)>)> = None;
     // The viewer is the only window the player sees: the game's own is
     // hidden (`CIV3R_GAME_WINDOW=show` keeps it shown, e.g. for looking at
     // it next to the viewer).
@@ -1727,9 +1731,24 @@ fn publish(
         // Publish it even while combat waits for the viewer to expose its tile.
         let camera_focus = matches!(state.0, Shown::Map(..)).then(|| crate::native_camera::focus(game)).flatten();
         let camera_arrival = civ3_sys::native_camera::arrival(game).filter(|a| camera_focus.is_some_and(|f| f.serial == a.serial)).map(|a| scene::CameraArrival { serial: a.serial, bounds: a.bounds });
-        // (A unit sliding to the next tile moves on in every round.)
-        let unchanged = last.as_ref() == Some(&state) && last_notices == notice_state && last_camera_focus == camera_focus && last_camera_arrival == camera_arrival && !deferred
-            && !crate::unit_slides::busy(std::time::Instant::now());
+        // Read queued report popups and detached tile boxes ahead of `unchanged`
+        // so dismissing or pushing either publishes immediately on an idle map.
+        let (queued, queued_more) = crate::async_popups::shown();
+        let kept_now = crate::detached::kept();
+        let (queued_key, detached_key) = crate::async_popups::queue_state_key(&queued, queued_more, &kept_now);
+        // Event-driven slide key: GPU `tile_motion_cs` interpolates active
+        // walks smoothly without forced 33 ms scene rebuilds; republish only on
+        // slide start, `ends()`, or post-slide expiry.
+        let slide_key = crate::unit_slides::state_key(std::time::Instant::now());
+        let unchanged = last.as_ref() == Some(&state)
+            && last_notices == notice_state
+            && last_camera_focus == camera_focus
+            && last_camera_arrival == camera_arrival
+            && last_queued == queued_key
+            && last_detached == detached_key
+            && !last_detached_pending
+            && last_slide_key.as_ref() == Some(&slide_key)
+            && !deferred;
         // (A new frame of the game's menu: see `preview_deferred`.)
         let menu_changed = last.as_ref().is_none_or(|l| l.2 != state.2);
         last_notices = notice_state.clone();
@@ -1777,16 +1796,26 @@ fn publish(
         // (A kept tile box's canvas stays out until the game's modal form
         // is another: `crate::detached::seen_modal`.)
         crate::detached::seen_modal(modal.map(|m| m + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4));
+        crate::async_popups::seen_modal(modal);
+        let hide_modal_form = |form: u32| {
+            let c = form + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4;
+            c == crate::detached::hidden_canvas()
+                || c == crate::async_popups::hidden_canvas()
+                || crate::async_popups::should_hide_modal(&game, form)
+        };
         let popup_and_canvas = match (ui, modal) {
             (Some(f), m) if matches!(shown, Shown::Map(..)) || screen_open.is_some() => {
-                let modal_popup = m.map(|m| m + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4).filter(|&c| c != crate::detached::hidden_canvas() && c != crate::async_popups::hidden_canvas()).and_then(|c| crate::interface_parts::popup(f, c, screen_open.map(|s| s.0), screen_size).map(|p| (p, c)));
+                let modal_popup = m
+                    .filter(|&form| !hide_modal_form(form))
+                    .map(|m| m + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4)
+                    .and_then(|c| crate::interface_parts::popup(f, c, screen_open.map(|s| s.0), screen_size).map(|p| (p, c)));
                 modal_popup.or_else(|| context_menu.and_then(|c| crate::interface_parts::popup(f, c, screen_open.map(|s| s.0), screen_size).map(|p| (p, c))))
             }
             // Between games: a popup over the title or a setup screen (those
             // screens are modal forms themselves: not popups).
             (Some(f), Some(m)) if matches!(shown, Shown::Title(_)) => {
                 let c = m + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4;
-                (c != crate::async_popups::hidden_canvas()).then(|| crate::interface_parts::menu_popup(f, c, screen_size).map(|p| (p, c))).flatten()
+                (!hide_modal_form(m)).then(|| crate::interface_parts::menu_popup(f, c, screen_size).map(|p| (p, c))).flatten()
             }
             _ => None,
         };
@@ -1834,15 +1863,33 @@ fn publish(
                 .and_then(|t| crate::interface_parts::click_popup(game.build, t.0, || None))
                 .is_some()
         });
+        let mut hidden_canvases: Vec<u32> = Vec::new();
+        for c in [crate::detached::hidden_canvas(), crate::async_popups::hidden_canvas()] {
+            if c != 0 && !hidden_canvases.contains(&c) {
+                hidden_canvases.push(c);
+            }
+        }
+        for form in native_ui.as_ref().into_iter().flat_map(|n| n.modal_stack).chain(modal) {
+            if form != 0 && hide_modal_form(form) {
+                let c = form + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4;
+                if !hidden_canvases.contains(&c) {
+                    hidden_canvases.push(c);
+                }
+            }
+        }
         let popup_canvases: Vec<u32> = native_ui.as_ref().into_iter()
-            .flat_map(|native| native.modal_stack).filter(|&form| form != 0)
+            .flat_map(|native| native.modal_stack).filter(|&form| form != 0 && !hide_modal_form(form))
             .map(|form| form + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4)
-            .filter(|&canvas| canvas != crate::detached::hidden_canvas() && canvas != crate::async_popups::hidden_canvas())
             .chain(popup_and_canvas.map(|(_, canvas)| canvas))
             .fold(Vec::new(), |mut out, canvas| { if !out.contains(&canvas) { out.push(canvas); } out });
         let (ui_below, popup_frames) = match ui {
             Some(frame) => {
-                let (below, layers) = crate::interface_parts::split_modal_stack(frame, &popup_canvases, screen_open.map(|s| s.0), screen_size);
+                let cleaned = if hidden_canvases.is_empty() {
+                    None
+                } else {
+                    Some(crate::interface_parts::split_modal_stack(frame, &hidden_canvases, screen_open.map(|s| s.0), screen_size).0)
+                };
+                let (below, layers) = crate::interface_parts::split_modal_stack(cleaned.as_ref().unwrap_or(frame), &popup_canvases, screen_open.map(|s| s.0), screen_size);
                 (Some(below), layers)
             }
             None => (None, Vec::new()),
@@ -1959,14 +2006,12 @@ fn publish(
         };
         let bar_items = loading_bar.as_ref().map(|(f, _)| bar_memo.get((f.clone(), unit_colors), || ui_screen::items(f, files.roots(), generated, unit_colors))).unwrap_or_default();
         // The reports the game did not wait for (`crate::async_popups`),
-        // the oldest few, until the viewer's player has read them.
-        let (queued, queued_more) = crate::async_popups::shown();
+        // already read above `unchanged`.
         let queued_items: Vec<Vec<ui_screen::Item>> = queued.iter().zip(queued_item_memos.iter_mut())
             .map(|(q, memo)| memo.get((q.serial, unit_colors), || ui_screen::items(&q.frame, files.roots(), generated, unit_colors)))
             .collect();
         // The tile boxes the viewer keeps (`crate::detached`): their art is
         // wanted as a popup's is (the game no longer shows them).
-        let kept_now = crate::detached::kept();
         let detached_items: Vec<Vec<ui_screen::Item>> = kept_now.iter().zip(detached_item_memos.iter_mut())
             .map(|(kept, memo)| memo.get((kept.serial, unit_colors), || ui_screen::items(&kept.frame, files.roots(), generated, unit_colors)))
             .collect();
@@ -2184,6 +2229,9 @@ fn publish(
             looks_art |= ui_screen::add_rendered_art(items, &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art);
         }
         for (_, draws) in control_looks.iter().flat_map(|c| &c.states) {
+            looks_art |= ui_screen::add_rendered_art(&looks_items(draws), &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art);
+        }
+        for (_, draws) in queued.iter().filter_map(|q| q.button_looks.as_ref()).flat_map(|c| &c.states) {
             looks_art |= ui_screen::add_rendered_art(&looks_items(draws), &mut screen_art, &mut rendered_screen, &mut fonts, &files, &mut absent_art);
         }
         for (_, draws) in prefs_looks.iter().chain(&directplay_looks).flat_map(|c| &c.states) {
@@ -2728,11 +2776,13 @@ fn publish(
         }
         // A new one shows once its art is made (or it waited too long for
         // it): never black for a frame where its pictures go.
+        let kept_count = kept_now.len();
         let detached = if on_map {
             crate::detached::shown(kept_now, |i| detached_items.get(i).is_some_and(|items| ui_screen::unready_art(items.iter().filter(|item| !absent_art.covers(item)), &compiled).is_empty()))
         } else {
             Vec::new()
         };
+        let detached_pending = on_map && detached.len() < kept_count;
         for ((index, kept), memo) in detached.iter().enumerate().zip(detached_memos.iter_mut()) {
             let sprites = memo.get((kept.serial, art_key), || {
                 ui_screen::sprites(&ui_screen::items(&kept.frame, files.roots(), generated, unit_colors), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)
@@ -2842,6 +2892,16 @@ fn publish(
             (crate::interface_parts::SCREEN_VIEW, None),
         ].into_iter().chain(popup_layers.iter().map(|(id, _, _)| (*id, None))).collect::<Vec<_>>();
         scene.looks = crate::looks::scene_looks(&scene, &control_looks, &looks_views, |d, part| Some(ui_screen::sprites(&looks_items(&crate::looks::in_part(d, part)), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)));
+        for (index, q) in queued.iter().enumerate() {
+            if let Some(button_looks) = &q.button_looks {
+                scene.looks.extend(crate::looks::scene_looks(
+                    &scene,
+                    std::slice::from_ref(button_looks),
+                    &[(crate::async_popups::view(index), None)],
+                    |d, part| Some(ui_screen::sprites(&looks_items(&crate::looks::in_part(d, part)), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)),
+                ));
+            }
+        }
         // Our preferences tabs', missing-DirectPlay dialog's, and title menu's controls.
         if !prefs_looks.is_empty() || !directplay_looks.is_empty() {
             let can_memo_prefs_looks = directplay_looks.is_empty()
@@ -2962,6 +3022,10 @@ fn publish(
             published_prefs = (prefs_draws, Some(prefs.settings().clone()), prefs.settings_preview());
             published_directplay = directplay_draws;
             last_replay_revision = replay_revision;
+            last_queued = queued_key;
+            last_detached = detached_key;
+            last_detached_pending = detached_pending;
+            last_slide_key = Some(slide_key);
         }
         last_camera_focus = published.then_some(camera_focus).flatten();
         last_camera_arrival = published.then_some(camera_arrival).flatten();

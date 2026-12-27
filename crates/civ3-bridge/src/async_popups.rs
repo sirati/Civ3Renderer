@@ -111,9 +111,9 @@ pub fn is_report(key: &str) -> bool {
 /// What to do with a popup.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Accepted at once and queued: the one button it has (x, y, w, h on
-    /// the screen).
-    Queue { button: [i32; 4] },
+    /// Accepted at once and queued: the one button it has (`Control`, with
+    /// its id and rectangle on the screen).
+    Queue { button: civ3_sys::controls::Control },
     /// Left modal, and why.
     Modal(&'static str),
 }
@@ -137,7 +137,7 @@ pub fn classify(key: Option<&str>, vtable: u32, controls: &[civ3_sys::controls::
         match c.kind {
             ControlKind::Button if c.text_link() => {}
             ControlKind::Button if c.content_row() => return Verdict::Modal("it has choices"),
-            ControlKind::Button if button.is_none() => button = Some(c.rect),
+            ControlKind::Button if button.is_none() => button = Some(*c),
             ControlKind::Button => return Verdict::Modal("more than one button"),
             _ => return Verdict::Modal("it has a list or a slider"),
         }
@@ -146,6 +146,39 @@ pub fn classify(key: Option<&str>, vtable: u32, controls: &[civ3_sys::controls::
         Some(button) => Verdict::Queue { button },
         None => Verdict::Modal("no button"),
     }
+}
+
+/// Non-colliding `scene::Looks` id for a queued report's confirm button
+/// (disjoint from 32-bit addresses and tagged game control ids).
+pub fn button_looks_id(serial: u64) -> u64 {
+    0xFFFF_FE00_0000_0000 | (serial & 0x0000_01FF_FFFF_FFFF)
+}
+
+/// Whether a newly opened popup's `committed_frame_now()` comes from a present
+/// after the popup opened rather than the previous popup's stale frame on the
+/// singleton `PopupForm` canvas (`0x9B4E28`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn frame_is_fresh(opened_rev: Option<u64>, current_rev: Option<u64>) -> bool {
+    match (opened_rev, current_rev) {
+        (Some(opened), Some(current)) => current != opened,
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
+/// Publisher state key covering queued report popups and detached tile boxes
+/// so pushing or closing either immediately invalidates `live.rs`'s
+/// `unchanged` check on an otherwise idle map.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn queue_state_key(
+    queued: &[Arc<Queued>],
+    queued_more: u32,
+    detached: &[crate::detached::Kept],
+) -> ((Vec<u64>, u32), Vec<u64>) {
+    (
+        (queued.iter().map(|q| q.serial).collect(), queued_more),
+        detached.iter().map(|k| k.serial).collect(),
+    )
 }
 
 /// A report popup the game closed, its picture kept for the viewer.
@@ -159,6 +192,8 @@ pub struct Queued {
     pub rect: [i32; 4],
     /// Its button, from the rectangle's top-left corner.
     pub button: Option<[i32; 4]>,
+    /// Captured hover and pressed art for its confirm button, if available.
+    pub button_looks: Option<crate::looks::ControlLooks>,
 }
 
 /// At most this many wait (a new one beyond lets the oldest go).
@@ -188,9 +223,19 @@ pub fn enabled() -> bool {
 }
 
 /// Queues a report's picture; its serial.
-pub fn push(key: &str, frame: Frame, rect: [i32; 4], button: Option<[i32; 4]>) -> u64 {
+pub fn push(
+    key: &str,
+    frame: Frame,
+    rect: [i32; 4],
+    button: Option<[i32; 4]>,
+    button_looks: Option<crate::looks::ControlLooks>,
+) -> u64 {
     let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
-    let new = Arc::new(Queued { serial, key: key.to_owned(), frame, rect, button });
+    let button_looks = button_looks.map(|mut looks| {
+        looks.id = button_looks_id(serial);
+        looks
+    });
+    let new = Arc::new(Queued { serial, key: key.to_owned(), frame, rect, button, button_looks });
     QUEUE.update(|queue| {
         let mut queue = queue.cloned().unwrap_or_default();
         if queue.len() >= MAX_QUEUED {
@@ -200,18 +245,21 @@ pub fn push(key: &str, frame: Frame, rect: [i32; 4], button: Option<[i32; 4]>) -
         queue.push(new.clone());
         Some(queue)
     });
+    crate::presenter::WAKE.ring();
     serial
 }
 
 /// The viewer's player read popup `serial` (`scene::Input::CloseQueued`).
 pub fn close(serial: u64) {
     QUEUE.update(|queue| queue.map(|queue| queue.iter().filter(|q| q.serial != serial).cloned().collect()));
+    crate::presenter::WAKE.ring();
 }
 
 /// Every queued popup goes.
 pub fn close_all() {
     if let Some(queue) = QUEUE.take().filter(|q| !q.is_empty()) {
         log::info!("async popups: {} unread let go", queue.len());
+        crate::presenter::WAKE.ring();
     }
 }
 
@@ -240,7 +288,7 @@ pub fn relative([bx, by, bw, bh]: [i32; 4], [x, y, ..]: [i32; 4]) -> [i32; 4] {
 }
 
 #[cfg(windows)]
-pub use live::{hidden_canvas, on_modal_pass, popup_text_key};
+pub use live::{hidden_canvas, on_modal_pass, popup_text_key, seen_modal, should_hide_modal};
 
 #[cfg(windows)]
 mod live {
@@ -263,6 +311,10 @@ mod live {
         static PASSES: RefCell<(u32, String, u32)> = const { RefCell::new((0, String::new(), 0)) };
         /// Since when it is the modal form.
         static OPENED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+        /// `UiModel::shown_revision` when this popup identity first entered
+        /// `on_modal_pass`: prevents pass 1 from capturing the previous
+        /// popup's stale frame on singleton `PopupForm` `0x9B4E28`.
+        static OPENED_REV: Cell<Option<u64>> = const { Cell::new(None) };
         /// It stays modal: until another popup is the modal form.
         static LEFT: Cell<bool> = const { Cell::new(false) };
         /// Its picture is queued (serial) and Enter sent since (when): the
@@ -276,10 +328,43 @@ mod live {
     /// accept (0: none): the publisher leaves it out of the scene, so the
     /// viewer never shows it as the game's modal popup.
     static HIDDEN: AtomicU32 = AtomicU32::new(0);
+    /// Modal form explicitly left modal by `classify` or `give_up` (0: none),
+    /// so `should_hide_modal` shows it immediately while suppressing centered
+    /// modal flicker for auto-queued reports.
+    static LEFT_FORM: AtomicU32 = AtomicU32::new(0);
 
     /// The canvas the publisher leaves out (0: none).
     pub fn hidden_canvas() -> u32 {
         HIDDEN.load(Ordering::Acquire)
+    }
+
+    /// Clears `LEFT_FORM` once the publisher observes that the classified-modal
+    /// form is no longer the active modal form.
+    pub fn seen_modal(modal: Option<u32>) {
+        let left = LEFT_FORM.load(Ordering::Acquire);
+        if left != 0 && modal != Some(left) {
+            let _ = LEFT_FORM.compare_exchange(left, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    /// Whether `form` is an auto-queued report popup that the publisher must
+    /// hide as a centered modal even before `on_modal_pass` sets `HIDDEN`,
+    /// eliminating 1-frame centered modal flicker.
+    pub fn should_hide_modal(game: &Civ3, form: u32) -> bool {
+        if form == 0 || !super::enabled() {
+            return false;
+        }
+        if LEFT_FORM.load(Ordering::Acquire) == form {
+            return false;
+        }
+        if game.dialog_state().ok().flatten().is_some_and(|d| d.online || d.pbem) {
+            return false;
+        }
+        let Ok(vtable) = inproc::Ptr32::<u32>::new(form).read() else { return false };
+        if !super::is_popup_vtable(vtable) {
+            return false;
+        }
+        popup_text_key(form).is_some_and(|key| super::is_report(&key))
     }
 
     /// The text key of the generic popup `form` (its class is
@@ -318,8 +403,10 @@ mod live {
             } else {
                 *p = (form, identity.clone(), 1);
                 LEFT.set(false);
+                LEFT_FORM.store(0, Ordering::Release);
                 ACCEPTING.set(None);
                 OPENED.set(Some(std::time::Instant::now()));
+                OPENED_REV.set(crate::ui_trace::shown_revision_now());
             }
             p.2
         });
@@ -331,7 +418,7 @@ mod live {
         }
         let Some(sites) = civ3_sys::controls::sites(game.build) else { return false };
         let controls = civ3_sys::controls::controls(&civ3_sys::controls::Live, &sites);
-        let button = match super::classify(key.as_deref(), vtable, &controls) {
+        let ok_control = match super::classify(key.as_deref(), vtable, &controls) {
             Verdict::Queue { button } => button,
             Verdict::Modal(why) => {
                 if key.as_deref().is_some_and(super::is_report) {
@@ -339,18 +426,23 @@ mod live {
                 } else {
                     log::debug!("async popups: popup {} stays modal: {why}", key.as_deref().unwrap_or("?"));
                 }
-                return leave();
+                return leave(form);
             }
         };
+        let button = ok_control.rect;
         let key = key.unwrap_or_default();
         let canvas = form + civ3_sys::layout::BASE_FORM_DATA_CANVAS + 4;
         HIDDEN.store(canvas, Ordering::Release);
-        let Some(window) = crate::world_input::game_window() else { return leave_because(&key, "no game window") };
-        let Some(size) = window.client_size().map(|(w, h)| (w as i32, h as i32)) else { return leave_because(&key, "no window size") };
-        // As the game presented it, its frame and advisor head with it;
-        // else, once the game had its passes to present it, its canvas
-        // alone.
-        let shown = crate::ui_trace::committed_frame_now()
+        let Some(window) = crate::world_input::game_window() else { return leave_because(form, &key, "no game window") };
+        let Some(size) = window.client_size().map(|(w, h)| (w as i32, h as i32)) else { return leave_because(form, &key, "no window size") };
+        // As the game presented it, its frame and advisor head with it
+        // (requiring a newer shown_revision than when the popup opened so
+        // singleton PopupForm 0x9B4E28 cannot re-capture the prior report);
+        // else, once the game had its passes to present it, its canvas alone.
+        let fresh = super::frame_is_fresh(OPENED_REV.get(), crate::ui_trace::shown_revision_now());
+        let shown = fresh
+            .then(crate::ui_trace::committed_frame_now)
+            .flatten()
             .and_then(|f| crate::interface_parts::split_modal_stack(&f, &[canvas], None, size).1.pop())
             .map(|part| (part.frame, part.rect));
         // (Its rectangle in the picture's pixels, and where that is on the
@@ -364,13 +456,21 @@ mod live {
                     let at = civ3_sys::controls::form_rect(&civ3_sys::controls::Live, form).map_or((0, 0), |r| (r[0], r[1]));
                     (frame, [0, 0, w, h], at)
                 }
-                None => return leave_because(&key, "nothing drawn"),
+                None => return leave_because(form, &key, "nothing drawn"),
             },
         };
         if frame.draws.is_empty() || rect[2] <= 0 || rect[3] <= 0 {
-            return leave_because(&key, "an empty picture");
+            return leave_because(form, &key, "an empty picture");
         }
-        let serial = super::push(&key, frame, rect, Some(super::relative(button, [at.0, at.1, rect[2], rect[3]])));
+        let button_looks = crate::ui_trace::control_art_now(&sites, &ok_control)
+            .and_then(|art| crate::looks::control_looks(&frame, &art));
+        let serial = super::push(
+            &key,
+            frame,
+            rect,
+            Some(super::relative(button, [at.0, at.1, rect[2], rect[3]])),
+            button_looks,
+        );
         log::info!("async popups: report {key} ({serial}) queued, {}x{} at ({}, {}), modal pass {passes}", rect[2], rect[3], rect[0], rect[1]);
         let now = std::time::Instant::now();
         ACCEPTING.set(Some((serial, now)));
@@ -382,15 +482,15 @@ mod live {
     /// 0x6135B0). True once it closed; while the game does not take it,
     /// again at the next pass, for `ACCEPT_FOR`.
     fn accept(game: &Civ3, form: u32, key: &str, serial: u64, since: std::time::Instant, passes: u32) -> bool {
-        let Some(window) = crate::world_input::game_window() else { return give_up(key, serial, "no game window") };
+        let Some(window) = crate::world_input::game_window() else { return give_up(form, key, serial, "no game window") };
         if !window.key_now(VK_RETURN, true) {
-            return give_up(key, serial, "Enter did not reach it");
+            return give_up(form, key, serial, "Enter did not reach it");
         }
         window.key_now(VK_RETURN, false);
         let closed = game.modal_form().ok().flatten().is_none_or(|f| f != form);
         if !closed {
             if since.elapsed() > ACCEPT_FOR {
-                return give_up(key, serial, "it stayed open after Enter");
+                return give_up(form, key, serial, "it stayed open after Enter");
             }
             if passes % 32 == 0 {
                 let flags = |at: u32| inproc::Ptr32::<u32>::new(form + at).read().unwrap_or(0);
@@ -399,27 +499,31 @@ mod live {
             return false;
         }
         HIDDEN.store(0, Ordering::Release);
+        LEFT_FORM.store(0, Ordering::Release);
         ACCEPTING.set(None);
+        OPENED_REV.set(None);
         PASSES.with_borrow_mut(|p| *p = (0, String::new(), 0));
         log::info!("async popups: report {key} ({serial}) accepted after {} ms, modal pass {passes}; the game goes on", since.elapsed().as_millis());
         true
     }
 
-    fn give_up(key: &str, serial: u64, why: &str) -> bool {
+    fn give_up(form: u32, key: &str, serial: u64, why: &str) -> bool {
         super::close(serial);
         ACCEPTING.set(None);
-        leave_because(key, why)
+        leave_because(form, key, why)
     }
 
-    fn leave() -> bool {
+    fn leave(form: u32) -> bool {
         HIDDEN.store(0, Ordering::Release);
+        LEFT_FORM.store(form, Ordering::Release);
         LEFT.set(true);
+        crate::presenter::WAKE.ring();
         false
     }
 
-    fn leave_because(key: &str, why: &str) -> bool {
+    fn leave_because(form: u32, key: &str, why: &str) -> bool {
         log::warn!("async popups: report {key} stays modal: {why}");
-        leave()
+        leave(form)
     }
 }
 
@@ -435,12 +539,12 @@ mod tests {
     #[test]
     fn reports_with_only_an_ok_button_are_queued() {
         let ok = button(0x9B_4E28 + 0x5DC, [600, 400, 32, 32]);
-        assert_eq!(classify(Some("SUMMARY_TRAVELERS_REPORT"), POPUP_VTABLE, &[ok]), Verdict::Queue { button: [600, 400, 32, 32] });
-        assert_eq!(classify(Some("WONDERPRODUCE"), POPUP_VTABLE, &[ok]), Verdict::Queue { button: [600, 400, 32, 32] });
+        assert_eq!(classify(Some("SUMMARY_TRAVELERS_REPORT"), POPUP_VTABLE, &[ok]), Verdict::Queue { button: ok });
+        assert_eq!(classify(Some("WONDERPRODUCE"), POPUP_VTABLE, &[ok]), Verdict::Queue { button: ok });
         // A link in the text (the wonder's Civilopedia entry) is no choice.
         let link = button(0x9B_4E28u64 << 32 | 0x1000_0000, [500, 380, 80, 14]);
         assert!(link.text_link());
-        assert_eq!(classify(Some("WONDERPRODUCE"), POPUP_VTABLE, &[link, ok]), Verdict::Queue { button: [600, 400, 32, 32] });
+        assert_eq!(classify(Some("WONDERPRODUCE"), POPUP_VTABLE, &[link, ok]), Verdict::Queue { button: ok });
     }
 
     #[test]
@@ -480,9 +584,9 @@ mod tests {
     #[test]
     fn queued_popups_go_in_order_the_oldest_on_top() {
         close_all();
-        let a = push("SUMMARY_A", Frame::default(), [10, 20, 300, 200], Some([5, 6, 32, 32]));
-        let b = push("SUMMARY_B", Frame::default(), [10, 20, 300, 200], None);
-        let c = push("SUMMARY_C", Frame::default(), [10, 20, 300, 200], None);
+        let a = push("SUMMARY_A", Frame::default(), [10, 20, 300, 200], Some([5, 6, 32, 32]), None);
+        let b = push("SUMMARY_B", Frame::default(), [10, 20, 300, 200], None, None);
+        let c = push("SUMMARY_C", Frame::default(), [10, 20, 300, 200], None, None);
         assert!(a < b && b < c, "serials increase");
         let (shown, more) = shown();
         assert_eq!(shown.iter().map(|q| q.serial).collect::<Vec<_>>(), [a, b]);
@@ -506,11 +610,54 @@ mod tests {
         assert!(!is_popup_vtable(0x66_F5C8));
         assert_eq!(
             classify(Some("SUMMARY_THEY_DECLARE_WAR_ON_US"), SUMMARY_POPUP_VTABLE, &[ok]),
-            Verdict::Queue { button: [600, 400, 32, 32] }
+            Verdict::Queue { button: ok }
         );
         assert_eq!(
             classify(Some("NOTENOUGHGOLD"), SUMMARY_POPUP_VTABLE, &[ok]),
             Verdict::Modal("not a report")
         );
+    }
+
+    #[test]
+    fn queued_popup_carries_button_looks_with_non_colliding_id_and_invalidates_queue_key() {
+        close_all();
+        crate::detached::close_all();
+        let normal = scene::LookState { pointer: scene::PointerState::Normal, selected: false };
+        let hover = scene::LookState { pointer: scene::PointerState::Hover, selected: false };
+        let pressed = scene::LookState { pointer: scene::PointerState::Pressed, selected: false };
+        let looks = crate::looks::ControlLooks {
+            id: 0x9B_5404,
+            select: scene::Select::None,
+            shown: normal,
+            draws: vec![],
+            states: vec![(hover, vec![]), (pressed, vec![])],
+        };
+        let key_empty = {
+            let (q, m) = shown();
+            queue_state_key(&q, m, &crate::detached::kept())
+        };
+        let s1 = push("SUMMARY_TRAVELERS_REPORT", Frame::default(), [10, 20, 300, 200], Some([260, 160, 32, 32]), Some(looks));
+        let (q1, m1) = shown();
+        assert_eq!(q1.len(), 1);
+        let stored = q1[0].button_looks.as_ref().expect("button_looks retained");
+        assert_eq!(stored.id, button_looks_id(s1));
+        assert_ne!(stored.id, 0x9B_5404, "queued looks id must not collide with live control addresses");
+        assert_eq!(stored.states.len(), 2);
+        let key_one = queue_state_key(&q1, m1, &crate::detached::kept());
+        assert_ne!(key_one, key_empty, "pushing a queued popup must invalidate unchanged check");
+
+        close(s1);
+        let (q_after, m_after) = shown();
+        let key_closed = queue_state_key(&q_after, m_after, &crate::detached::kept());
+        assert_eq!(key_closed, key_empty, "closing a queued popup must invalidate unchanged check");
+        close_all();
+    }
+
+    #[test]
+    fn opened_revision_rejects_stale_frame_from_previous_singleton_popup() {
+        assert!(!frame_is_fresh(Some(42), Some(42)), "same shown_revision as open is stale");
+        assert!(frame_is_fresh(Some(42), Some(43)), "advanced shown_revision is a fresh present");
+        assert!(frame_is_fresh(None, Some(42)), "unknown opening revision does not block");
+        assert!(!frame_is_fresh(Some(42), None), "missing current revision does not claim freshness");
     }
 }

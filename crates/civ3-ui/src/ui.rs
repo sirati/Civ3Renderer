@@ -250,6 +250,231 @@ impl Piece {
         }
     }
 }
+/// Copy-on-write map with an unshared mutable overlay on top of an `Arc`
+/// committed snapshot chain.
+///
+/// The live `UiModel` mutates only its owned `overlay`, so `UiModel::apply`
+/// never triggers `Arc::make_mut` full-`HashMap` clones after `snapshot()`.
+/// `commit()` (invoked on `Present`) moves `overlay` directly into a shared
+/// `Arc` delta layer without copying the base map, squashing small delta chains
+/// onto the same base `Arc` and compacting only once deltas reach half the map.
+#[derive(Clone)]
+struct SnapshotMap<K: Eq + std::hash::Hash + Copy, V: Clone> {
+    base: Arc<SnapNode<K, V>>,
+    overlay: HashMap<K, Option<V>>,
+    len: usize,
+}
+
+enum SnapNode<K: Eq + std::hash::Hash + Copy, V: Clone> {
+    Empty,
+    Base(HashMap<K, V>),
+    Delta {
+        parent: Arc<SnapNode<K, V>>,
+        changes: HashMap<K, Option<V>>,
+        depth: usize,
+        delta_len: usize,
+        base_len: usize,
+    },
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V: Clone> SnapNode<K, V> {
+    fn get(&self, key: &K) -> Option<&V> {
+        let mut cur = self;
+        loop {
+            match cur {
+                Self::Empty => return None,
+                Self::Base(map) => return map.get(key),
+                Self::Delta { parent, changes, .. } => {
+                    if let Some(entry) = changes.get(key) {
+                        return entry.as_ref();
+                    }
+                    cur = parent;
+                }
+            }
+        }
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Self::Empty | Self::Base(_) => 0,
+            Self::Delta { depth, .. } => *depth,
+        }
+    }
+
+    fn delta_len(&self) -> usize {
+        match self {
+            Self::Empty | Self::Base(_) => 0,
+            Self::Delta { delta_len, .. } => *delta_len,
+        }
+    }
+
+    fn base_len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Base(map) => map.len(),
+            Self::Delta { base_len, .. } => *base_len,
+        }
+    }
+
+    #[cfg(test)]
+    fn root_base_ptr(&self) -> *const Self {
+        let mut cur = self;
+        while let Self::Delta { parent, .. } = cur {
+            cur = parent;
+        }
+        cur as *const Self
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V: Clone> Default for SnapshotMap<K, V> {
+    fn default() -> Self {
+        Self { base: Arc::new(SnapNode::Empty), overlay: HashMap::new(), len: 0 }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V: Clone> SnapshotMap<K, V> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        if let Some(entry) = self.overlay.get(key) {
+            return entry.as_ref();
+        }
+        self.base.get(key)
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert(&mut self, key: K, value: V)
+    where
+        V: PartialEq,
+    {
+        if self.get(&key) == Some(&value) {
+            return;
+        }
+        let existed = self.contains_key(&key);
+        self.overlay.insert(key, Some(value));
+        if !existed {
+            self.len += 1;
+        }
+    }
+
+    fn remove(&mut self, key: &K) {
+        let in_base = self.base.contains_key(key);
+        let was_present = match self.overlay.get(key) {
+            Some(Some(_)) => true,
+            Some(None) => false,
+            None => in_base,
+        };
+        if !was_present {
+            return;
+        }
+        if in_base {
+            self.overlay.insert(*key, None);
+        } else {
+            self.overlay.remove(key);
+        }
+        self.len -= 1;
+    }
+
+    fn commit(&mut self) {
+        const MAX_DEPTH: usize = 16;
+        if self.overlay.is_empty() {
+            return;
+        }
+        let changes = std::mem::take(&mut self.overlay);
+        if matches!(&*self.base, SnapNode::Empty) {
+            let mut map = HashMap::with_capacity(changes.len());
+            for (k, v) in changes {
+                if let Some(v) = v {
+                    map.insert(k, v);
+                }
+            }
+            self.base = Arc::new(SnapNode::Base(map));
+            return;
+        }
+        let new_depth = self.base.depth() + 1;
+        let new_delta_len = self.base.delta_len() + changes.len();
+        let base_len = self.base.base_len();
+        if new_depth <= MAX_DEPTH && new_delta_len <= (base_len / 2).max(256) {
+            self.base = Arc::new(SnapNode::Delta {
+                parent: self.base.clone(),
+                changes,
+                depth: new_depth,
+                delta_len: new_delta_len,
+                base_len,
+            });
+            return;
+        }
+        let mut chain: Vec<&HashMap<K, Option<V>>> = Vec::with_capacity(new_depth);
+        let mut root = &self.base;
+        while let SnapNode::Delta { parent, changes: c, .. } = &**root {
+            chain.push(c);
+            root = parent;
+        }
+        let mut merged = HashMap::with_capacity(new_delta_len);
+        for layer in chain.into_iter().rev() {
+            for (&k, v) in layer {
+                merged.insert(k, v.clone());
+            }
+        }
+        for (k, v) in changes {
+            merged.insert(k, v);
+        }
+        if merged.len() <= (base_len / 2).max(256) {
+            let delta_len = merged.len();
+            self.base = Arc::new(SnapNode::Delta {
+                parent: root.clone(),
+                changes: merged,
+                depth: 1,
+                delta_len,
+                base_len,
+            });
+        } else {
+            let mut flat = match &**root {
+                SnapNode::Base(map) => map.clone(),
+                _ => HashMap::new(),
+            };
+            for (k, v) in merged {
+                match v {
+                    Some(v) => {
+                        flat.insert(k, v);
+                    }
+                    None => {
+                        flat.remove(&k);
+                    }
+                }
+            }
+            self.base = Arc::new(SnapNode::Base(flat));
+        }
+    }
+
+    #[cfg(test)]
+    fn base_ptr(&self) -> *const SnapNode<K, V> {
+        Arc::as_ptr(&self.base)
+    }
+
+    #[cfg(test)]
+    fn root_base_ptr(&self) -> *const SnapNode<K, V> {
+        self.base.root_base_ptr()
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V: Clone> std::ops::Index<&K> for SnapshotMap<K, V> {
+    type Output = V;
+
+    fn index(&self, key: &K) -> &Self::Output {
+        self.get(key).expect("key not found in SnapshotMap")
+    }
+}
+
 /// The mirrored UI state.
 #[derive(Default)]
 pub struct UiModel {
@@ -258,10 +483,10 @@ pub struct UiModel {
     file_states: HashMap<u32, FileState>,
     /// Files of loaded FLC animations.
     flcs: HashMap<u32, String>,
-    /// Sizes of images and canvases (shared with snapshots, copied on write).
-    sizes: Arc<HashMap<u32, (i32, i32)>>,
-    /// Where sprites come from (shared with snapshots, copied on write).
-    sprites: Arc<HashMap<u32, Source>>,
+    /// Sizes of images and canvases (unshared overlay over committed `Arc` snapshots).
+    sizes: SnapshotMap<u32, (i32, i32)>,
+    /// Where sprites come from (unshared overlay over committed `Arc` snapshots).
+    sprites: SnapshotMap<u32, Source>,
     /// Display lists of canvases (and every other drawn-into image).
     canvases: HashMap<u32, DisplayList>,
     /// What each form's canvas showed when the game last put it on the
@@ -631,7 +856,13 @@ impl UiModel {
     /// Only commands from a completed game present. Before the first
     /// present there is no committed UI, even if a paint is in progress.
     pub fn committed_frame(&self) -> Frame {
-        self.shown.as_ref().map_or_else(Frame::default, |layers| self.compose_layers(layers))
+        self.committed_frame_with_skipping(self.skipping)
+    }
+
+    /// Like [`Self::committed_frame`], overriding `skipping` without cloning
+    /// the model.
+    pub fn committed_frame_with_skipping(&self, skipping: bool) -> Frame {
+        self.shown.as_ref().map_or_else(Frame::default, |layers| self.compose_layers_with(layers, skipping))
     }
 
     /// Canvas `canvas` alone as it is drawn now, its (0, 0) at the screen's
@@ -724,6 +955,10 @@ impl UiModel {
 
     /// The screen made of `layers` (bottom to top), each in pieces.
     fn compose_layers<L: AsRef<[Piece]>>(&self, layers: impl IntoIterator<Item = L>) -> Frame {
+        self.compose_layers_with(layers, self.skipping)
+    }
+
+    fn compose_layers_with<L: AsRef<[Piece]>>(&self, layers: impl IntoIterator<Item = L>, skipping: bool) -> Frame {
         let mut frame = Frame::default();
         for pieces in layers {
             let pieces = pieces.as_ref();
@@ -741,7 +976,7 @@ impl UiModel {
                         frame.overlay_draws = start..frame.draws.len();
                     }
                 }
-                Some(&Layer::Form { canvas, vtable, origin, size, .. }) => self.compose(&mut frame, canvas, vtable, origin, size, pieces),
+                Some(&Layer::Form { canvas, vtable, origin, size, .. }) => self.compose(&mut frame, canvas, vtable, origin, size, pieces, skipping),
                 None => {}
             }
         }
@@ -751,9 +986,9 @@ impl UiModel {
 
     /// Adds form `canvas` (last composed at `origin`) to `frame`, from what
     /// `pieces` of it show.
-    fn compose(&self, frame: &mut Frame, canvas: u32, vtable: u32, origin: (i32, i32), size: (i32, i32), pieces: &[Piece]) {
+    fn compose(&self, frame: &mut Frame, canvas: u32, vtable: u32, origin: (i32, i32), size: (i32, i32), pieces: &[Piece], skipping: bool) {
         frame.forms.push((vtable, canvas, origin, size));
-        if self.skip.contains(&vtable) || (self.skipping && self.skip_canvases.contains(&canvas)) {
+        if self.skip.contains(&vtable) || (skipping && self.skip_canvases.contains(&canvas)) {
             return;
         }
         let parts: Vec<_> = pieces
@@ -769,7 +1004,7 @@ impl UiModel {
             return;
         }
         let renderer_owned_canvas = self.underlays.contains(&canvas);
-        let underlay = self.skipping && renderer_owned_canvas;
+        let underlay = skipping && renderer_owned_canvas;
         let start = frame.draws.len();
         // In pieces, each has what reaches into it.
         let split = parts.len() > 1;
@@ -824,6 +1059,11 @@ impl UiModel {
             self.shown_revision += 1;
         }
         self.shown = Some(shown);
+        // Commit sprite and size deltas into shared Arc layers once at Present
+        // so `snapshot()` is an O(1) Arc clone and subsequent `apply()` calls
+        // write only into the unshared mutable overlay.
+        self.sizes.commit();
+        self.sprites.commit();
     }
 
     /// Bumped whenever a present changes what the window shows.
@@ -837,7 +1077,7 @@ impl UiModel {
                 self.unanswered.remove(&image);
                 self.file_states.remove(&image);
                 self.files.insert(image, path);
-                Arc::make_mut(&mut self.sizes).insert(image, size);
+                self.sizes.insert(image, size);
                 self.canvases.remove(&image);
                 self.compacted.remove(&image);
                 self.keyed_clear.retain(|&c| c != image);
@@ -846,15 +1086,13 @@ impl UiModel {
                 self.unanswered.remove(&image);
                 self.file_states.remove(&image);
                 self.files.remove(&image);
-                Arc::make_mut(&mut self.sizes).remove(&image);
+                self.sizes.remove(&image);
                 self.canvases.remove(&image);
                 self.compacted.remove(&image);
                 self.keyed_clear.retain(|&c| c != image);
             }
             Event::Size { image, size } => {
-                if self.sizes.get(&image) != Some(&size) {
-                    Arc::make_mut(&mut self.sizes).insert(image, size);
-                }
+                self.sizes.insert(image, size);
             }
             Event::Sliced { sprite, image, rect } => {
                 if self.unanswered.contains(&image) { self.unanswered_sprites.insert(sprite); }
@@ -863,22 +1101,20 @@ impl UiModel {
                     Some(path) => Source::File { retained: self.file_states.get(&image).cloned(), path: path.clone(), rect, mask: None, palette: None, opacity: 255 },
                     None => Source::Surface { image, rect },
                 };
-                Arc::make_mut(&mut self.sprites).insert(sprite, source);
+                self.sprites.insert(sprite, source);
             }
             Event::Copied { sprite, source } => {
                 if self.unanswered_sprites.contains(&source) { self.unanswered_sprites.insert(sprite); }
                 else { self.unanswered_sprites.remove(&sprite); }
                 if let Some(s) = self.sprites.get(&source).cloned() {
-                    Arc::make_mut(&mut self.sprites).insert(sprite, s);
-                } else if self.sprites.contains_key(&sprite) {
-                    Arc::make_mut(&mut self.sprites).remove(&sprite);
+                    self.sprites.insert(sprite, s);
+                } else {
+                    self.sprites.remove(&sprite);
                 }
             }
             Event::Reset { sprite } => {
                 self.unanswered_sprites.remove(&sprite);
-                if self.sprites.contains_key(&sprite) {
-                    Arc::make_mut(&mut self.sprites).remove(&sprite);
-                }
+                self.sprites.remove(&sprite);
             }
             Event::Blit { sprite, canvas, x, y, clip, palette } => {
                 if self.unanswered_sprites.contains(&sprite) { self.unanswered(canvas); return; }
@@ -1065,9 +1301,7 @@ impl UiModel {
             }
             Event::PaintBegin => self.pending = Some(Vec::new()),
             Event::Composite { canvas, vtable, origin, size, clip, keyed } => {
-                if self.sizes.get(&canvas) != Some(&size) {
-                    Arc::make_mut(&mut self.sizes).insert(canvas, size);
-                }
+                self.sizes.insert(canvas, size);
                 // A list unchanged since its snapshot, copying no other
                 // surface, shows what the snapshot has (taken anew, every
                 // operation resolved and compared, at every paint, it cost
@@ -1963,7 +2197,7 @@ mod tests {
             mask: Some(Mask { retained:None,premultiplied:false,path: "Art/mask.pcx".into(), at: (8, 10) }),
             palette: Some(menu::screen::PaletteFrom { image: "old.pcx".into(), first: 0, count: 16 }), opacity: 128,
         };
-        Arc::make_mut(&mut m.sprites).insert(20, source.clone());
+        m.sprites.insert(20, source.clone());
         m.apply(Event::Copied { sprite: 21, source: 20 });
         m.apply(Event::ResizedBlit { sprite: 21, canvas: 40, x: 7, y: 8, size: (13, 7), sample_step: [151236, 187245], clip: Some([12, 11, 21, 14]), palette: Some(palette.clone()), indices: None });
         m.apply(Event::Copy { from: 40, src: [10, 10, 9, 5], canvas: 300, x: 100, y: 50, keyed: false });
@@ -2088,7 +2322,7 @@ mod tests {
         let mut m = UiModel::new(vec![], vec![]);
         let owner = menu::screen::PaletteFrom { image: "ntp03.pcx".into(), first: 64, count: 2 };
         let override_palette = menu::screen::PaletteFrom { image: "ntp04.pcx".into(), first: 64, count: 2 };
-        std::sync::Arc::make_mut(&mut m.sprites).insert(20, Source::File { retained:None, path: "Territory.pcx".into(), rect: [0, 0, 20, 20], mask: None, palette: Some(owner.clone()), opacity: 255 });
+        m.sprites.insert(20, Source::File { retained:None, path: "Territory.pcx".into(), rect: [0, 0, 20, 20], mask: None, palette: Some(owner.clone()), opacity: 255 });
         for (x, palette) in [(0, None), (30, Some(override_palette.clone()))] {
             m.apply(Event::IndexedBlit { sprite: 20, canvas: 300, x, y: 0, clip: None, palette, indices: indices::colored(&[0, 1]) });
         }
@@ -3315,5 +3549,62 @@ mod border_index_changes {
         let texts = m.frame().draws.iter().filter(|d| matches!(d, ScreenDraw::Text { .. })).count();
         assert_eq!(texts, 1, "identical Op::Text redraws must deduplicate rather than accumulate");
         assert_eq!(m.canvases[&77].len(), 1, "canvas display list must hold only one copy");
+    }
+
+    #[test]
+    fn apply_after_snapshot_does_not_clone_shared_sprite_or_size_hashmaps() {
+        let mut m = UiModel::new(vec![], vec![]).with_screen(999);
+        for i in 0..1024u32 {
+            m.apply(Event::Loaded { image: 1000 + i, path: format!("Art/img_{i}.pcx"), size: (32, 32) });
+            m.apply(Event::Sliced { sprite: 5000 + i, image: 1000 + i, rect: [0, 0, 32, 32] });
+        }
+        m.apply(Event::Present { rect: None });
+        let snap1 = m.snapshot();
+        let sprites_base_ptr = snap1.sprites.base_ptr();
+        let sizes_base_ptr = snap1.sizes.base_ptr();
+        assert_eq!(m.sprites.base_ptr(), sprites_base_ptr);
+        assert_eq!(m.sizes.base_ptr(), sizes_base_ptr);
+        assert!(m.sprites.overlay.is_empty());
+        assert!(m.sizes.overlay.is_empty());
+
+        // Mutating sprites and sizes while `snap1` is live must NEVER clone the
+        // shared base HashMap via `Arc::make_mut`; mutations land in `overlay`.
+        m.apply(Event::Loaded { image: 1000, path: "Art/replaced.pcx".into(), size: (64, 64) });
+        m.apply(Event::Sliced { sprite: 5000, image: 1000, rect: [1, 2, 64, 64] });
+        m.apply(Event::Reset { sprite: 5001 });
+        m.apply(Event::Copied { sprite: 5002, source: 5000 });
+        m.apply(Event::Cleared { image: 1001 });
+        assert_eq!(m.sprites.base_ptr(), sprites_base_ptr, "apply must not clone shared sprites base");
+        assert_eq!(m.sizes.base_ptr(), sizes_base_ptr, "apply must not clone shared sizes base");
+
+        // Snapshot isolation stays exact.
+        assert!(matches!(snap1.sprite_source(5000), Some(Source::File { path, .. }) if path == "Art/img_0.pcx"));
+        assert!(snap1.sprite_source(5001).is_some());
+        assert_eq!(snap1.sizes.get(&1000), Some(&(32, 32)));
+        assert_eq!(snap1.sizes.get(&1001), Some(&(32, 32)));
+        assert!(matches!(m.sprite_source(5000), Some(Source::File { path, .. }) if path == "Art/replaced.pcx"));
+        assert!(m.sprite_source(5001).is_none());
+        assert!(matches!(m.sprite_source(5002), Some(Source::File { path, .. }) if path == "Art/replaced.pcx"));
+        assert_eq!(m.sizes.get(&1000), Some(&(64, 64)));
+        assert_eq!(m.sizes.get(&1001), None);
+
+        // Next Present commits only a tiny delta node on top of the SAME root Base Arc!
+        m.apply(Event::Present { rect: None });
+        let snap2 = m.snapshot();
+        assert_eq!(snap2.sprites.root_base_ptr(), sprites_base_ptr, "small delta must reuse root Base Arc");
+        assert_eq!(snap2.sizes.root_base_ptr(), sizes_base_ptr, "small delta must reuse root Base Arc");
+        assert!(matches!(snap1.sprite_source(5000), Some(Source::File { path, .. }) if path == "Art/img_0.pcx"));
+        assert!(matches!(snap2.sprite_source(5000), Some(Source::File { path, .. }) if path == "Art/replaced.pcx"));
+        assert!(snap2.sprite_source(5001).is_none());
+
+        // Even 25 consecutive 1-sprite Presents squash deltas onto the SAME root Base Arc.
+        for step in 0..25u32 {
+            m.apply(Event::Sliced { sprite: 5000, image: 1000, rect: [step as i32, 0, 16, 16] });
+            m.apply(Event::Present { rect: None });
+        }
+        let snap3 = m.snapshot();
+        assert_eq!(snap3.sprites.root_base_ptr(), sprites_base_ptr, "delta squash must preserve root Base Arc");
+        assert!(matches!(snap3.sprite_source(5000), Some(Source::File { rect: [24, 0, 16, 16], .. })));
+        assert_eq!(snap3.sprites.len(), 1023);
     }
 }

@@ -77,7 +77,7 @@ pub struct ControlLooks<D = Vec<ScreenDraw>> {
 
 /// Whether region `rect` of `path` is the image region `s`.
 fn is_region(path: &str, rect: [i32; 4], s: &Source) -> bool {
-    matches!(s, Source::File { retained:None,path: p, rect: r, .. } if p == path && *r == rect)
+    matches!(s, Source::File { path: p, rect: r, .. } if p == path && *r == rect)
 }
 
 /// The colour of a text or fill.
@@ -149,13 +149,13 @@ impl ControlArt {
         let mut out = draws.to_vec();
         for d in &mut out {
             match d {
-                ScreenDraw::Image { path, rect, .. } | ScreenDraw::ResizedImage { path, rect, .. } => {
+                ScreenDraw::Image { retained, path, rect, .. } | ScreenDraw::ResizedImage { retained, path, rect, .. } => {
                     let Some((_, to)) = swaps.iter().find(|(from, _)| is_region(path, *rect, from)) else { continue };
-                    let Source::File { retained:None,path: p, rect: r, .. } = to else { return None };
+                    let Source::File { retained: to_retained, path: p, rect: r, .. } = to else { return None };
                     if r[2] != rect[2] || r[3] != rect[3] {
                         return None;
                     }
-                    (*path, *rect) = (p.clone(), *r);
+                    (*retained, *path, *rect) = (to_retained.clone(), p.clone(), *r);
                 }
                 ScreenDraw::Text { run, .. } => {
                     run.x += tx - fx;
@@ -601,5 +601,73 @@ mod tests {
             // Must point at the LAST occurrence in overlay (near the end, >= 4000).
             assert!(indexed[i].views[0].sprites.0 >= 4000);
         }
+    }
+
+    #[test]
+    fn retained_file_states_match_and_preserve_retained_across_swaps() {
+        let pixels = |index: u8| {
+            std::sync::Arc::new(civ3_ui::selection::FilePixels {
+                size: (32, 96),
+                row: 32,
+                indices: vec![index; 32 * 96],
+                palette: [[index; 3]; 256],
+            })
+        };
+        let state_a = crate::ui::FileState::new(pixels(10));
+        let state_b = crate::ui::FileState::new(pixels(20));
+        let src = |y: i32, st: &crate::ui::FileState| Source::File {
+            retained: Some(st.clone()),
+            path: "C:\\Civ3\\Art\\buttons.pcx".into(),
+            rect: [0, y, 32, 32],
+            mask: None,
+            palette: None,
+            opacity: 255,
+        };
+        let img = |y: i32, st: &crate::ui::FileState| ScreenDraw::Image {
+            retained: Some(st.clone()),
+            path: "C:\\Civ3\\Art\\buttons.pcx".into(),
+            rect: [0, y, 32, 32],
+            x: 100,
+            y: 200,
+            keyed: true,
+            clip: [0, 0, 1024, 768],
+            mask: None,
+            palette: None,
+            opacity: 255,
+        };
+        let resized = |y: i32, st: &crate::ui::FileState| ScreenDraw::ResizedImage {
+            retained: Some(st.clone()),
+            path: "C:\\Civ3\\Art\\buttons.pcx".into(),
+            rect: [0, y, 32, 32],
+            x: 100,
+            y: 200,
+            size: (64, 64),
+            sample_step: [32768, 32768],
+            keyed: true,
+            clip: [0, 0, 1024, 768],
+            mask: None,
+            palette: None,
+            opacity: 255,
+        };
+        let a = ControlArt {
+            pieces: vec![vec![
+                (NORMAL, src(0, &state_a)),
+                (HOVER, src(32, &state_b)),
+                (PRESSED, src(64, &state_b)),
+            ]],
+            ..art()
+        };
+        let f = Frame {
+            overlay_draws: 0..0,
+            draws: vec![img(0, &state_a), resized(0, &state_a)],
+            forms: vec![],
+            form_draws: vec![(0x500, 0..2)],
+            underlay_draws: vec![],
+        };
+        let looks = control_looks(&f, &a).expect("retained PCX buttons must match and swap states");
+        assert_eq!(looks.shown, NORMAL);
+        assert_eq!(looks.states.len(), 2);
+        assert_eq!(looks.states[0], (HOVER, vec![img(32, &state_b), resized(32, &state_b)]));
+        assert_eq!(looks.states[1], (PRESSED, vec![img(64, &state_b), resized(64, &state_b)]));
     }
 }

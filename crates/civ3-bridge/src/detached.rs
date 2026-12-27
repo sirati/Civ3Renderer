@@ -76,18 +76,21 @@ pub fn keep(frame: Frame, rect: [i32; 4], anchor: scene::PopupAnchor, click: (i3
         kept.push(new.clone());
         Some(kept)
     });
+    crate::presenter::WAKE.ring();
     serial
 }
 
 /// The viewer closed popup `serial` (`scene::Input::CloseDetached`).
 pub fn close(serial: u64) {
     KEPT.update(|kept| kept.map(|kept| kept.iter().filter(|k| k.serial != serial).cloned().collect()));
+    crate::presenter::WAKE.ring();
 }
 
 /// Every kept popup goes (a screen opened over the map, another game).
 pub fn close_all() {
     if let Some(kept) = KEPT.take().filter(|kept| !kept.is_empty()) {
         log::info!("detached popups: {} closed (the map is no longer shown)", kept.len());
+        crate::presenter::WAKE.ring();
     }
 }
 
@@ -245,7 +248,7 @@ mod live {
         if frame.draws.is_empty() || rect[2] <= 0 || rect[3] <= 0 {
             return give_up("an empty picture");
         }
-        log::info!("detached popups: tile box draws: {}", draws_text(&frame));
+        log::debug!("detached popups: tile box draws: {}", draws_text(&frame));
         let anchor = parts::click_anchor(ClickPopup::TileInfo, press.at, press.tile, crate::world_input::popup_tile(), press.zoomed_out, (rect[2], rect[3]));
         let serial = super::keep(frame, rect, anchor, press.at);
         if !crate::world_input::close_click_popup_now(game) {

@@ -80,7 +80,7 @@ pub struct PublishStats {
 enum Sink {
     InProcess { assets: tile_viewer::Assets, driver: Driver },
     Native(Native),
-    External(viewer_transport::Client),
+    External(Arc<viewer_transport::Client>),
 }
 
 /// What hands updates to the viewer at once, from any thread ([`push`]).
@@ -88,16 +88,32 @@ enum Push {
     InProcess(scene::Pusher),
     #[cfg(all(windows, target_arch = "x86"))]
     Native(wine_unixlib::pe::UnixLib),
+    External(std::sync::Weak<viewer_transport::Client>),
 }
 
 static PUSH: std::sync::OnceLock<Push> = std::sync::OnceLock::new();
+/// Lock-free outbound mailbox for fire-and-forget updates (such as
+/// `scene::Update::Walk`) enqueued from the game thread without encoding or
+/// executing unixlib syscalls on that thread; drained by `civ3r-heartbeat`.
+static PUSH_QUEUE: std::sync::LazyLock<handoff::Mailbox<Update>> = std::sync::LazyLock::new(handoff::Mailbox::new);
+static PUSH_WAKE: handoff::Wake = handoff::Wake::new();
 static HEARTBEAT_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HEARTBEAT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an immediate out-of-band push channel is configured for this
+/// presenter (in-process, native with `LIMIT_PUSH`, or external viewer).
+pub fn push_available() -> bool {
+    match PUSH.get() {
+        Some(Push::External(client)) => client.upgrade().is_some(),
+        Some(_) => true,
+        None => false,
+    }
+}
 
 /// Hands `updates` to the viewer now, from any thread, not with the
 /// publisher's next round (what must not wait for it: a unit's walk,
 /// `scene::Update::Walk`). False without a viewer that takes them so (an
-/// external one, an older native library): the scene's motions then stay.
+/// older native library, or a disconnected external viewer).
 pub fn push(updates: Vec<Update>) -> bool {
     match PUSH.get() {
         Some(Push::InProcess(pusher)) => pusher.send(updates),
@@ -107,38 +123,76 @@ pub fn push(updates: Vec<Update>) -> bool {
             let mut args = civ3r_native::Publish { scene: wine_unixlib::pe::buffer(&bytes) };
             lib.call(civ3r_native::CALL_PUSH, &mut args) == 0
         }
+        Some(Push::External(client)) => client.upgrade().is_some_and(|c| c.push(&updates)),
         None => false,
     }
 }
 
+/// Queues `update` onto the lock-free push mailbox and wakes the background
+/// pusher thread (`civ3r-heartbeat`) so game-thread hooks never encode wire
+/// bytes or invoke `CALL_PUSH` synchronously.
+pub fn enqueue_push(update: Update) {
+    PUSH_QUEUE.send(update);
+    PUSH_WAKE.ring();
+}
+
+/// Drains every queued push update, keeping only the newest `Update::Walk` per
+/// unit key while preserving order across distinct keys and other updates.
+pub(crate) fn coalesce_pushed(updates: impl IntoIterator<Item = Update>) -> Vec<Update> {
+    let mut out: Vec<Update> = Vec::new();
+    for update in updates {
+        if let Update::Walk(ref walk) = update
+            && let Some(slot) = out.iter_mut().find(|existing| matches!(existing, Update::Walk(w) if w.key == walk.key))
+        {
+            *slot = update;
+            continue;
+        }
+        out.push(update);
+    }
+    out
+}
+
+/// Drains the global lock-free push mailbox (`PUSH_QUEUE`).
+pub(crate) fn drain_pending_pushes() -> Vec<Update> {
+    coalesce_pushed(PUSH_QUEUE.drain())
+}
+
 /// Whether the decoupled heartbeat thread is delivering `Update::Host` via
 /// [`push`] (so the publisher thread does not need to send redundant heartbeats
-/// unless push is unavailable, e.g. external viewer or older native library).
+/// unless push is unavailable, e.g. older native library).
 pub fn heartbeat_active() -> bool {
     HEARTBEAT_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Starts a lightweight background thread (`civ3r-heartbeat`) that periodically
-/// pushes `Update::Host` via [`push`] so slow scene-building rounds on the
-/// publisher thread never cause false "host appears busy" warnings. Stops
-/// cleanly when `SESSION.ending()` becomes true.
+/// Starts a lightweight background thread (`civ3r-heartbeat`) that drains
+/// queued out-of-band pushes (such as `Update::Walk`) immediately via
+/// `PUSH_WAKE` and periodically pushes `Update::Host` via [`push`] so slow
+/// scene-building rounds on the publisher thread never cause false "host
+/// appears busy" warnings. Stops cleanly when `SESSION.ending()` becomes true.
 pub fn start_heartbeat(interval: std::time::Duration, in_process: bool) {
     if HEARTBEAT_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     let spawned = std::thread::Builder::new().name("civ3r-heartbeat".into()).spawn(move || {
+        let mut next_host = std::time::Instant::now() + interval;
         while !crate::session_end::SESSION.ending() {
-            std::thread::sleep(interval);
-            if crate::session_end::SESSION.ending() {
-                break;
+            let pending = drain_pending_pushes();
+            if !pending.is_empty() {
+                push(pending);
             }
-            if PUSH.get().is_some() {
-                let render_errors = if in_process { 0 } else { render_errors::total() as u32 };
-                let status = scene::HostStatus { render_errors, ..crate::heartbeat::status() };
-                if push(vec![Update::Host(status)]) {
-                    HEARTBEAT_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+            let now = std::time::Instant::now();
+            if now >= next_host {
+                next_host = now + interval;
+                if push_available() {
+                    let render_errors = if in_process { 0 } else { render_errors::total() as u32 };
+                    let status = scene::HostStatus { render_errors, ..crate::heartbeat::status() };
+                    if push(vec![Update::Host(status)]) {
+                        HEARTBEAT_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }
             }
+            let wait = next_host.saturating_duration_since(std::time::Instant::now()).min(crate::BOUNDED_WAIT);
+            PUSH_WAKE.wait(wait);
         }
         HEARTBEAT_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     });
@@ -225,8 +279,9 @@ impl Presenter {
         if token.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "CIV3R_VIEWER_TOKEN must not be empty"));
         }
-        let client = viewer_transport::Client::connect(address, &token, fullscreen)?;
+        let client = Arc::new(viewer_transport::Client::connect(address, &token, fullscreen)?);
         client.wake_on_input(&WAKE);
+        let _ = PUSH.set(Push::External(Arc::downgrade(&client)));
         Ok(Self::remote(Sink::External(client)))
     }
 
@@ -543,7 +598,7 @@ impl Presenter {
             Sink::InProcess { driver, .. } => driver.send(close),
             // (Pushed when the library takes pushes: never busy.)
             Sink::Native(n) => n.publish(&close).0 || push(close),
-            Sink::External(client) => client.publish(&close).0,
+            Sink::External(client) => client.publish(&close).0 || client.push(&close),
         }
     }
 
@@ -1117,7 +1172,7 @@ mod tests {
             write_message(&mut stream, &Message::Input(scene::wire::encode_input(&[Input::Resized { width: 2, height: 1 }]))).unwrap();
             advance.recv_timeout(Duration::from_secs(5)).unwrap();
         });
-        let client = Client::connect(address, TOKEN, true).unwrap();
+        let client = std::sync::Arc::new(Client::connect(address, TOKEN, true).unwrap());
         let mut presenter = Presenter::remote(Sink::External(client));
         assert_eq!(presenter.max_texture(), Some(8192));
         presenter.reserve(19, 7);
@@ -1157,6 +1212,34 @@ mod tests {
         }
         assert!(presenter.take_input().is_empty(), "disconnect must emit Quit once");
         assert!(!presenter.publish(Scene { tick: 18, ..Default::default() }));
+    }
+
+    #[test]
+    fn external_push_delivers_walk_while_scene_is_busy_and_clears_after_drop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let host = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = accept(stream, TOKEN, 8192).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let Message::Scene { serial, .. } = read_message(&mut stream).unwrap() else { panic!("expected scene") };
+            let Message::Push(bytes) = read_message(&mut stream).unwrap() else { panic!("expected push") };
+            let updates = scene::wire::decode_updates(&bytes).unwrap();
+            assert!(matches!(updates.as_slice(), [scene::Update::Walk(w)] if w.key == 9));
+            write_message(&mut stream, &Message::SceneTaken(serial)).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        let client = std::sync::Arc::new(Client::connect(address, TOKEN, false).unwrap());
+        let weak = std::sync::Arc::downgrade(&client);
+        let mut presenter = Presenter::remote(Sink::External(client));
+        assert!(presenter.publish(Scene { tick: 5, ..Default::default() }));
+        let walk = scene::Walk { key: 9, serial: 1, origin: (64, 32), tiles: vec![scene::WalkTile { start_ms: 10, way: (64, 32), ms: 100 }], planned: 0 };
+        assert!(weak.upgrade().is_some_and(|c| c.push(&[scene::Update::Walk(walk)])));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(presenter);
+        assert!(weak.upgrade().is_none(), "dropping Presenter must release Client immediately");
+        host.join().unwrap();
     }
 }
 

@@ -47,7 +47,7 @@ path = "../civ3r-process"
 
 [target."cfg(unix)".dependencies.function-keys]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [target."cfg(unix)".dependencies.rustix]
 version = "1"

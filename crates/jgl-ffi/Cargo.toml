@@ -19,11 +19,11 @@ path = "../jgl"
 
 [dependencies.inproc]
 git = "https://github.com/sirati/inproc-rs.git"
-rev = "c6b2bac2ef33712075eeab8f5b1fb2f5be34ba2f"
+rev = "3d0e5ced27cfc9a92eb0adb4fe8e33f093756ebd"
 
 [dependencies.handoff]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
+rev = "da2bcf108dcf12bd2d10cb0cb39429e46ff9f569"
 
 [dependencies.log]
 workspace = true

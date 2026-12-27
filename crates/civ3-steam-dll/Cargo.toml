@@ -22,8 +22,8 @@ log = { workspace = true }
 
 [dependencies.wine-unixlib]
 git = "https://github.com/sirati/wine-unixlib-rs.git"
-rev = "928d49d7ef3d9420e808d9313e5110e75a91bea5"
+rev = "7d77064068689418981cdc8c0efbf296d609b8ef"
 
 [dependencies.inproc]
 git = "https://github.com/sirati/inproc-rs.git"
-rev = "c6b2bac2ef33712075eeab8f5b1fb2f5be34ba2f"
+rev = "3d0e5ced27cfc9a92eb0adb4fe8e33f093756ebd"

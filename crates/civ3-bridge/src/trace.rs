@@ -55,8 +55,16 @@ thread_local! {
 /// The request server wants a copy of the recording: the game's thread
 /// publishes one with its next draw and clears this.
 static WANT_FRAMES: AtomicBool = AtomicBool::new(false);
+/// Whether a trace request is currently active (`civ3-trace.request` exists).
+/// While false, `record_map` and `record_colored` perform zero guarded memory
+/// reads and allocate zero `Draw` entries on the game thread.
+static TRACING_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// That copy, with when it was made.
 static FRAMES: handoff::Latest<(std::time::Instant, State)> = handoff::Latest::new();
+
+pub(crate) fn tracing_active() -> bool {
+    TRACING_ACTIVE.load(Ordering::Relaxed)
+}
 
 fn publish_if_wanted() {
     if WANT_FRAMES.swap(false, Ordering::AcqRel) {
@@ -88,6 +96,14 @@ pub(crate) fn in_map_pass() -> bool {
     STATE.with_borrow(|s| s.depth > 0)
 }
 
+/// Fast path for `DrawOnMap` when tracing is inactive: bumps `SPRITE_CALLS`
+/// and reports whether a map redraw is active without allocating `params` or
+/// running guarded memory reads.
+pub(crate) fn note_map_blit() -> bool {
+    SPRITE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    in_map_pass()
+}
+
 /// A map blit of jgl's sprite group (`ui_trace::on_blit`): `draw_on_map`
 /// ("map") or its blend-table form ("blend") onto `map_renderer`, with
 /// the wrapper's own arguments. Records it and reports whether it belongs
@@ -102,12 +118,18 @@ pub(crate) fn record_map(map_renderer: u32, sprite: u32, x: u32, y: u32, params:
 /// A colour-table blit of jgl's sprite group (`draw_with_color_table`),
 /// resolved against the map renderer of the redraw in progress.
 pub(crate) fn record_colored(sprite: u32, x: u32, y: u32, params: Vec<u32>) {
+    if !tracing_active() {
+        return;
+    }
     let mr = STATE.with_borrow(|s| s.frame.as_ref().map(|f| f.0)).unwrap_or(0);
     record(mr, sprite, x, y, params, "colored");
 }
 
 /// Records a draw and reports whether it belongs to the main map pass.
 fn record(map_renderer: u32, sprite: u32, x: u32, y: u32, params: Vec<u32>, kind: &'static str) -> bool {
+    if !tracing_active() {
+        return STATE.with_borrow(|s| s.depth > 0);
+    }
     let in_map = STATE.with_borrow_mut(|s| {
         let in_map = s.depth > 0;
         if let Some((_, frame, at)) = s.frame.as_mut() {
@@ -216,11 +238,17 @@ pub fn install(game: Civ3) -> Result<Tracer, inproc::hook::HookError> {
         });
         if first {
             crate::ui_trace::map_redraw(call.map_renderer);
+            let active = tracing_active();
             STATE.with_borrow_mut(|s| {
-                if let Some((mr, draws, _)) = s.frame.take() {
-                    s.previous = Some((mr, draws));
+                if active {
+                    if let Some((mr, draws, _)) = s.frame.take() {
+                        s.previous = Some((mr, draws));
+                    }
+                    s.frame = Some((call.map_renderer, Vec::new(), std::time::Instant::now()));
+                } else if s.frame.is_some() || s.previous.is_some() {
+                    s.frame = None;
+                    s.previous = None;
                 }
-                s.frame = Some((call.map_renderer, Vec::new(), std::time::Instant::now()));
             });
         }
         // With the game's map rendering switched off its sprites are not
@@ -248,8 +276,10 @@ async fn serve_requests(game: Civ3) {
         crate::ui_trace::serve_pixel_audit();
         if !request_path().exists() {
             asked = None;
+            TRACING_ACTIVE.store(false, Ordering::Release);
             continue;
         }
+        TRACING_ACTIVE.store(true, Ordering::Release);
         let asked = *asked.get_or_insert_with(std::time::Instant::now);
         WANT_FRAMES.store(true, Ordering::Release);
         let copy = FRAMES.load().filter(|c| c.0 >= asked);
@@ -277,6 +307,7 @@ async fn serve_requests(game: Civ3) {
             Err(e) => log::error!("writing trace: {e}"),
         }
         let _ = std::fs::remove_file(request_path());
+        TRACING_ACTIVE.store(false, Ordering::Release);
         WANT_FRAMES.store(false, Ordering::Release);
     }
 }

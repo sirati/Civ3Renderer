@@ -19,9 +19,29 @@ type Known = HashMap<String, Vec<([i32; 4], bool)>>;
 
 static KNOWN: handoff::Latest<Known> = handoff::Latest::new();
 
+/// Whether `path` can participate in game-thread index replacement, `tile_under`
+/// frame tinting, or `variant_blit` index-254 checks. Pure map, terrain, city,
+/// unit, flic, and wonder-splash PCX loads never need retained pixel copies on
+/// the game thread inside `pcx_read_file`.
+pub(crate) fn needs_retained_pixels(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    if lower.ends_with("art/terrain/territory.pcx") || lower.ends_with("art/units/units_32.pcx") {
+        return true;
+    }
+    let has_dir = |dir: &str| lower.starts_with(dir) || lower.contains(&format!("/{dir}"));
+    !(has_dir("art/terrain/")
+        || has_dir("art/cities/")
+        || has_dir("art/units/")
+        || has_dir("art/flics/")
+        || has_dir("art/wonder splash/"))
+}
+
 /// Retain decoded input at file load, before the game releases its image.
 /// Queries do no file I/O and never consult placeholder sprite storage.
-pub(crate) fn decoded(image: u32, ct: u32)->Option<Arc<GameFile>> {
+pub(crate) fn decoded(path: &str, image: u32, ct: u32)->Option<Arc<GameFile>> {
+    if !needs_retained_pixels(path) {
+        return None;
+    }
     let (w,h,row,indices)=civ3_sys::ui_hooks::obj::image_indices(image)?;
     let colors=civ3_sys::ui_hooks::obj::image_color_entries(image).or_else(|| civ3_sys::ui_hooks::color_table_entries(ct,0,256))?;
     let palette=std::array::from_fn(|i| { let c=colors[i]; [c as u8,(c>>8) as u8,(c>>16) as u8] });
@@ -121,5 +141,30 @@ mod tests {
         assert!(!region_opaque(&image, [0, 1, 1, 3]), "index 254 too");
         assert!(!region_opaque(&image, [2, 2, 3, 3]), "beyond the image");
         assert!(!region_opaque(&image, [0, 0, 0, 2]), "nothing");
+    }
+
+    #[test]
+    fn skips_non_ui_map_and_unit_pcx_pixel_copies_while_retaining_ui_and_data_sheets() {
+        for retained in [
+            "C:\\Civ3\\Art\\Terrain\\Territory.pcx",
+            "Art/Units/units_32.pcx",
+            "C:\\Civ3\\Art\\resources.pcx",
+            "C:\\Civ3\\Art\\Advisors\\foreignTab.pcx",
+            "C:\\Civ3\\Art\\popupborders.pcx",
+            "C:\\Civ3\\Art\\City View\\Backgrounds\\G-LRG.pcx",
+            "Art/interface/NormButtons.pcx",
+        ] {
+            assert!(needs_retained_pixels(retained), "expected retained pixels for {retained}");
+        }
+        for skipped in [
+            "C:\\Civ3\\Art\\Terrain\\xtgc.pcx",
+            "Art/Terrain/FogOfWar.pcx",
+            "C:\\Civ3\\Art\\Cities\\rAMER.pcx",
+            "C:\\Civ3\\Art\\Units\\Palettes\\ntp00.pcx",
+            "C:\\Civ3\\Art\\Flics\\x.pcx",
+            "C:\\Civ3\\Art\\Wonder Splash\\Pyramids.pcx",
+        ] {
+            assert!(!needs_retained_pixels(skipped), "expected skip for {skipped}");
+        }
     }
 }

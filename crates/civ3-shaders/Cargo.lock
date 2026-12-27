@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "glass-shaders"
 version = "0.1.0"
-source = "git+https://github.com/sirati/glass-shader-rs.git?rev=dfb7f24d323028ef248e547f3dc724770a5f42fc#dfb7f24d323028ef248e547f3dc724770a5f42fc"
+source = "git+https://github.com/sirati/glass-shader-rs.git?rev=eea84bee4487737af7bed74c7e4f5ff0d658efd3#eea84bee4487737af7bed74c7e4f5ff0d658efd3"
 dependencies = [
  "glass-shared",
  "spirv-std",
@@ -64,7 +64,7 @@ dependencies = [
 [[package]]
 name = "glass-shared"
 version = "0.1.0"
-source = "git+https://github.com/sirati/glass-shader-rs.git?rev=dfb7f24d323028ef248e547f3dc724770a5f42fc#dfb7f24d323028ef248e547f3dc724770a5f42fc"
+source = "git+https://github.com/sirati/glass-shader-rs.git?rev=eea84bee4487737af7bed74c7e4f5ff0d658efd3#eea84bee4487737af7bed74c7e4f5ff0d658efd3"
 dependencies = [
  "bytemuck",
 ]
@@ -78,7 +78,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "marker-shaders"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=fad641b0937a49d74da15e4e5a3677297d49c0d7#fad641b0937a49d74da15e4e5a3677297d49c0d7"
 dependencies = [
  "spirv-std",
 ]
@@ -157,7 +157,7 @@ dependencies = [
 [[package]]
 name = "tile-render-shaders"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=da2bcf108dcf12bd2d10cb0cb39429e46ff9f569#da2bcf108dcf12bd2d10cb0cb39429e46ff9f569"
 dependencies = [
  "spirv-std",
  "tile-render-shared",
@@ -166,7 +166,7 @@ dependencies = [
 [[package]]
 name = "tile-render-shared"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c#e20a05ab4e41d72033327915162a2f5c563fa18c"
+source = "git+https://github.com/sirati/tilerenderer.git?rev=da2bcf108dcf12bd2d10cb0cb39429e46ff9f569#da2bcf108dcf12bd2d10cb0cb39429e46ff9f569"
 dependencies = [
  "bytemuck",
 ]
@@ -180,7 +180,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "viewer-shaders"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=fad641b0937a49d74da15e4e5a3677297d49c0d7#fad641b0937a49d74da15e4e5a3677297d49c0d7"
 dependencies = [
  "marker-shaders",
  "spirv-std",

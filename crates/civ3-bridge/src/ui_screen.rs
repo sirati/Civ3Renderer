@@ -677,7 +677,7 @@ mod tests {
 
     /// The sprite tables of a compile, as the two sides compare them.
     fn tables(c: &Compiled) -> (Vec<String>, Vec<(u32, u32, i32, i32, u32)>) {
-        (c.sprite_names.clone(), c.atlas.sprites.iter().map(|s| (s.width, s.height, s.anchor_x, s.anchor_y, s.downscaled)).collect())
+        (c.sprite_names.to_vec(), c.atlas.sprites.iter().map(|s| (s.width, s.height, s.anchor_x, s.anchor_y, s.downscaled)).collect())
     }
 
     /// `art`'s description compiled whole and as a growth, with pixels (the

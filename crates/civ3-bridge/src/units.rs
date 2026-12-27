@@ -1260,7 +1260,7 @@ pub fn place_sliding(
     rings: Option<&crate::rings::Rings>, memory: &mut UnitMemory, scene: &mut Scene,
     accessibility: &viewer_settings::accessibility::Accessibility,
     sliding: &HashMap<i32, crate::unit_slides::Shown>,
-    selected: Option<i32>,
+    _selected: Option<i32>,
 ) {
     let (units_pass, under_units) = unit_passes(compiled);
     // (A description without unit layers: all free.)
@@ -1274,10 +1274,6 @@ pub fn place_sliding(
         slid = slid_units(&world.units, sliding, &mut memory.slide_tiles);
         slid.iter().collect()
     };
-    // Units on a walk, and the selected unit (whose walk may start at any
-    // moment, told to the renderer at once): told as moved with what draws
-    // them.
-    let moved = |u: &Civ3Unit| sliding.contains_key(&u.id) || selected == Some(u.id);
     let slots = if layered { slots(world, view, &units, (shape.cols, shape.rows)) } else { vec![None; units.len()] };
     log::trace!("units: {} on layers, {} as free sprites", slots.iter().filter(|s| s.is_some()).count(), slots.iter().filter(|s| s.is_none()).count());
     memory.begin();
@@ -1289,7 +1285,12 @@ pub fn place_sliding(
         // (Its free sprites follow each other: the range of a unit to be moved.)
         let first = scene.sprites.len() as u32;
         let mut cells = Vec::new();
-        free_tail |= accessibility.hud_scale() != 1.0 || slot.is_none() || pieces.iter().any(|p| smoke_set(compiled, p).is_some());
+        // Selection cursor smoke is a ground glow emitted under Pass 7
+        // (`under_units`), so hiding/showing the cursor on move start never
+        // toggles `free_tail` and migrates every following unit off the layers.
+        free_tail |= accessibility.hud_scale() != 1.0
+            || slot.is_none()
+            || pieces.iter().any(|p| p.part != Part::Cursor && smoke_set(compiled, p).is_some());
         for p in pieces {
             // Inverting rings under the units (a layer cannot invert).
             let Some(slot) = slot.filter(|_| !free_tail && p.part != Part::Ring) else {
@@ -1307,11 +1308,16 @@ pub fn place_sliding(
             let dy = wrapped_offset(p.at.1 - (32 * u.y + oy), world.wrap_y, 32 * world.height);
             scene.set_offset(index, col, row, (dx, dy));
             cells.push((index as u32, col, row));
+            if p.part == Part::Cursor
+                && let Some(smoke) = smoke_free_sprite(compiled, &p, under_units)
+            {
+                scene.sprites.push(smoke);
+            }
         }
-        if moved(u) {
-            // Drawn where any unit is, at the game's depth (its tile's row,
-            // a moving unit over the one under it); the renderer moves these
-            // along the unit's walk (`scene::Motion`).
+        // Emit a `scene::Motion` for every visible unit so non-selected AI
+        // units begin GPU interpolation immediately when `Update::Walk`
+        // arrives, without waiting up to 33 ms for a bridge publish cycle.
+        if !cells.is_empty() || scene.sprites.len() as u32 > first {
             scene.motions.push(scene::Motion { key: u.id as u32, sprites: (first, scene.sprites.len() as u32), cells, anchor: u.pixel });
         }
     }
@@ -2587,7 +2593,9 @@ mod tests {
             place_sliding(world, &view, &mut art, &compiled, None, &mut UnitMemory::default(), &mut scene, &Default::default(), sliding, selected(world));
             // The renderer's move along the walk (`tile_viewer::piece_motions`).
             for m in scene.motions.clone() {
-                tile_viewer::move_motion(&mut scene, &m, *walk);
+                if m.key == 1 {
+                    tile_viewer::move_motion(&mut scene, &m, *walk);
+                }
             }
             let camera = tile_viewer::scene_cameras(&scene, viewport, crate::scene_map::OVERHANG)[0];
             let mut drawn = tile_viewer::scene_world(&compiled, &scene);
@@ -2668,7 +2676,7 @@ mod tests {
                 let refs: Vec<&Civ3Unit> = world.units.iter().collect();
                 let mut slots = slots(&world, &view, &refs, (layered.shape.cols, layered.shape.rows));
                 assert_eq!(slots.iter().filter(|s| s.is_some()).count(), 5, "five units fit the ordinary layer prefix");
-                if let Some(first_smoke) = world.units.iter().position(|u| pieces(&world, &mut art, u, None).iter().any(|p| smoke_set(&compiled, p).is_some())) {
+                if let Some(first_smoke) = world.units.iter().position(|u| pieces(&world, &mut art, u, None).iter().any(|p| p.part != Part::Cursor && smoke_set(&compiled, p).is_some())) {
                     slots[first_smoke..].fill(None);
                 }
                 let mut free = layered.sprites.iter().filter(|s| s.blend == scene::SpriteBlend::Alpha);
@@ -2769,8 +2777,8 @@ mod tests {
         let mut scene = mapper.scene(&world, &view, (1100, 600), 0);
         scene.sprites.push(scene::FreeSprite::default());
         place_sliding(&world, &view, &mut art, &compiled, None, &mut UnitMemory::default(), &mut scene, &Default::default(), &sliding, None);
-        assert_eq!(scene.motions.len(), 1);
-        let m = &scene.motions[0];
+        assert_eq!(scene.motions.len(), 2, "every visible unit receives a motion for immediate GPU walk start");
+        let m = scene.motions.iter().find(|m| m.key == 1).expect("moving unit motion");
         assert_eq!((m.key, m.anchor), (1, from));
         assert_eq!(m.sprites, (1, 1), "nothing free: both on their layers, at the game's depth");
         let body = pieces(&world, &mut art, &Civ3Unit { pixel: from, ..world.units[1].clone() }, None);
@@ -3294,6 +3302,145 @@ group = "smoke"
         needed.add_file(&mut art, rel, 0);
         assert!(!needed.stills.contains_key(&file.path), "add_file must remove stale stills entry");
         assert!(needed.files.contains_key(&file.path), "add_file must promote file to whole files map");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn place_sliding_emits_motions_for_non_selected_units_and_keeps_layers_under_smoky_cursor() {
+        let tmp = std::env::temp_dir().join(format!("civ3-units-motion-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Minimal 8-direction FLC files (9 chunks: 8 directions * 1 frame + 1,
+        // enough for block 0..7) for a warrior body and a cursor.
+        let make_flc = || {
+            let frames = 16u16;
+            let mut flc = vec![0u8; 128 + frames as usize * 16];
+            flc[4..6].copy_from_slice(&0xAF12u16.to_le_bytes());
+            flc[6..8].copy_from_slice(&frames.to_le_bytes());
+            flc[8..10].copy_from_slice(&4u16.to_le_bytes());
+            flc[10..12].copy_from_slice(&4u16.to_le_bytes());
+            flc[12..14].copy_from_slice(&8u16.to_le_bytes());
+            flc[80..84].copy_from_slice(&128u32.to_le_bytes());
+            for i in 0..frames as usize {
+                let off = 128 + i * 16;
+                flc[off..off + 4].copy_from_slice(&16u32.to_le_bytes());
+                flc[off + 4..off + 6].copy_from_slice(&0xF1FAu16.to_le_bytes());
+            }
+            flc
+        };
+        let write = |rel: &str, data: &[u8]| {
+            let full = tmp.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, data).unwrap();
+        };
+        write("Text/PediaIcons.txt", b"#ANIMNAME_PRTO_Warrior\nWarrior\n");
+        write("Art/Units/Warrior/Warrior.ini", b"[Animations]\nDEFAULT=WarriorDefault.flc\n");
+        write("Art/Units/Warrior/WarriorDefault.flc", &make_flc());
+        write(CURSOR_FLC, &make_flc());
+
+        let desc = r#"
+grid = { layout = "staggered", step = [64, 32] }
+[images.body]
+source = "solid:200,100,50,255:8x8"
+[images.cursor]
+source = "solid:255,255,255,255:8x8"
+[images.smoke]
+source = "solid:128,128,128,255:8x8"
+[sheets.body]
+image = "body"
+cell = [8, 8]
+group = "UnitAnim@Art/Units/Warrior/WarriorDefault.flc"
+[sheets.cursor]
+image = "cursor"
+cell = [8, 8]
+group = "UnitAnim@Art/Animations/Cursor/Cursor.flc"
+[sheets.cursor_smoke]
+image = "smoke"
+cell = [8, 8]
+group = "UnitSmokeAnim@Art/Animations/Cursor/Cursor.flc"
+[sheets.body_s]
+image = "body"
+cell = [8, 8]
+group = "UnitArt@Art/Units/Warrior/WarriorDefault.flc"
+[sheets.cursor_s]
+image = "cursor"
+cell = [8, 8]
+group = "UnitArt@Art/Animations/Cursor/Cursor.flc"
+[sheets.cursor_smoke_s]
+image = "smoke"
+cell = [8, 8]
+group = "UnitSmoke@Art/Animations/Cursor/Cursor.flc"
+[[layers]]
+name = "unit_cursor"
+pass = 7
+per_cell_offset = true
+sets = ["UnitAnim@Art/Animations/Cursor/Cursor.flc/*"]
+palettes = true
+[[layers]]
+name = "unit_body"
+pass = 7
+per_cell_offset = true
+sets = ["UnitAnim@Art/Units/Warrior/WarriorDefault.flc/*"]
+palettes = true
+"#;
+        let compiled = crate::assets::compile(desc, GameFiles::with_roots(vec![tmp.clone()])).unwrap();
+        let (width, height) = (16, 16);
+        let at = |id, x: i32, y: i32| Civ3Unit {
+            id,
+            x,
+            y,
+            civ: 1,
+            unit_type: 0,
+            pixel: (64 * x + 64, 32 * y + 32),
+            animation: 1,
+            direction: 0,
+            frame: 0,
+            visible: true,
+            ..Default::default()
+        };
+        let mut world = Civ3World {
+            width,
+            height,
+            player: 1,
+            color_tables: vec![0, 0],
+            unit_type_keys: vec!["PRTO_Warrior".into()],
+            unit_type_stats: vec![[1, 1, 1, 0, 0, 0, 0]],
+            experience_hit_points: vec![3],
+            tiles: vec![crate::world::Civ3Tile { city: -1, ..Default::default() }; (width * height / 2) as usize],
+            units: vec![at(10, 4, 2), at(20, 4, 4)],
+            selection: Some((10, 0)),
+            ..Default::default()
+        };
+        let view = Civ3View { tile_x: (0, width - 1), tile_y: (0, height - 1), ..Default::default() };
+        let mut art = UnitArt::new(GameFiles::with_roots(vec![tmp.clone()]));
+        let body_layer = compiled.layer_index("unit_body").unwrap();
+        let cursor_piece = pieces(&world, &mut art, &world.units[0], None)
+            .into_iter()
+            .find(|p| p.part == Part::Cursor)
+            .expect("selected unit has cursor piece");
+        assert!(smoke_set(&compiled, &cursor_piece).is_some(), "fixture cursor must have non-empty smoke");
+
+        // With smoky selection cursor visible on unit 10, unit 20 (non-selected AI)
+        // must STILL stay on Pass 7 `unit_body` AND receive a `scene::Motion`.
+        let mut scene_selected = Scene::empty(scene::WorldShape { cols: 8, rows: 16, wrap_x: false, wrap_y: false }, compiled.layers.len());
+        place_sliding(&world, &view, &mut art, &compiled, None, &mut UnitMemory::default(), &mut scene_selected, &Default::default(), &HashMap::new(), Some(10));
+        assert!(scene_selected.motions.iter().any(|m| m.key == 20), "non-selected unit must already be in scene.motions");
+        let unit10_motion = scene_selected.motions.iter().find(|m| m.key == 10).unwrap();
+        assert_eq!(unit10_motion.sprites.1 - unit10_motion.sprites.0, 1, "cursor smoke emitted as single under-units free sprite");
+        assert_eq!(scene_selected.sprites[unit10_motion.sprites.0 as usize].blend, scene::SpriteBlend::PaletteAlpha256);
+        let unit20_motion_selected = scene_selected.motions.iter().find(|m| m.key == 20).unwrap();
+        assert!(unit20_motion_selected.cells.contains(&(body_layer as u32, 2, 4)), "subsequent unit stays on Pass 7 layer despite smoky cursor");
+        assert_eq!(unit20_motion_selected.sprites.0, unit20_motion_selected.sprites.1, "subsequent unit must not migrate to free_tail");
+
+        // Hiding the selection cursor (as happens on move start) must keep unit 20
+        // on the exact same Pass 7 layer without toggling `free_tail`.
+        world.selection = None;
+        let mut scene_hidden = Scene::empty(scene::WorldShape { cols: 8, rows: 16, wrap_x: false, wrap_y: false }, compiled.layers.len());
+        place_sliding(&world, &view, &mut art, &compiled, None, &mut UnitMemory::default(), &mut scene_hidden, &Default::default(), &HashMap::new(), None);
+        let unit20_motion_hidden = scene_hidden.motions.iter().find(|m| m.key == 20).unwrap();
+        assert_eq!(unit20_motion_hidden.cells, unit20_motion_selected.cells, "hiding smoky cursor must not migrate subsequent units");
+        assert_eq!(unit20_motion_hidden.sprites.0, unit20_motion_hidden.sprites.1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

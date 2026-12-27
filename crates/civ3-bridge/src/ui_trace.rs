@@ -676,7 +676,7 @@ fn color_rgb(c: civ3_sys::control_art::Color) -> [u8; 3] {
 /// completed Present. Reader refreshes cannot expose an in-progress group.
 #[derive(Default)]
 struct CommittedCapture {
-    model: UiModel,
+    model: std::sync::Arc<UiModel>,
     native: std::sync::Arc<NativeUi>,
     presented: Option<crate::city_screen::Presented>,
     /// The shown frame's revision the native interface was last sampled
@@ -730,10 +730,10 @@ impl CommittedCapture {
                 if changed { self.native = std::sync::Arc::new(native); }
             }
             changed |= self.presented != presented;
-            self.model = model.snapshot();
+            self.model = std::sync::Arc::new(model.snapshot());
             self.presented = presented;
         }
-        (UiView { model: self.model.snapshot(), native: self.native.clone(), stats: model.stats(), presented: self.presented }, changed)
+        (UiView { model: self.model.clone(), native: self.native.clone(), stats: model.stats(), presented: self.presented }, changed)
     }
 }
 
@@ -746,7 +746,7 @@ thread_local! {
 /// for a newer one (`WANT_VIEW`). Readers never wait for the game's thread.
 struct UiView {
     /// `UiModel::snapshot`: composes the screen and knows the sprites.
-    model: UiModel,
+    model: std::sync::Arc<UiModel>,
     native: std::sync::Arc<NativeUi>,
     stats: (usize, usize, usize),
     /// What the game showed with the last present mirrored in `model`.
@@ -863,6 +863,21 @@ pub fn committed_frame_now() -> Option<Frame> {
     with_model(false, |m| m.committed_frame())
 }
 
+/// On the game's thread only: the shown frame revision as of the last
+/// completed present (`UiModel::shown_revision`).
+pub fn shown_revision_now() -> Option<u64> {
+    with_model(false, |m| m.shown_revision())
+}
+
+/// On the game's thread only: the look art of `control` against the mirror's
+/// live sprite table (used before dismissing an auto-queued report popup).
+pub(crate) fn control_art_now(
+    sites: &civ3_sys::controls::Sites,
+    control: &civ3_sys::controls::Control,
+) -> Option<crate::looks::ControlArt> {
+    with_model(false, |m| control_art(m, sites, control)).flatten()
+}
+
 /// On the game's thread only: canvas `canvas` (of a form of class
 /// `vtable`) as it is drawn now (`UiModel::canvas_frame`).
 pub fn canvas_frame_now(canvas: u32, vtable: u32) -> Option<Frame> {
@@ -878,11 +893,7 @@ fn view() -> Option<std::sync::Arc<UiView>> {
 
 fn compose_with(view: &UiView, skipping: Option<bool>) -> Frame {
     match skipping {
-        Some(on) => {
-            let mut model = view.model.snapshot();
-            model.set_skipping(on);
-            model.committed_frame()
-        }
+        Some(on) => view.model.committed_frame_with_skipping(on),
         None => view.model.committed_frame(),
     }
 }
@@ -1294,13 +1305,15 @@ fn install_hooks(game: &Civ3, jgl: u32) -> Result<UiTracer, HookError> {
             if let Some(path) = path.as_deref() { note_data_image(c.image, path); }
             with_skipper(|s| s.loaded(c.image));
             if let (Some(path), Some(size)) = (path, obj::image_size(c.image)) {
-                let pixels=crate::ui_opacity::decoded(c.image,c.ct);
+                let want_pixels = crate::ui_opacity::needs_retained_pixels(&path);
+                let pixels = want_pixels.then(|| crate::ui_opacity::decoded(&path, c.image, c.ct)).flatten();
                 crate::ui_selection::loaded(c.image, &path, c.ct);
                 crate::ui_mills::loaded(c.image, &path);
                 emit(Event::Loaded { image: c.image, path, size });
                 match pixels {
                     Some(pixels) => { with_model(false,|m|m.loaded_pixels(c.image,pixels)); }
-                    None => log::debug!("loaded image {:#x}: its decoded indices could not be kept (its later index edits go unanswered)", c.image),
+                    None if want_pixels => log::debug!("loaded image {:#x}: its decoded indices could not be kept (its later index edits go unanswered)", c.image),
+                    None => {}
                 }
             }
         }
@@ -2029,19 +2042,31 @@ pub fn on_blit(b: &GameBlit) {
         W::Opacity => opacity_blit(sprite, canvas, x, y, b.extra, ct, clip),
         W::Alpha | W::Masked => masked_blit(sprite, b.mask, b.other, canvas, x, y, clip),
         W::DrawOnMap => {
-            let [nx, ny, den] = b.scale;
-            if !crate::trace::record_map(canvas, sprite, x, y, vec![nx, ny, den, ct], "map") {
+            let in_map = if crate::trace::tracing_active() {
+                let [nx, ny, den] = b.scale;
+                crate::trace::record_map(canvas, sprite, x, y, vec![nx, ny, den, ct], "map")
+            } else {
+                crate::trace::note_map_blit()
+            };
+            if !in_map {
                 map_sprite_events(sprite, canvas, x, y, placed(b), b.scale, ct, clip);
             }
         }
         W::OnMapBlend => {
-            let [nx, ny, den] = b.scale;
-            if !crate::trace::record_map(canvas, sprite, x, y, vec![b.extra, nx, ny, den, ct], "blend") {
+            let in_map = if crate::trace::tracing_active() {
+                let [nx, ny, den] = b.scale;
+                crate::trace::record_map(canvas, sprite, x, y, vec![b.extra, nx, ny, den, ct], "blend")
+            } else {
+                crate::trace::in_map_pass()
+            };
+            if !in_map {
                 map_blend_events(sprite, canvas, x, y, placed(b), b.extra, b.scale, ct, clip);
             }
         }
         W::WithColorTable => {
-            crate::trace::record_colored(sprite, x, y, vec![b.other, canvas, b.extra, ct]);
+            if crate::trace::tracing_active() {
+                crate::trace::record_colored(sprite, x, y, vec![b.other, canvas, b.extra, ct]);
+            }
             on_colored(sprite, canvas, x, y, b.extra, ct, clip);
         }
     }

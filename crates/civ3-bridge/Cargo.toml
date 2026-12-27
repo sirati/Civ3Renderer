@@ -26,15 +26,15 @@ toml = "0.9"
 
 [dependencies.render-errors]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
+rev = "da2bcf108dcf12bd2d10cb0cb39429e46ff9f569"
 
 [dependencies.inproc]
 git = "https://github.com/sirati/inproc-rs.git"
-rev = "c6b2bac2ef33712075eeab8f5b1fb2f5be34ba2f"
+rev = "3d0e5ced27cfc9a92eb0adb4fe8e33f093756ebd"
 
 [dependencies.handoff]
 git = "https://github.com/sirati/tilerenderer.git"
-rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
+rev = "da2bcf108dcf12bd2d10cb0cb39429e46ff9f569"
 
 [dependencies.tokio]
 version = "1"
@@ -55,26 +55,26 @@ path = "../gdi-text"
 
 [dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [dependencies.viewer-transport]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [dependencies.menu]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"
 
 [dependencies.tile-game]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [dependencies.civ3-world]
 path = "../civ3-world"
@@ -87,7 +87,7 @@ path = "../jgl-ffi"
 
 [dependencies.wine-unixlib]
 git = "https://github.com/sirati/wine-unixlib-rs.git"
-rev = "928d49d7ef3d9420e808d9313e5110e75a91bea5"
+rev = "7d77064068689418981cdc8c0efbf296d609b8ef"
 
 [dependencies.civ3r-native]
 package = "civ3r-native"
@@ -104,7 +104,7 @@ workspace = true
 
 [dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [dependencies.thiserror]
 workspace = true
@@ -117,7 +117,7 @@ workspace = true
 
 [dependencies.viewer-settings]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
+rev = "fad641b0937a49d74da15e4e5a3677297d49c0d7"
 
 [target]
 

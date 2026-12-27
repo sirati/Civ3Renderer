@@ -146,7 +146,7 @@ fn session(
                 break;
             }
             if let Some(serial) = pending_scene {
-                if !driver.busy() {
+                if driver.in_flight() == 0 {
                     viewer_transport::write_message(&mut stream, &Message::SceneTaken(serial))?;
                     pending_scene = None;
                 }
@@ -195,6 +195,10 @@ fn session(
                     latest_serial = serial;
                     driver.send(updates);
                     pending_scene = Some(serial);
+                }
+                Ok(Ok(Message::Push(bytes))) => {
+                    let updates = viewer_transport::decode_updates_bounded(&bytes)?;
+                    driver.send(updates);
                 }
                 Ok(Ok(Message::Quit)) => break,
                 Ok(Ok(_)) => return Err(io::Error::other("unexpected message from game")),
@@ -476,6 +480,53 @@ mod tests {
         assert!(display.receive(Duration::from_secs(10)));
         assert_eq!(display.scene().tick, 21);
         let deadline = Instant::now() + Duration::from_secs(10);
+        while client.busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn push_delivers_walks_while_scene_is_in_flight_without_sending_scene_taken() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (driver, mut display) = scene::connect();
+        let stop = Arc::new(AtomicBool::new(false));
+        let network_stop = stop.clone();
+        let (_outgoing, outputs) = mpsc::sync_channel(32);
+        let server = std::thread::spawn(move || {
+            let (stream, _) =
+                viewer_transport::accept(listener.accept().unwrap().0, TOKEN, 16384).unwrap();
+            session(
+                stream,
+                driver,
+                Arc::new(art::ArtJobs::default()),
+                Arc::new(art::State::default()),
+                network_stop,
+                outputs,
+            )
+        });
+        let client = viewer_transport::Client::connect(address, TOKEN, false).unwrap();
+        assert!(client.publish(&[scene::Update::Tick(21)]).0);
+        assert!(client.busy());
+        let walk = scene::Walk {
+            key: 42,
+            serial: 7,
+            origin: (128, 64),
+            tiles: vec![scene::WalkTile { start_ms: 100, way: (64, 32), ms: 100 }],
+            planned: 1,
+        };
+        assert!(client.push(&[scene::Update::Walk(walk.clone())]));
+        assert!(client.busy(), "Push must not trigger SceneTaken");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while display.walk(42).is_none() {
+            assert!(Instant::now() < deadline);
+            display.receive(Duration::from_millis(50));
+        }
+        assert_eq!(display.scene().tick, 21);
+        assert_eq!(display.walk(42).unwrap().0, &walk);
         while client.busy() {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
