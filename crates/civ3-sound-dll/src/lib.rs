@@ -96,12 +96,12 @@ mod exports {
             let Some(kind) = infer_sound_kind(path.as_deref(), sound_type) else {
                 return SNDERR_INVALID_PARAM;
             };
-            let handle = match client::call(
+            let (handle, create_seq) = match client::call_tracked(
                 RequestHeader::new(Op::CreateSound, 0).with_a(kind as i32),
                 "",
             ) {
-                Ok(r) if r.snderr == SNDERR_OK => r.value,
-                Ok(r) => return r.snderr,
+                Ok((r, seq)) if r.snderr == SNDERR_OK => (r.value, seq),
+                Ok((r, _)) => return r.snderr,
                 Err(e) => return e,
             };
 
@@ -128,6 +128,8 @@ mod exports {
                         duration_ms: 0,
                         deferred_path_len: 0,
                         deferred_path: [0; 512],
+                        last_cmd_seq: create_seq,
+                        maybe_playing: 0,
                     });
                     if let Some(p) = &path {
                         obj.set_deferred_path(p);
@@ -153,6 +155,8 @@ mod exports {
                         handle,
                         cur_frame: 0,
                         is_loaded: 0,
+                        last_cmd_seq: create_seq,
+                        maybe_playing: 0,
                     });
                     Box::into_raw(obj) as *mut c_void
                 }
@@ -177,6 +181,9 @@ mod exports {
                         flag_104: 0,
                         scaled_volume: 127,
                         handle,
+                        tracks_hash: 0,
+                        last_cmd_seq: create_seq,
+                        maybe_playing: 0,
                     });
                     Box::into_raw(obj) as *mut c_void
                 }
@@ -242,7 +249,7 @@ mod exports {
             if pass_through::mode_here() == Mode::Original {
                 return unsafe { pass_through::orig::release_sound() };
             }
-            let _ = client::call(RequestHeader::new(Op::ReleaseAll, 0), "");
+            let _ = client::call_global(RequestHeader::new(Op::ReleaseAll, 0), "");
             SNDERR_OK
         })
     }

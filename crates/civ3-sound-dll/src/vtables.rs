@@ -29,9 +29,22 @@ fn safe<F: FnOnce() -> u32>(fallback: u32, f: F) -> u32 {
 }
 
 #[inline]
-fn fire(hdr: RequestHeader, path: &str) -> u32 {
-    match client::call(hdr, path) {
+fn fire_global(hdr: RequestHeader, path: &str) -> u32 {
+    match client::call_global(hdr, path) {
         Ok(r) => r.snderr,
+        Err(e) => e,
+    }
+}
+
+#[inline]
+fn fire_tracked(hdr: RequestHeader, path: &str, last_seq: &mut u32) -> u32 {
+    match client::call_tracked(hdr, path) {
+        Ok((r, seq)) => {
+            if seq != 0 {
+                *last_seq = seq;
+            }
+            r.snderr
+        }
         Err(e) => e,
     }
 }
@@ -78,7 +91,7 @@ unsafe extern "thiscall" fn wave_dev_dtor(this: *mut c_void, flags: u32) -> *mut
             let dev = unsafe { &mut *(this as *mut WaveDeviceObj) };
             if dev.is_open != 0 {
                 dev.is_open = 0;
-                let _ = client::call(RequestHeader::new(Op::WaveClose, 0), "");
+                let _ = client::call_global(RequestHeader::new(Op::WaveClose, 0), "");
             }
             if (flags & 1) != 0 {
                 unsafe { drop(Box::from_raw(this as *mut WaveDeviceObj)) };
@@ -100,7 +113,7 @@ unsafe extern "thiscall" fn wave_dev_open(this: *mut c_void, flags: u32, hwnd: u
         let dev = unsafe { &mut *(this as *mut WaveDeviceObj) };
         dev.flags = flags;
         dev.hwnd = hwnd;
-        let err = fire(
+        let err = fire_global(
             RequestHeader::new(Op::WaveOpen, 0).with_a(flags as i32).with_b(hwnd as i32),
             "",
         );
@@ -118,7 +131,7 @@ unsafe extern "thiscall" fn wave_dev_close(this: *mut c_void) -> u32 {
             let dev = unsafe { &mut *(this as *mut WaveDeviceObj) };
             dev.is_open = 0;
         }
-        fire(RequestHeader::new(Op::WaveClose, 0), "")
+        fire_global(RequestHeader::new(Op::WaveClose, 0), "")
     })
 }
 
@@ -155,11 +168,11 @@ unsafe extern "thiscall" fn wave_dev_name(
 }
 
 unsafe extern "thiscall" fn wave_dev_pause(_this: *mut c_void) -> u32 {
-    safe(SNDERR_OK, || fire(RequestHeader::new(Op::WavePause, 0), ""))
+    safe(SNDERR_OK, || fire_global(RequestHeader::new(Op::WavePause, 0), ""))
 }
 
 unsafe extern "thiscall" fn wave_dev_resume(_this: *mut c_void) -> u32 {
-    safe(SNDERR_OK, || fire(RequestHeader::new(Op::WaveResume, 0), ""))
+    safe(SNDERR_OK, || fire_global(RequestHeader::new(Op::WaveResume, 0), ""))
 }
 
 unsafe extern "thiscall" fn wave_dev_start_rec(_this: *mut c_void, path_ptr: *const u8) -> u32 {
@@ -167,12 +180,12 @@ unsafe extern "thiscall" fn wave_dev_start_rec(_this: *mut c_void, path_ptr: *co
         let Some(path) = (unsafe { read_cstr(path_ptr) }) else {
             return SNDERR_INVALID_PARAM;
         };
-        fire(RequestHeader::new(Op::WaveStartRecord, 0), &path)
+        fire_global(RequestHeader::new(Op::WaveStartRecord, 0), &path)
     })
 }
 
 unsafe extern "thiscall" fn wave_dev_stop_rec(_this: *mut c_void) -> u32 {
-    safe(SNDERR_OK, || fire(RequestHeader::new(Op::WaveStopRecord, 0), ""))
+    safe(SNDERR_OK, || fire_global(RequestHeader::new(Op::WaveStopRecord, 0), ""))
 }
 
 unsafe extern "thiscall" fn wave_dev_suspend(this: *mut c_void) -> u32 {
@@ -180,7 +193,7 @@ unsafe extern "thiscall" fn wave_dev_suspend(this: *mut c_void) -> u32 {
         if !this.is_null() {
             unsafe { (*(this as *mut WaveDeviceObj)).suspended = 1 };
         }
-        fire(RequestHeader::new(Op::WavePause, 0), "")
+        fire_global(RequestHeader::new(Op::WavePause, 0), "")
     })
 }
 
@@ -189,7 +202,7 @@ unsafe extern "thiscall" fn wave_dev_restore(this: *mut c_void) -> u32 {
         if !this.is_null() {
             unsafe { (*(this as *mut WaveDeviceObj)).suspended = 0 };
         }
-        fire(RequestHeader::new(Op::WaveResume, 0), "")
+        fire_global(RequestHeader::new(Op::WaveResume, 0), "")
     })
 }
 
@@ -206,7 +219,7 @@ unsafe extern "thiscall" fn wave_dev_set_master_vol(this: *mut c_void, vol: i32)
         if !this.is_null() {
             unsafe { (*(this as *mut WaveDeviceObj)).master_volume = v };
         }
-        fire(RequestHeader::new(Op::WaveSetMasterVolume, 0).with_a(v), "")
+        fire_global(RequestHeader::new(Op::WaveSetMasterVolume, 0).with_a(v), "")
     })
 }
 
@@ -454,8 +467,14 @@ fn wave_load_path(obj: &mut WaveSoundObj, path: &str) -> u32 {
         return SNDERR_INVALID_PARAM;
     }
     wave_set_deferred_path(obj, path);
-    match client::call(RequestHeader::new(Op::Load, obj.handle).with_a(obj.flags as i32), path) {
-        Ok(r) => {
+    match client::call_tracked(
+        RequestHeader::new(Op::Load, obj.handle).with_a(obj.flags as i32),
+        path,
+    ) {
+        Ok((r, seq)) => {
+            if seq != 0 {
+                obj.last_cmd_seq = seq;
+            }
             if r.snderr == SNDERR_OK {
                 obj.is_loaded = 0xFFFF_FFFF;
                 obj.is_ds_buffer = r.value as i32;
@@ -472,7 +491,7 @@ unsafe extern "thiscall" fn ws_dtor(this: *mut c_void, flags: u32) -> *mut c_voi
         if !this.is_null() {
             let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
             if obj.handle != 0 {
-                let _ = client::call(RequestHeader::new(Op::DeleteSound, obj.handle), "");
+                client::queue_fire_and_forget(RequestHeader::new(Op::DeleteSound, obj.handle), "");
                 obj.handle = 0;
             }
             if (flags & 1) != 0 {
@@ -487,7 +506,11 @@ unsafe extern "thiscall" fn ws_set_fade_ms(this: *mut c_void, ms: u32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
         obj.fade_ms = ms;
-        fire(RequestHeader::new(Op::SetFadeMs, obj.handle).with_a(ms as i32), "")
+        client::queue_fire_and_forget(
+            RequestHeader::new(Op::SetFadeMs, obj.handle).with_a(ms as i32),
+            "",
+        );
+        SNDERR_OK
     })
 }
 
@@ -508,7 +531,9 @@ unsafe extern "thiscall" fn ws_unload(this: *mut c_void) -> u32 {
         obj.is_loaded = 0;
         obj.is_ds_buffer = 0;
         obj.duration_ms = 0;
-        fire(RequestHeader::new(Op::Unload, obj.handle), "")
+        obj.maybe_playing = 0;
+        client::queue_fire_and_forget(RequestHeader::new(Op::Unload, obj.handle), "");
+        SNDERR_OK
     })
 }
 
@@ -541,14 +566,16 @@ unsafe extern "thiscall" fn ws_play(this: *mut c_void) -> u32 {
         if err != SNDERR_OK {
             return err;
         }
-        fire(RequestHeader::new(Op::Play, obj.handle), "")
+        obj.maybe_playing = 1;
+        fire_tracked(RequestHeader::new(Op::Play, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
 unsafe extern "thiscall" fn ws_stop(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
-        fire(RequestHeader::new(Op::Stop, obj.handle), "")
+        obj.maybe_playing = 0;
+        fire_tracked(RequestHeader::new(Op::Stop, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
@@ -556,22 +583,26 @@ unsafe extern "thiscall" fn ws_fade_out_ms(this: *mut c_void, ms: u32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
         obj.fade_ms = ms;
-        let _ = fire(RequestHeader::new(Op::SetFadeMs, obj.handle).with_a(ms as i32), "");
-        fire(RequestHeader::new(Op::FadeOut, obj.handle), "")
+        // Coalesced with Op::FadeOut into a single CALL_AUDIO Op::Batch.
+        client::queue_fire_and_forget(
+            RequestHeader::new(Op::SetFadeMs, obj.handle).with_a(ms as i32),
+            "",
+        );
+        fire_tracked(RequestHeader::new(Op::FadeOut, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
 unsafe extern "thiscall" fn ws_fade_out(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
-        fire(RequestHeader::new(Op::FadeOut, obj.handle), "")
+        fire_tracked(RequestHeader::new(Op::FadeOut, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
 unsafe extern "thiscall" fn ws_fade_in(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
-        fire(RequestHeader::new(Op::FadeIn, obj.handle), "")
+        fire_tracked(RequestHeader::new(Op::FadeIn, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
@@ -583,12 +614,13 @@ unsafe extern "thiscall" fn ws_fade(
 ) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
-        fire(
+        fire_tracked(
             RequestHeader::new(Op::Fade, obj.handle)
                 .with_a(target_vol)
                 .with_b(start_vol)
                 .with_c(duration_ms),
             "",
+            &mut obj.last_cmd_seq,
         )
     })
 }
@@ -596,7 +628,7 @@ unsafe extern "thiscall" fn ws_fade(
 unsafe extern "thiscall" fn ws_pause(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
-        fire(RequestHeader::new(Op::Pause, obj.handle), "")
+        fire_tracked(RequestHeader::new(Op::Pause, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
@@ -604,7 +636,13 @@ unsafe extern "thiscall" fn ws_set_volume(this: *mut c_void, vol: i32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
         obj.volume = vol.clamp(0, 127);
-        fire(RequestHeader::new(Op::SetVolume, obj.handle).with_a(obj.volume), "")
+        let hdr = RequestHeader::new(Op::SetVolume, obj.handle).with_a(obj.volume);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
@@ -612,7 +650,13 @@ unsafe extern "thiscall" fn ws_set_pan(this: *mut c_void, pan: i32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
         obj.pan = pan.clamp(-64, 63);
-        fire(RequestHeader::new(Op::SetPan, obj.handle).with_a(obj.pan), "")
+        let hdr = RequestHeader::new(Op::SetPan, obj.handle).with_a(obj.pan);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
@@ -625,7 +669,13 @@ unsafe extern "thiscall" fn ws_set_loop(this: *mut c_void, enabled: u32) -> u32 
         } else {
             obj.flags &= !2;
         }
-        fire(RequestHeader::new(Op::SetLoop, obj.handle).with_a(obj.looping as i32), "")
+        let hdr = RequestHeader::new(Op::SetLoop, obj.handle).with_a(obj.looping as i32);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
@@ -636,9 +686,16 @@ unsafe extern "thiscall" fn ws_is_looping(this: *mut c_void) -> u32 {
 
 unsafe extern "thiscall" fn ws_is_playing(this: *mut c_void) -> u32 {
     safe(0, || {
-        let obj = unsafe { &*(this as *const WaveSoundObj) };
-        match client::call(RequestHeader::new(Op::QueryState, obj.handle), "") {
-            Ok(r) => u32::from((r.value & STATE_PLAYING) != 0),
+        let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
+        match client::query_state(obj.handle, obj.last_cmd_seq) {
+            Ok(r) => {
+                let playing = (r.value & STATE_PLAYING) != 0;
+                obj.maybe_playing = u8::from(playing);
+                if obj.duration_ms == 0 && r.extra1 != 0 {
+                    obj.duration_ms = r.extra1;
+                }
+                u32::from(playing)
+            }
             Err(_) => 0,
         }
     })
@@ -656,7 +713,11 @@ unsafe extern "thiscall" fn ws_set_flags(this: *mut c_void, flags: u32) -> u32 {
         if (flags & 2) != 0 {
             obj.looping = 1;
         }
-        fire(RequestHeader::new(Op::SetFlags, obj.handle).with_a(flags as i32), "")
+        client::queue_fire_and_forget(
+            RequestHeader::new(Op::SetFlags, obj.handle).with_a(flags as i32),
+            "",
+        );
+        SNDERR_OK
     })
 }
 
@@ -688,7 +749,11 @@ unsafe extern "thiscall" fn ws_configure(this: *mut c_void, path_ptr: *const u8,
         if (flags & 2) != 0 {
             obj.looping = 1;
         }
-        fire(RequestHeader::new(Op::SetFlags, obj.handle).with_a(flags as i32), "")
+        client::queue_fire_and_forget(
+            RequestHeader::new(Op::SetFlags, obj.handle).with_a(flags as i32),
+            "",
+        );
+        SNDERR_OK
     })
 }
 
@@ -703,7 +768,11 @@ unsafe extern "thiscall" fn ws_configure_and_load(
         if (flags & 2) != 0 {
             obj.looping = 1;
         }
-        let _ = fire(RequestHeader::new(Op::SetFlags, obj.handle).with_a(flags as i32), "");
+        // Coalesced with Op::Load into a single CALL_AUDIO Op::Batch.
+        client::queue_fire_and_forget(
+            RequestHeader::new(Op::SetFlags, obj.handle).with_a(flags as i32),
+            "",
+        );
         let path = match unsafe { read_cstr(path_ptr) } {
             Some(p) if !p.is_empty() => p,
             _ => wave_deferred_path(obj),
@@ -719,8 +788,12 @@ unsafe extern "thiscall" fn ws_play_instance(this: *mut c_void, out_voice: *mut 
         if err != SNDERR_OK {
             return err;
         }
-        match client::call(RequestHeader::new(Op::PlayInstance, obj.handle), "") {
-            Ok(r) => {
+        obj.maybe_playing = 1;
+        match client::call_tracked(RequestHeader::new(Op::PlayInstance, obj.handle), "") {
+            Ok((r, seq)) => {
+                if seq != 0 {
+                    obj.last_cmd_seq = seq;
+                }
                 if !out_voice.is_null() {
                     unsafe { *out_voice = r.value };
                 }
@@ -738,7 +811,12 @@ unsafe extern "thiscall" fn ws_start_voice(this: *mut c_void, voice: u32) -> u32
         if err != SNDERR_OK {
             return err;
         }
-        fire(RequestHeader::new(Op::StartVoice, obj.handle).with_a(voice as i32), "")
+        obj.maybe_playing = 1;
+        fire_tracked(
+            RequestHeader::new(Op::StartVoice, obj.handle).with_a(voice as i32),
+            "",
+            &mut obj.last_cmd_seq,
+        )
     })
 }
 
@@ -746,28 +824,46 @@ unsafe extern "thiscall" fn ws_set_pitch(this: *mut c_void, cents: i32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
         obj.pitch_cents = cents;
-        fire(RequestHeader::new(Op::SetPitch, obj.handle).with_a(cents), "")
+        let hdr = RequestHeader::new(Op::SetPitch, obj.handle).with_a(cents);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
 unsafe extern "thiscall" fn ws_set_pos_ms(this: *mut c_void, ms: u32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
-        fire(RequestHeader::new(Op::SetPositionMs, obj.handle).with_a(ms as i32), "")
+        fire_tracked(
+            RequestHeader::new(Op::SetPositionMs, obj.handle).with_a(ms as i32),
+            "",
+            &mut obj.last_cmd_seq,
+        )
     })
 }
 
 unsafe extern "thiscall" fn ws_get_pos_ms(this: *mut c_void) -> u32 {
     safe(0, || {
         let obj = unsafe { &*(this as *const WaveSoundObj) };
-        client::call(RequestHeader::new(Op::QueryState, obj.handle), "")
-            .map_or(0, |r| r.extra2)
+        client::query_state(obj.handle, obj.last_cmd_seq).map_or(0, |r| r.extra2)
     })
 }
 
 unsafe extern "thiscall" fn ws_get_dur_ms(this: *mut c_void) -> u32 {
-    let obj = unsafe { &*(this as *const WaveSoundObj) };
-    obj.duration_ms
+    safe(0, || {
+        let obj = unsafe { &mut *(this as *mut WaveSoundObj) };
+        if obj.duration_ms == 0 && obj.is_loaded != 0 {
+            if let Ok(r) = client::query_state(obj.handle, obj.last_cmd_seq) {
+                if r.extra1 != 0 {
+                    obj.duration_ms = r.extra1;
+                }
+            }
+        }
+        obj.duration_ms
+    })
 }
 
 unsafe extern "thiscall" fn ws_is_ds_buf(this: *mut c_void) -> u32 {
@@ -843,8 +939,8 @@ pub static WAVE_SOUND_VT: VTable<WAVE_SOUND_SLOTS> = VTable([
 // AmbSound — Type 5 (78 slots, 0x00..0x134)
 // ============================================================================
 
-fn sync_amb_meta(obj: &AmbSoundObj) {
-    let _ = client::call(
+fn queue_amb_meta(obj: &AmbSoundObj) {
+    client::queue_fire_and_forget(
         RequestHeader::new(Op::AmbSyncMeta, obj.handle)
             .with_a(obj.flags_58 as i32)
             .with_b(obj.ms_per_frame as i32),
@@ -857,7 +953,7 @@ unsafe extern "thiscall" fn amb_dtor(this: *mut c_void, flags: u32) -> *mut c_vo
         if !this.is_null() {
             let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
             if obj.handle != 0 {
-                let _ = client::call(RequestHeader::new(Op::DeleteSound, obj.handle), "");
+                client::queue_fire_and_forget(RequestHeader::new(Op::DeleteSound, obj.handle), "");
                 obj.handle = 0;
             }
             if (flags & 1) != 0 {
@@ -874,9 +970,10 @@ unsafe extern "thiscall" fn amb_load(this: *mut c_void, path_ptr: *const u8) -> 
         let Some(path) = (unsafe { read_cstr(path_ptr) }) else {
             return SNDERR_INVALID_PARAM;
         };
-        let err = fire(
+        let err = fire_tracked(
             RequestHeader::new(Op::Load, obj.handle).with_a(obj.flags_58 as i32),
             &path,
+            &mut obj.last_cmd_seq,
         );
         if err == SNDERR_OK {
             obj.is_loaded = 0xFFFF_FFFF;
@@ -889,7 +986,9 @@ unsafe extern "thiscall" fn amb_unload(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
         obj.is_loaded = 0;
-        fire(RequestHeader::new(Op::Unload, obj.handle), "")
+        obj.maybe_playing = 0;
+        client::queue_fire_and_forget(RequestHeader::new(Op::Unload, obj.handle), "");
+        SNDERR_OK
     })
 }
 
@@ -900,16 +999,23 @@ unsafe extern "thiscall" fn amb_play(this: *mut c_void) -> u32 {
             return SNDERR_UNLOADED;
         }
         obj.cur_frame = 0;
-        sync_amb_meta(obj);
-        fire(RequestHeader::new(Op::Play, obj.handle), "")
+        obj.maybe_playing = 1;
+        // Coalesced with Op::Play into a single CALL_AUDIO Op::Batch.
+        queue_amb_meta(obj);
+        fire_tracked(RequestHeader::new(Op::Play, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
 unsafe extern "thiscall" fn amb_stop(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
-        let obj = unsafe { &*(this as *const AmbSoundObj) };
-        sync_amb_meta(obj);
-        fire(RequestHeader::new(Op::Stop, obj.handle).with_a(0), "")
+        let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
+        obj.maybe_playing = 0;
+        queue_amb_meta(obj);
+        fire_tracked(
+            RequestHeader::new(Op::Stop, obj.handle).with_a(0),
+            "",
+            &mut obj.last_cmd_seq,
+        )
     })
 }
 
@@ -917,7 +1023,13 @@ unsafe extern "thiscall" fn amb_set_volume(this: *mut c_void, vol: i32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
         obj.volume = vol.clamp(0, 127);
-        fire(RequestHeader::new(Op::SetVolume, obj.handle).with_a(obj.volume), "")
+        let hdr = RequestHeader::new(Op::SetVolume, obj.handle).with_a(obj.volume);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
@@ -925,7 +1037,13 @@ unsafe extern "thiscall" fn amb_set_pan(this: *mut c_void, pan: i32) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
         obj.pan = pan.clamp(-64, 63);
-        fire(RequestHeader::new(Op::SetPan, obj.handle).with_a(obj.pan), "")
+        let hdr = RequestHeader::new(Op::SetPan, obj.handle).with_a(obj.pan);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
@@ -933,7 +1051,13 @@ unsafe extern "thiscall" fn amb_set_loop(this: *mut c_void, enabled: u32) -> u32
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
         obj.looping = u32::from(enabled != 0);
-        fire(RequestHeader::new(Op::SetLoop, obj.handle).with_a(obj.looping as i32), "")
+        let hdr = RequestHeader::new(Op::SetLoop, obj.handle).with_a(obj.looping as i32);
+        if obj.maybe_playing != 0 {
+            fire_tracked(hdr, "", &mut obj.last_cmd_seq)
+        } else {
+            client::queue_fire_and_forget(hdr, "");
+            SNDERR_OK
+        }
     })
 }
 
@@ -943,9 +1067,13 @@ unsafe extern "thiscall" fn amb_is_looping(this: *mut c_void) -> u32 {
 
 unsafe extern "thiscall" fn amb_is_playing(this: *mut c_void) -> u32 {
     safe(0, || {
-        let obj = unsafe { &*(this as *const AmbSoundObj) };
-        match client::call(RequestHeader::new(Op::QueryState, obj.handle), "") {
-            Ok(r) => u32::from((r.value & STATE_PLAYING) != 0),
+        let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
+        match client::query_state(obj.handle, obj.last_cmd_seq) {
+            Ok(r) => {
+                let playing = (r.value & STATE_PLAYING) != 0;
+                obj.maybe_playing = u8::from(playing);
+                u32::from(playing)
+            }
             Err(_) => 0,
         }
     })
@@ -964,12 +1092,13 @@ unsafe extern "thiscall" fn amb_set_anim_frame(this: *mut c_void, frame: u32) ->
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut AmbSoundObj) };
         obj.cur_frame = frame;
-        fire(
+        fire_tracked(
             RequestHeader::new(Op::AmbSetAnimFrame, obj.handle)
                 .with_a(frame as i32)
                 .with_b(obj.flags_58 as i32)
                 .with_c(obj.ms_per_frame as i32),
             "",
+            &mut obj.last_cmd_seq,
         )
     })
 }
@@ -1069,7 +1198,7 @@ unsafe extern "thiscall" fn voice_dtor(this: *mut c_void, flags: u32) -> *mut c_
         if !this.is_null() {
             let obj = unsafe { &mut *(this as *mut VoiceSoundObj) };
             if obj.handle != 0 {
-                let _ = client::call(RequestHeader::new(Op::DeleteSound, obj.handle), "");
+                client::queue_fire_and_forget(RequestHeader::new(Op::DeleteSound, obj.handle), "");
                 obj.handle = 0;
             }
             if (flags & 1) != 0 {
@@ -1129,13 +1258,57 @@ pub static VOICE_SOUND_VT: VTable<VOICE_SOUND_SLOTS> = VTable([
 // MusicPlaylist — Type 8 (36 slots, 0x00..0x8C)
 // ============================================================================
 
+/// Reads all non-null track strings from `PlaylistObj.tracks[0..40]` and queues
+/// `Op::PlaylistSyncTracks` whenever the table changes so the native engine
+/// owns the full playlist autonomously (immune to game-thread stalls).
+fn sync_playlist_tracks(obj: &mut PlaylistObj, hint_idx: i32) {
+    let mut raw_entries: Vec<(usize, String)> = Vec::new();
+    for (i, &raw_ptr) in obj.tracks.iter().enumerate() {
+        let ptr = raw_ptr as *const u8;
+        if ptr.is_null() {
+            continue;
+        }
+        if let Some(s) = unsafe { read_cstr(ptr) } {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                raw_entries.push((i, trimmed.to_owned()));
+            }
+        }
+    }
+    if raw_entries.is_empty() {
+        return;
+    }
+    let hash = client::hash_playlist_tracks(raw_entries.iter().map(|(i, s)| (*i, s.as_str())));
+    if hash == obj.tracks_hash {
+        return;
+    }
+    obj.tracks_hash = hash;
+
+    let cwd = client::current_win32_dir();
+    let mut payload = String::new();
+    let mut mapped_hint = -1i32;
+    for (compact_idx, (slot_idx, path)) in raw_entries.iter().enumerate() {
+        if hint_idx >= 0 && *slot_idx == hint_idx as usize {
+            mapped_hint = compact_idx as i32;
+        }
+        if !payload.is_empty() {
+            payload.push('\0');
+        }
+        payload.push_str(&client::qualify_with_cwd(path, &cwd));
+    }
+    client::queue_fire_and_forget(
+        RequestHeader::new(Op::PlaylistSyncTracks, obj.handle).with_a(mapped_hint),
+        &payload,
+    );
+}
+
 /// Deleting dtor: MUST NEVER free pointers in `tracks[0..40]` (owned by exe CRT).
 unsafe extern "thiscall" fn pl_dtor(this: *mut c_void, flags: u32) -> *mut c_void {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !this.is_null() {
             let obj = unsafe { &mut *(this as *mut PlaylistObj) };
             if obj.handle != 0 {
-                let _ = client::call(RequestHeader::new(Op::DeleteSound, obj.handle), "");
+                client::queue_fire_and_forget(RequestHeader::new(Op::DeleteSound, obj.handle), "");
                 obj.handle = 0;
             }
             if (flags & 1) != 0 {
@@ -1149,10 +1322,12 @@ unsafe extern "thiscall" fn pl_dtor(this: *mut c_void, flags: u32) -> *mut c_voi
 unsafe extern "thiscall" fn pl_play(this: *mut c_void) -> u32 {
     safe(SNDERR_UNLOADED, || {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
-        let err = fire(RequestHeader::new(Op::Play, obj.handle), "");
+        sync_playlist_tracks(obj, -1);
+        let err = fire_tracked(RequestHeader::new(Op::Play, obj.handle), "", &mut obj.last_cmd_seq);
         if err == SNDERR_OK {
             obj.current_marker = 1;
             obj.queued_marker = 0;
+            obj.maybe_playing = 1;
         }
         err
     })
@@ -1162,7 +1337,8 @@ unsafe extern "thiscall" fn pl_stop(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
         obj.current_marker = 0;
-        fire(RequestHeader::new(Op::Stop, obj.handle), "")
+        obj.maybe_playing = 0;
+        fire_tracked(RequestHeader::new(Op::Stop, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
@@ -1170,7 +1346,8 @@ unsafe extern "thiscall" fn pl_fade_out(this: *mut c_void) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
         obj.current_marker = 0;
-        fire(RequestHeader::new(Op::FadeOut, obj.handle), "")
+        obj.maybe_playing = 0;
+        fire_tracked(RequestHeader::new(Op::FadeOut, obj.handle), "", &mut obj.last_cmd_seq)
     })
 }
 
@@ -1182,12 +1359,13 @@ unsafe extern "thiscall" fn pl_fade(
 ) -> u32 {
     safe(SNDERR_OK, || {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
-        fire(
+        fire_tracked(
             RequestHeader::new(Op::PlaylistFade, obj.handle)
                 .with_a(dir)
                 .with_b(unused)
                 .with_c(ms),
             "",
+            &mut obj.last_cmd_seq,
         )
     })
 }
@@ -1197,16 +1375,21 @@ unsafe extern "thiscall" fn pl_set_volume(this: *mut c_void, vol: i32) -> u32 {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
         let v = vol.clamp(0, 127);
         obj.volume = v;
-        fire(RequestHeader::new(Op::SetVolume, obj.handle).with_a(v), "")
+        fire_tracked(
+            RequestHeader::new(Op::SetVolume, obj.handle).with_a(v),
+            "",
+            &mut obj.last_cmd_seq,
+        )
     })
 }
 
 unsafe extern "thiscall" fn pl_is_playing(this: *mut c_void) -> u32 {
     safe(0, || {
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
-        match client::call(RequestHeader::new(Op::QueryState, obj.handle), "") {
+        match client::query_state(obj.handle, obj.last_cmd_seq) {
             Ok(r) => {
                 let playing = (r.value & STATE_PLAYING) != 0;
+                obj.maybe_playing = u8::from(playing);
                 obj.current_marker = u32::from(playing || (r.value & STATE_LOADED) != 0);
                 obj.queued_marker = u32::from((r.value & STATE_PLAYLIST_HAS_QUEUED) != 0);
                 u32::from(playing)
@@ -1219,7 +1402,7 @@ unsafe extern "thiscall" fn pl_is_playing(this: *mut c_void) -> u32 {
 unsafe extern "thiscall" fn pl_is_loaded(this: *mut c_void) -> u32 {
     safe(0, || {
         let obj = unsafe { &*(this as *const PlaylistObj) };
-        match client::call(RequestHeader::new(Op::QueryState, obj.handle), "") {
+        match client::query_state(obj.handle, obj.last_cmd_seq) {
             Ok(r) => {
                 if (r.value & (STATE_LOADED | STATE_DS_BUFFER | STATE_LOOPING)) != 0 {
                     0xFFFF_FFFF
@@ -1253,8 +1436,13 @@ unsafe extern "thiscall" fn pl_queue_track(this: *mut c_void, idx: u32) -> u32 {
         if path.is_empty() {
             return SNDERR_EMPTY_SLOT;
         }
-        match client::call(RequestHeader::new(Op::PlaylistQueueTrack, obj.handle), &path) {
-            Ok(r) => {
+        // Sync full PlaylistObj.tracks[0..40] if changed (coalesced in the same Op::Batch).
+        sync_playlist_tracks(obj, idx as i32);
+        match client::call_tracked(RequestHeader::new(Op::PlaylistQueueTrack, obj.handle), &path) {
+            Ok((r, seq)) => {
+                if seq != 0 {
+                    obj.last_cmd_seq = seq;
+                }
                 if r.snderr == SNDERR_OK {
                     obj.queued_marker = 1;
                 }
@@ -1276,7 +1464,11 @@ unsafe extern "thiscall" fn pl_set_scaled_volume(this: *mut c_void, vol: i32) ->
         let obj = unsafe { &mut *(this as *mut PlaylistObj) };
         let v = vol.clamp(0, 127);
         obj.scaled_volume = v;
-        fire(RequestHeader::new(Op::PlaylistSetScaledVolume, obj.handle).with_a(v), "")
+        fire_tracked(
+            RequestHeader::new(Op::PlaylistSetScaledVolume, obj.handle).with_a(v),
+            "",
+            &mut obj.last_cmd_seq,
+        )
     })
 }
 

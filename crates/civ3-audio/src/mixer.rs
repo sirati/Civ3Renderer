@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::amb::{parse_amb, AmbAction, AmbScript, AmbSequencer, ResolvedProgram};
-use crate::decoder::{decode_wav_file, DecodedWav, StreamDecoder};
+use crate::decoder::{decode_wav_file, DecodedWav, PcmStreamRing, StreamDecoder};
 use crate::dsp::{
-    clamp_i16, ds_pan_gains, ds_volume_gain, pitch_ratio_from_cents, sw_pan_gains,
-    sw_pan_gains_from_fixed, sw_volume_fixed, MIX_SAMPLE_RATE,
+    clamp_i16, pitch_ratio_from_cents, sw_pan_gains, sw_pan_gains_from_fixed, sw_volume_fixed,
+    DsGainLut, MIX_SAMPLE_RATE,
 };
 use crate::path::{resolve_amb_wav, resolve_game_path, resolve_output_path};
 use crate::wire::{
@@ -150,17 +150,19 @@ impl HandleStatus {
 #[derive(Clone, Debug)]
 pub enum DecodeKind {
     WavePreload,
-    WaveStream,
+    WaveStream { auto_loop: bool },
     Amb { flags_58: u32 },
 }
 
 /// Request sent from the audio thread to the background decoder thread so heavy
-/// disk I/O and `symphonia` decoding never block the game thread or stall mixing.
+/// disk I/O, path resolution, canonicalization, and `symphonia` decoding never
+/// block the game thread or stall mixing.
 #[derive(Clone, Debug)]
 pub struct DecodeJob {
     pub handle: SoundHandle,
     pub load_gen: u64,
-    pub host_path: PathBuf,
+    pub raw_path: String,
+    pub base_dir: Option<PathBuf>,
     pub kind: DecodeKind,
 }
 
@@ -171,6 +173,10 @@ pub enum DecodedPayload {
         wav: Arc<DecodedWav>,
     },
     Stream(StreamDecoder),
+    BufferedStream {
+        ring: Arc<PcmStreamRing>,
+        duration_ms: u32,
+    },
     Amb {
         script: AmbScript,
         resolved_programs: Vec<ResolvedProgram>,
@@ -184,6 +190,8 @@ pub enum DecodedPayload {
 pub struct DecodedResult {
     pub handle: SoundHandle,
     pub load_gen: u64,
+    pub raw_path: String,
+    pub duration_ms: u32,
     pub payload: Result<DecodedPayload, u32>,
 }
 
@@ -212,20 +220,42 @@ pub fn execute_decode_job(
     job: DecodeJob,
     wav_cache: &mut HashMap<PathBuf, Arc<DecodedWav>>,
 ) -> DecodedResult {
+    let Some(host_path) = resolve_game_path(&job.raw_path, job.base_dir.as_deref()) else {
+        log::debug!("civ3-audio: file not found on decode thread: {}", job.raw_path);
+        return DecodedResult {
+            handle: job.handle,
+            load_gen: job.load_gen,
+            raw_path: job.raw_path,
+            duration_ms: 0,
+            payload: Err(SNDERR_FILE_OPEN),
+        };
+    };
+    let mut duration_ms = 0u32;
     let payload = match job.kind {
         DecodeKind::WavePreload => {
-            decode_cached_wav_with_cache(&job.host_path, wav_cache)
-                .map(|(canonical_path, wav)| DecodedPayload::Wav { canonical_path, wav })
+            decode_cached_wav_with_cache(&host_path, wav_cache).map(|(canonical_path, wav)| {
+                duration_ms = wav.duration_ms();
+                DecodedPayload::Wav { canonical_path, wav }
+            })
         }
-        DecodeKind::WaveStream => StreamDecoder::open(&job.host_path)
-            .map(DecodedPayload::Stream)
+        DecodeKind::WaveStream { .. } => StreamDecoder::open(&host_path)
+            .map(|dec| {
+                duration_ms = dec.duration_ms();
+                DecodedPayload::Stream(dec)
+            })
             .map_err(|e| {
-                log::warn!("civ3-audio: stream open failed for {}: {e}", job.host_path.display());
+                log::warn!("civ3-audio: stream open failed for {}: {e}", host_path.display());
                 SNDERR_INVALID_FORMAT
             }),
-        DecodeKind::Amb { flags_58 } => decode_amb_assets(&job.host_path, flags_58, wav_cache),
+        DecodeKind::Amb { flags_58 } => decode_amb_assets(&host_path, flags_58, wav_cache),
     };
-    DecodedResult { handle: job.handle, load_gen: job.load_gen, payload }
+    DecodedResult {
+        handle: job.handle,
+        load_gen: job.load_gen,
+        raw_path: job.raw_path,
+        duration_ms,
+        payload,
+    }
 }
 
 fn decode_amb_assets(
@@ -302,38 +332,92 @@ fn decode_amb_assets(
     Ok(DecodedPayload::Amb { script, resolved_programs, child_wavs, root_notes, flags_58 })
 }
 
-#[derive(Clone, Debug)]
-struct FadeState {
-    /// Current normalized level in `[0.0, 1.0]`.
-    current: f64,
-    /// Target normalized level in `[0.0, 1.0]`.
-    target: f64,
-    /// Increment per 44100 Hz sample frame.
-    step_per_frame: f64,
-    /// Stop voice/stream automatically once target 0.0 is reached.
-    stop_at_zero: bool,
+#[derive(Clone, Copy, Debug)]
+enum FadeState {
+    Ramping {
+        /// Current normalized level in `[0.0, 1.0]`.
+        current: f64,
+        /// Target normalized level in `[0.0, 1.0]`.
+        target: f64,
+        /// Increment per 44100 Hz sample frame.
+        step_per_frame: f64,
+        /// Stop voice/stream automatically once target 0.0 is reached (`Op::FadeOut`).
+        stop_at_zero: bool,
+        /// Clear `Option<FadeState>` back to `None` when the ramp reaches `target`
+        /// (restoring normal `SetVolume` tracking after a fade-in / restore ramp).
+        clear_on_done: bool,
+    },
+    /// Completed a non-stopping fade (`Op::Fade` / `Op::PlaylistFade`) and holds
+    /// the attenuated level (e.g. `0.0` while Diplomacy or a Wonder movie ducks
+    /// music) without stopping playback.
+    Held(f64),
 }
 
 impl FadeState {
-    fn new(start: f64, target: f64, duration_ms: u32, stop_at_zero: bool) -> Self {
+    fn new(
+        start: f64,
+        target: f64,
+        duration_ms: u32,
+        stop_at_zero: bool,
+        clear_on_done: bool,
+    ) -> Self {
         let frames = (f64::from(duration_ms.max(1)) * f64::from(MIX_SAMPLE_RATE)) / 1000.0;
         let step_per_frame = (target - start) / frames;
-        Self { current: start, target, step_per_frame, stop_at_zero }
+        Self::Ramping { current: start, target, step_per_frame, stop_at_zero, clear_on_done }
     }
 
-    /// Advances by 1 frame; returns `true` if fade reached completion.
     #[inline]
-    fn step(&mut self) -> bool {
-        self.current += self.step_per_frame;
-        let done = if self.step_per_frame >= 0.0 {
-            self.current >= self.target
+    fn current_level(&self) -> f64 {
+        match *self {
+            Self::Ramping { current, .. } => current,
+            Self::Held(level) => level,
+        }
+    }
+
+    #[inline]
+    fn is_stop_at_zero(&self) -> bool {
+        matches!(self, Self::Ramping { stop_at_zero: true, .. })
+    }
+
+    /// Remaining frames until a stopping fade-out finishes, or `None` for
+    /// non-stopping fades (`Op::Fade`, `Op::PlaylistFade`, `Held`).
+    #[inline]
+    fn stop_remaining_frames(&self) -> Option<f64> {
+        match *self {
+            Self::Ramping { current, target, step_per_frame, stop_at_zero: true, .. } => {
+                if step_per_frame < 0.0 {
+                    Some(((current - target) / -step_per_frame).max(0.0))
+                } else if current <= target {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Advances a ramping fade by 1 frame. Returns `Some(stop_now)` if the ramp
+    /// reached its target (`stop_now == true` means stop playback; otherwise
+    /// check `clear_on_done` vs transitioning to `Held(target)`).
+    #[inline]
+    fn step_ramping(&mut self) -> Option<(bool, bool, f64)> {
+        let Self::Ramping { current, target, step_per_frame, stop_at_zero, clear_on_done } = self
+        else {
+            return None;
+        };
+        *current += *step_per_frame;
+        let done = if *step_per_frame >= 0.0 {
+            *current >= *target
         } else {
-            self.current <= self.target
+            *current <= *target
         };
         if done {
-            self.current = self.target;
+            *current = *target;
+            Some((*stop_at_zero && *target <= 0.0, *clear_on_done, *target))
+        } else {
+            None
         }
-        done
     }
 }
 
@@ -378,14 +462,16 @@ impl SwVoice {
 
         // Compute linear gains.
         let (gl, gr) = if let Some(fade) = &mut self.fade {
-            let fixed = (fade.current * 65_536.0).round() as i32;
+            let fixed = (fade.current_level() * 65_536.0).round() as i32;
             let gains = sw_pan_gains_from_fixed(fixed, self.pan);
-            let done = fade.step();
-            if done {
-                let stop_now = fade.stop_at_zero && fade.target <= 0.0;
-                self.fade = None;
+            if let Some((stop_now, clear_on_done, target)) = fade.step_ramping() {
                 if stop_now {
+                    self.fade = None;
                     return false;
+                } else if clear_on_done {
+                    self.fade = None;
+                } else {
+                    self.fade = Some(FadeState::Held(target));
                 }
             }
             gains
@@ -426,14 +512,27 @@ impl SwVoice {
     }
 }
 
+/// Backing source for an active streaming track: either a synchronous
+/// [`StreamDecoder`] (offline tests / equality harness) or a lock-free
+/// [`PcmStreamRing`] fed by `civ3r-native-audio-decode` (live playback).
+enum StreamSource {
+    Direct(StreamDecoder),
+    Buffered {
+        ring: Arc<PcmStreamRing>,
+        local_seek_gen: u32,
+    },
+}
+
 /// Active DirectSound-semantics streaming track (MP3 music or large streaming WAV).
 struct StreamState {
-    decoder: StreamDecoder,
+    source: StreamSource,
     /// Resampler phase if source stream rate != 44100 Hz.
     src_pos: f64,
-    cur_frame: (i16, i16),
-    next_frame: (i16, i16),
+    cur_frame: (f32, f32),
+    next_frame: (f32, f32),
     primed: bool,
+    /// `true` while stream is positioned at frame 0 (avoids redundant rewind on first `Play`).
+    at_start: bool,
     playing: bool,
     paused: bool,
     looping: bool,
@@ -446,14 +545,23 @@ struct StreamState {
     playlist_owner: Option<SoundHandle>,
 }
 
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        if let StreamSource::Buffered { ring, .. } = &self.source {
+            ring.close();
+        }
+    }
+}
+
 impl StreamState {
     fn new(decoder: StreamDecoder) -> Self {
         Self {
-            decoder,
+            source: StreamSource::Direct(decoder),
             src_pos: 0.0,
-            cur_frame: (0, 0),
-            next_frame: (0, 0),
+            cur_frame: (0.0, 0.0),
+            next_frame: (0.0, 0.0),
             primed: false,
+            at_start: true,
             playing: false,
             paused: false,
             looping: false,
@@ -465,59 +573,256 @@ impl StreamState {
         }
     }
 
-    fn rewind(&mut self) {
-        self.decoder.rewind();
-        self.src_pos = 0.0;
-        self.primed = false;
+    fn new_buffered(ring: Arc<PcmStreamRing>) -> Self {
+        Self {
+            source: StreamSource::Buffered { ring, local_seek_gen: 0 },
+            src_pos: 0.0,
+            cur_frame: (0.0, 0.0),
+            next_frame: (0.0, 0.0),
+            primed: false,
+            at_start: true,
+            playing: false,
+            paused: false,
+            looping: false,
+            volume: 127,
+            pan: 0,
+            fade: None,
+            chained_next: None,
+            playlist_owner: None,
+        }
     }
 
-    /// Reads one 44100 Hz stereo sample from the stream (fast-path when source
-    /// is 44100 Hz, linear interpolation otherwise). Returns `None` on EOF.
-    fn pull_44100_frame(&mut self) -> Option<(f64, f64)> {
-        let rate = self.decoder.sample_rate();
-        if rate == MIX_SAMPLE_RATE {
-            if let Some((l, r)) = self.decoder.next_frame() {
-                return Some((f64::from(l), f64::from(r)));
-            }
-            if self.looping && self.chained_next.is_none() {
-                self.rewind();
-                return self.decoder.next_frame().map(|(l, r)| (f64::from(l), f64::from(r)));
-            }
-            return None;
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        match &self.source {
+            StreamSource::Direct(dec) => dec.sample_rate(),
+            StreamSource::Buffered { ring, .. } => ring.sample_rate(),
         }
+    }
 
-        if !self.primed {
-            self.cur_frame = self.decoder.next_frame()?;
-            self.next_frame = self.decoder.next_frame().unwrap_or(self.cur_frame);
-            self.src_pos = 0.0;
-            self.primed = true;
+    #[inline]
+    fn duration_ms(&self) -> u32 {
+        match &self.source {
+            StreamSource::Direct(dec) => dec.duration_ms(),
+            StreamSource::Buffered { ring, .. } => ring.duration_ms(),
         }
-        let step = f64::from(rate) / f64::from(MIX_SAMPLE_RATE);
-        while self.src_pos >= 1.0 {
-            self.src_pos -= 1.0;
-            self.cur_frame = self.next_frame;
-            match self.decoder.next_frame() {
-                Some(f) => self.next_frame = f,
-                None => {
-                    if self.looping && self.chained_next.is_none() {
-                        self.rewind();
-                        self.cur_frame = self.decoder.next_frame()?;
-                        self.next_frame = self.decoder.next_frame().unwrap_or(self.cur_frame);
-                        self.src_pos = 0.0;
-                        break;
-                    } else {
-                        return None;
+    }
+
+    #[inline]
+    fn position_ms(&self) -> u32 {
+        match &self.source {
+            StreamSource::Direct(dec) => dec.position_ms(),
+            StreamSource::Buffered { ring, local_seek_gen } => ring.position_ms(*local_seek_gen),
+        }
+    }
+
+    fn sync_auto_loop(&self) {
+        if let StreamSource::Buffered { ring, .. } = &self.source {
+            let allow_auto =
+                self.looping && self.chained_next.is_none() && self.playlist_owner.is_none();
+            ring.set_auto_loop(allow_auto);
+        }
+    }
+
+    fn seek_ms(&mut self, ms: u32) -> bool {
+        self.src_pos = 0.0;
+        self.primed = false;
+        self.at_start = ms == 0;
+        match &mut self.source {
+            StreamSource::Direct(dec) => {
+                dec.seek_ms(ms);
+                false
+            }
+            StreamSource::Buffered { ring, local_seek_gen } => {
+                *local_seek_gen = ring.request_seek_ms(ms);
+                true
+            }
+        }
+    }
+
+    fn rewind(&mut self) -> bool {
+        self.seek_ms(0)
+    }
+
+    /// Pulls one raw source-rate stereo `f32` frame for non-44100 Hz interpolation.
+    /// Returns `Ok(Some(frame))`, `Ok(None)` on true EOF, or `Err(())` when a
+    /// buffered stream is temporarily waiting on the background decode thread.
+    fn pull_raw_frame(&mut self, wake_decode: &mut bool) -> Result<Option<(f32, f32)>, ()> {
+        match &mut self.source {
+            StreamSource::Direct(dec) => Ok(dec.next_frame_f32()),
+            StreamSource::Buffered { ring, local_seek_gen } => {
+                if ring.is_seek_pending(*local_seek_gen) {
+                    *wake_decode = true;
+                    return Err(());
+                }
+                let mut l = [0.0_f32; 1];
+                let mut r = [0.0_f32; 1];
+                let n = ring.pop_planar(&mut l, &mut r);
+                if ring.needs_refill() && ring.try_claim_wake() {
+                    *wake_decode = true;
+                }
+                if n == 1 {
+                    Ok(Some((l[0], r[0])))
+                } else if ring.is_eof() {
+                    Ok(None)
+                } else {
+                    if ring.try_claim_wake() {
+                        *wake_decode = true;
                     }
+                    Err(())
                 }
             }
         }
-        let frac = self.src_pos;
-        let l = f64::from(self.cur_frame.0)
-            + frac * (f64::from(self.next_frame.0) - f64::from(self.cur_frame.0));
-        let r = f64::from(self.cur_frame.1)
-            + frac * (f64::from(self.next_frame.1) - f64::from(self.cur_frame.1));
-        self.src_pos += step;
-        Some((l, r))
+    }
+
+    /// Reads up to `dst_l.len().min(dst_r.len())` planar 44100 Hz stereo `f32`
+    /// frames into `dst_l`/`dst_r`. Returns `(frames_written, hit_eof)`.
+    fn pull_44100_planar_f32(
+        &mut self,
+        dst_l: &mut [f32],
+        dst_r: &mut [f32],
+        wake_decode: &mut bool,
+    ) -> (usize, bool) {
+        let count = dst_l.len().min(dst_r.len());
+        if count == 0 {
+            return (0, false);
+        }
+        self.at_start = false;
+        let rate = self.sample_rate();
+        if rate == MIX_SAMPLE_RATE {
+            match &mut self.source {
+                StreamSource::Direct(dec) => {
+                    let mut written = 0usize;
+                    while written < count {
+                        let got = dec.read_planar_f32(&mut dst_l[written..count], &mut dst_r[written..count]);
+                        written += got;
+                        if written < count {
+                            if self.looping
+                                && self.chained_next.is_none()
+                                && self.playlist_owner.is_none()
+                            {
+                                dec.rewind();
+                                let again = dec.read_planar_f32(
+                                    &mut dst_l[written..count],
+                                    &mut dst_r[written..count],
+                                );
+                                if again == 0 {
+                                    return (written, true);
+                                }
+                                written += again;
+                            } else {
+                                return (written, true);
+                            }
+                        }
+                    }
+                    return (written, false);
+                }
+                StreamSource::Buffered { ring, local_seek_gen } => {
+                    if ring.is_seek_pending(*local_seek_gen) {
+                        dst_l[..count].fill(0.0);
+                        dst_r[..count].fill(0.0);
+                        *wake_decode = true;
+                        return (count, false);
+                    }
+                    let got = ring.pop_planar(&mut dst_l[..count], &mut dst_r[..count]);
+                    if ring.needs_refill() && ring.try_claim_wake() {
+                        *wake_decode = true;
+                    }
+                    if got == count {
+                        return (count, false);
+                    }
+                    if ring.is_eof() {
+                        if self.looping
+                            && self.chained_next.is_none()
+                            && self.playlist_owner.is_none()
+                        {
+                            *local_seek_gen = ring.request_seek_ms(0);
+                            *wake_decode = true;
+                            dst_l[got..count].fill(0.0);
+                            dst_r[got..count].fill(0.0);
+                            return (count, false);
+                        }
+                        return (got, true);
+                    }
+                    // Transient decode lag: emit silence without firing false EOF.
+                    dst_l[got..count].fill(0.0);
+                    dst_r[got..count].fill(0.0);
+                    if ring.try_claim_wake() {
+                        *wake_decode = true;
+                    }
+                    return (count, false);
+                }
+            }
+        }
+
+        // Non-44100 Hz streaming WAV fallback (linear interpolation).
+        let step = f64::from(rate) / f64::from(MIX_SAMPLE_RATE);
+        let can_loop_standalone =
+            self.looping && self.chained_next.is_none() && self.playlist_owner.is_none();
+        let mut written = 0usize;
+        while written < count {
+            if !self.primed {
+                match self.pull_raw_frame(wake_decode) {
+                    Ok(Some(f)) => {
+                        self.cur_frame = f;
+                        self.next_frame = match self.pull_raw_frame(wake_decode) {
+                            Ok(Some(nf)) => nf,
+                            _ => f,
+                        };
+                        self.src_pos = 0.0;
+                        self.primed = true;
+                    }
+                    Ok(None) => return (written, true),
+                    Err(()) => {
+                        dst_l[written..count].fill(0.0);
+                        dst_r[written..count].fill(0.0);
+                        return (count, false);
+                    }
+                }
+            }
+            while self.src_pos >= 1.0 {
+                self.src_pos -= 1.0;
+                self.cur_frame = self.next_frame;
+                match self.pull_raw_frame(wake_decode) {
+                    Ok(Some(f)) => self.next_frame = f,
+                    Ok(None) => {
+                        if can_loop_standalone {
+                            if self.rewind() {
+                                *wake_decode = true;
+                                dst_l[written..count].fill(0.0);
+                                dst_r[written..count].fill(0.0);
+                                return (count, false);
+                            }
+                            match self.pull_raw_frame(wake_decode) {
+                                Ok(Some(f)) => {
+                                    self.cur_frame = f;
+                                    self.next_frame = match self.pull_raw_frame(wake_decode) {
+                                        Ok(Some(nf)) => nf,
+                                        _ => f,
+                                    };
+                                    self.src_pos = 0.0;
+                                    break;
+                                }
+                                _ => return (written, true),
+                            }
+                        } else {
+                            return (written, true);
+                        }
+                    }
+                    Err(()) => {
+                        dst_l[written..count].fill(0.0);
+                        dst_r[written..count].fill(0.0);
+                        return (count, false);
+                    }
+                }
+            }
+            let frac = self.src_pos as f32;
+            dst_l[written] = self.cur_frame.0 + frac * (self.next_frame.0 - self.cur_frame.0);
+            dst_r[written] = self.cur_frame.1 + frac * (self.next_frame.1 - self.cur_frame.1);
+            self.src_pos += step;
+            written += 1;
+        }
+        (written, false)
     }
 }
 
@@ -550,6 +855,8 @@ struct WaveObject {
     chained_next_pending: Option<SoundHandle>,
     /// Owning playlist handle recorded before async stream open completes.
     playlist_owner_pending: Option<SoundHandle>,
+    /// Optional index into `PlaylistObject::synced_tracks` for autonomous advancement.
+    playlist_track_idx: Option<usize>,
 }
 
 impl WaveObject {
@@ -574,6 +881,7 @@ impl WaveObject {
             pending_seek_ms: None,
             chained_next_pending: None,
             playlist_owner_pending: None,
+            playlist_track_idx: None,
         }
     }
 
@@ -589,7 +897,7 @@ impl WaveObject {
         if let Some(w) = &self.wav {
             w.duration_ms()
         } else if let Some(s) = &self.stream {
-            let d = s.decoder.duration_ms();
+            let d = s.duration_ms();
             if d > 0 { d } else { self.probed_duration_ms }
         } else if self.loading_gen.is_some() {
             self.probed_duration_ms
@@ -600,7 +908,7 @@ impl WaveObject {
 
     fn position_ms(&self) -> u32 {
         if let Some(s) = &self.stream {
-            s.decoder.position_ms()
+            s.position_ms()
         } else if self.loading_gen.is_some() {
             self.pending_seek_ms.unwrap_or(0)
         } else {
@@ -655,11 +963,34 @@ struct PlaylistObject {
     queued: Option<SoundHandle>,
     volume: i32,
     scaled_volume: i32,
+    /// Full track list synced from `PlaylistObj.tracks[0..40]` via
+    /// `Op::PlaylistSyncTracks` so the native engine advances playlists
+    /// autonomously during game-thread stalls or track decode errors.
+    synced_tracks: Vec<String>,
+    /// Index into `synced_tracks` of the currently active track.
+    current_track_idx: usize,
+    /// Consecutive track decode failures (prevents infinite loops when all
+    /// tracks in a playlist are unreadable).
+    consecutive_errors: usize,
 }
 
 impl PlaylistObject {
     fn new() -> Self {
-        Self { current: None, queued: None, volume: 127, scaled_volume: 127 }
+        Self {
+            current: None,
+            queued: None,
+            volume: 127,
+            scaled_volume: 127,
+            synced_tracks: Vec::new(),
+            current_track_idx: 0,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn find_track_index(&self, raw_path: &str) -> Option<usize> {
+        self.synced_tracks
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(raw_path))
     }
 }
 
@@ -745,19 +1076,43 @@ pub fn make_wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8;
 pub struct AudioEngine {
     next_handle: SoundHandle,
     next_internal_handle: SoundHandle,
+    next_internal_load_gen: u64,
     sounds: HashMap<SoundHandle, SoundSlot>,
     sw_voices: Vec<SwVoice>,
     /// Cache of decoded short WAVs keyed by canonical host path so repeated
     /// `.amb` and SFX loads are near-instant and share immutable `Arc<DecodedWav>`.
     wav_cache: HashMap<PathBuf, Arc<DecodedWav>>,
+    /// Secondary cache keyed by raw game path string so repeated async `Op::Load`
+    /// hits RAM on the mixer thread with zero filesystem syscalls.
+    wav_cache_by_raw: HashMap<String, Arc<DecodedWav>>,
+    /// Bit-exact DirectSound volume & pan gain LUT.
+    ds_gain_lut: DsGainLut,
     master_volume: i32,
     wave_open: bool,
     midi_open: bool,
     wave_paused: bool,
     midi_paused: bool,
+    /// When `true` (live runtime in `output.rs`), autonomous playlist advances
+    /// queue [`DecodeJob`]s for `civ3r-native-audio-decode` instead of touching
+    /// disk synchronously on the mixer thread.
+    async_decode_mode: bool,
+    pending_decode_jobs: Vec<DecodeJob>,
+    /// Set when any buffered stream requested a seek/rewind outside `render_*`.
+    pending_decode_wake: bool,
     base_dir: Option<PathBuf>,
     amb_rng_seed: u32,
     amb_actions_scratch: Vec<AmbAction>,
+    stream_handles_scratch: Vec<SoundHandle>,
+    amb_handles_scratch: Vec<SoundHandle>,
+    stream_l_scratch: Vec<f32>,
+    stream_r_scratch: Vec<f32>,
+    render_l_scratch: Vec<f32>,
+    render_r_scratch: Vec<f32>,
+    record_i16_scratch: Vec<i16>,
+    promoted_scratch: Vec<(SoundHandle, SoundHandle, Option<SoundHandle>, usize)>,
+    autonomous_eof_scratch: Vec<(SoundHandle, SoundHandle, usize)>,
+    faded_out_scratch: Vec<(SoundHandle, SoundHandle)>,
+    stopped_scratch: Vec<SoundHandle>,
     recorder: Option<WavRecorder>,
     /// Monotonic 44100 Hz frame clock used for deterministic voice deduplication.
     total_frames_rendered: u64,
@@ -774,23 +1129,63 @@ impl AudioEngine {
         Self {
             next_handle: 1,
             next_internal_handle: 0x8000_0001,
+            next_internal_load_gen: 0x8000_0000_0000_0001,
             sounds: HashMap::new(),
             sw_voices: Vec::with_capacity(64),
             wav_cache: HashMap::new(),
+            wav_cache_by_raw: HashMap::new(),
+            ds_gain_lut: DsGainLut::new(),
             master_volume: 127,
             wave_open: false,
             midi_open: false,
             wave_paused: false,
             midi_paused: false,
+            async_decode_mode: false,
+            pending_decode_jobs: Vec::new(),
+            pending_decode_wake: false,
             base_dir: None,
             amb_rng_seed: 1,
             amb_actions_scratch: Vec::with_capacity(32),
+            stream_handles_scratch: Vec::with_capacity(8),
+            amb_handles_scratch: Vec::with_capacity(8),
+            stream_l_scratch: vec![0.0_f32; 512],
+            stream_r_scratch: vec![0.0_f32; 512],
+            render_l_scratch: Vec::with_capacity(512),
+            render_r_scratch: Vec::with_capacity(512),
+            record_i16_scratch: Vec::new(),
+            promoted_scratch: Vec::with_capacity(4),
+            autonomous_eof_scratch: Vec::with_capacity(4),
+            faded_out_scratch: Vec::with_capacity(4),
+            stopped_scratch: Vec::with_capacity(16),
             recorder: None,
             total_frames_rendered: 0,
             dirty_handles: Vec::with_capacity(16),
             global_dirty: false,
             clear_all_dirty: false,
         }
+    }
+
+    /// Enables asynchronous decode job queueing for autonomous playlist
+    /// advancement (used by the live async audio thread in [`crate::output`]).
+    pub fn set_async_decode_mode(&mut self, enabled: bool) {
+        self.async_decode_mode = enabled;
+    }
+
+    /// Drains any autonomous [`DecodeJob`]s queued during rendering or error recovery.
+    pub fn take_pending_decode_jobs(&mut self) -> Vec<DecodeJob> {
+        std::mem::take(&mut self.pending_decode_jobs)
+    }
+
+    /// Returns and clears whether any command requested a wake of the decode thread
+    /// (e.g. `SetPositionMs` or `Play` rewind on a buffered stream).
+    pub fn take_decode_wake(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_decode_wake, false)
+    }
+
+    fn alloc_internal_load_gen(&mut self) -> u64 {
+        let g = self.next_internal_load_gen;
+        self.next_internal_load_gen = self.next_internal_load_gen.wrapping_add(1).max(0x8000_0000_0000_0001);
+        g
     }
 
     #[inline]
@@ -927,13 +1322,11 @@ impl AudioEngine {
     }
 
     fn voice_end_us(v: &SwVoice, now_us: u64) -> u64 {
-        let fade_end_us = match &v.fade {
-            Some(f) if f.stop_at_zero && f.step_per_frame < 0.0 => {
-                let rem = ((f.current - f.target) / -f.step_per_frame).max(0.0);
-                now_us.saturating_add(mix_frames_to_us(rem))
-            }
-            _ => u64::MAX,
-        };
+        let fade_end_us = v
+            .fade
+            .as_ref()
+            .and_then(FadeState::stop_remaining_frames)
+            .map_or(u64::MAX, |rem| now_us.saturating_add(mix_frames_to_us(rem)));
         let eof_end_us = if v.looping {
             u64::MAX
         } else {
@@ -964,20 +1357,17 @@ impl AudioEngine {
                 let duration_ms = w.duration_ms();
                 if let Some(s) = &w.stream {
                     let looping = s.looping && s.chained_next.is_none();
-                    let base_pos_ms = s.decoder.position_ms();
+                    let base_pos_ms = s.position_ms();
                     let stop_at_us = if !s.playing {
                         0
                     } else if s.paused {
                         u64::MAX
                     } else {
-                        let fade_end_us = match &s.fade {
-                            Some(f) if f.stop_at_zero && f.step_per_frame < 0.0 => {
-                                let rem = ((f.current - f.target) / -f.step_per_frame).max(0.0);
-                                now_us.saturating_add(mix_frames_to_us(rem))
-                            }
-                            Some(f) if f.stop_at_zero && f.current <= f.target => now_us,
-                            _ => u64::MAX,
-                        };
+                        let fade_end_us = s
+                            .fade
+                            .as_ref()
+                            .and_then(FadeState::stop_remaining_frames)
+                            .map_or(u64::MAX, |rem| now_us.saturating_add(mix_frames_to_us(rem)));
                         let eof_end_us = if !looping && duration_ms > 0 && s.chained_next.is_none() {
                             let rem_ms = duration_ms.saturating_sub(base_pos_ms);
                             now_us.saturating_add(u64::from(rem_ms).saturating_mul(1000))
@@ -1004,18 +1394,10 @@ impl AudioEngine {
                     let base_pos_ms = w.pending_seek_ms.unwrap_or(0);
                     let stop_at_us = if !w.pending_play {
                         0
-                    } else if let Some(f) = &w.active_fade {
-                        if f.stop_at_zero && f.step_per_frame < 0.0 {
-                            let rem = ((f.current - f.target) / -f.step_per_frame).max(0.0);
-                            now_us.saturating_add(mix_frames_to_us(rem))
-                        } else if f.stop_at_zero && f.current <= f.target {
-                            now_us
-                        } else if w.looping || duration_ms == 0 {
-                            u64::MAX
-                        } else {
-                            let rem_ms = duration_ms.saturating_sub(base_pos_ms);
-                            now_us.saturating_add(u64::from(rem_ms).saturating_mul(1000))
-                        }
+                    } else if let Some(rem) =
+                        w.active_fade.as_ref().and_then(FadeState::stop_remaining_frames)
+                    {
+                        now_us.saturating_add(mix_frames_to_us(rem))
                     } else if w.looping || duration_ms == 0 {
                         u64::MAX
                     } else {
@@ -1152,18 +1534,19 @@ impl AudioEngine {
     }
 
     /// Starts an asynchronous load on `handle` without touching disk on the
-    /// mixer thread. Returns `None` on an instant `wav_cache` hit, or
-    /// `Some(DecodeJob)` to hand to the background decoder thread.
+    /// game or mixer threads. Returns `None` on an instant `wav_cache_by_raw`
+    /// hit, or `Some(DecodeJob)` to hand to `civ3r-native-audio-decode`.
     pub fn begin_async_load(
         &mut self,
         handle: SoundHandle,
         load_gen: u64,
-        host_path: PathBuf,
+        raw_path: String,
         extra_flags: u32,
         want_stream: bool,
         probed_duration_ms: u32,
     ) -> Option<DecodeJob> {
         self.sw_voices.retain(|v| v.owner != handle);
+        let base_dir = self.base_dir.clone();
         match self.sounds.get_mut(&handle) {
             Some(SoundSlot::Amb(a)) => {
                 a.flags_58 |= extra_flags;
@@ -1179,7 +1562,8 @@ impl AudioEngine {
                 Some(DecodeJob {
                     handle,
                     load_gen,
-                    host_path,
+                    raw_path,
+                    base_dir,
                     kind: DecodeKind::Amb { flags_58 },
                 })
             }
@@ -1188,6 +1572,7 @@ impl AudioEngine {
                 if (extra_flags & 2) != 0 {
                     w.looping = true;
                 }
+                let auto_loop = w.looping;
                 w.load_gen = load_gen;
                 w.pending_play = false;
                 w.pending_seek_ms = None;
@@ -1195,10 +1580,9 @@ impl AudioEngine {
                 w.probed_duration_ms = probed_duration_ms;
                 w.pending_is_stream = want_stream;
                 if !want_stream {
-                    // Instant hit if this path is already decoded in memory
-                    // (canonicalized on the caller thread before reaching the
-                    // real-time mixer thread, avoiding blocking fs I/O here).
-                    if let Some(cached) = self.wav_cache.get(&host_path).cloned() {
+                    // Instant hit if this raw path was already decoded in memory
+                    // (zero filesystem syscalls on game or mixer threads).
+                    if let Some(cached) = self.wav_cache_by_raw.get(&raw_path).cloned() {
                         if let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&handle) {
                             w.stream = None;
                             w.wav = Some(cached);
@@ -1217,9 +1601,10 @@ impl AudioEngine {
                 Some(DecodeJob {
                     handle,
                     load_gen,
-                    host_path,
+                    raw_path,
+                    base_dir,
                     kind: if want_stream {
-                        DecodeKind::WaveStream
+                        DecodeKind::WaveStream { auto_loop }
                     } else {
                         DecodeKind::WavePreload
                     },
@@ -1235,11 +1620,13 @@ impl AudioEngine {
         pl_handle: SoundHandle,
         track_handle: SoundHandle,
         load_gen: u64,
-        host_path: PathBuf,
+        raw_path: String,
         probed_duration_ms: u32,
     ) -> Option<DecodeJob> {
-        let (cur_handle, scaled_vol) = match self.sounds.get(&pl_handle) {
-            Some(SoundSlot::Playlist(p)) if p.queued.is_none() => (p.current, p.scaled_volume),
+        let (cur_handle, scaled_vol, track_idx) = match self.sounds.get(&pl_handle) {
+            Some(SoundSlot::Playlist(p)) if p.queued.is_none() => {
+                (p.current, p.scaled_volume, p.find_track_index(&raw_path))
+            }
             _ => return None,
         };
 
@@ -1252,6 +1639,7 @@ impl AudioEngine {
         w.pending_is_stream = true;
         w.probed_duration_ms = probed_duration_ms;
         w.playlist_owner_pending = Some(pl_handle);
+        w.playlist_track_idx = track_idx;
         self.sounds.insert(track_handle, SoundSlot::Wave(w));
 
         if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl_handle) {
@@ -1261,6 +1649,7 @@ impl AudioEngine {
             if let Some(SoundSlot::Wave(cw)) = self.sounds.get_mut(&cur) {
                 if let Some(cst) = &mut cw.stream {
                     cst.chained_next = Some(track_handle);
+                    cst.sync_auto_loop();
                 } else {
                     cw.chained_next_pending = Some(track_handle);
                 }
@@ -1272,18 +1661,25 @@ impl AudioEngine {
         Some(DecodeJob {
             handle: track_handle,
             load_gen,
-            host_path,
-            kind: DecodeKind::WaveStream,
+            raw_path,
+            base_dir: self.base_dir.clone(),
+            kind: DecodeKind::WaveStream { auto_loop: false },
         })
     }
 
     /// Installs a completed background [`DecodedResult`] onto the mixer thread,
-    /// discarding stale generations and kicking off any `pending_play` immediately.
+    /// discarding stale generations, kicking off any `pending_play` immediately,
+    /// and promoting/advancing playlists on decode failure instead of stalling.
     pub fn finish_async_decode(&mut self, result: DecodedResult) {
         let handle = result.handle;
+        let raw_path = result.raw_path;
+        let reported_dur = result.duration_ms;
         match result.payload {
             Ok(DecodedPayload::Wav { canonical_path, wav }) => {
                 let wav = self.canonicalize_wav_arc(canonical_path, wav);
+                if !raw_path.is_empty() && self.wav_cache_by_raw.len() < 2048 {
+                    self.wav_cache_by_raw.insert(raw_path, wav.clone());
+                }
                 let should_play = match self.sounds.get_mut(&handle) {
                     Some(SoundSlot::Wave(w)) if w.load_gen == result.load_gen => {
                         w.stream = None;
@@ -1300,38 +1696,17 @@ impl AudioEngine {
                 }
                 self.mark_dirty(handle);
             }
-            Ok(DecodedPayload::Stream(mut dec)) => {
-                let (should_play, pl_owner) = match self.sounds.get_mut(&handle) {
-                    Some(SoundSlot::Wave(w)) if w.load_gen == result.load_gen => {
-                        if let Some(seek_ms) = w.pending_seek_ms.take() {
-                            dec.seek_ms(seek_ms);
-                        }
-                        let mut st = StreamState::new(dec);
-                        st.looping = w.looping;
-                        st.volume = w.volume;
-                        st.pan = w.pan;
-                        st.fade = w.active_fade.take();
-                        st.chained_next = w.chained_next_pending.take();
-                        st.playlist_owner = w.playlist_owner_pending.take();
-                        let pl = st.playlist_owner;
-                        let play_now = w.pending_play;
-                        w.pending_play = false;
-                        if play_now {
-                            st.playing = true;
-                            st.paused = false;
-                        }
-                        w.wav = None;
-                        w.stream = Some(st);
-                        w.loading_gen = None;
-                        (play_now, pl)
-                    }
-                    _ => return,
-                };
-                let _ = should_play;
-                self.mark_dirty(handle);
-                if let Some(pl) = pl_owner {
-                    self.mark_dirty(pl);
-                }
+            Ok(DecodedPayload::Stream(dec)) => {
+                self.install_decoded_stream(handle, result.load_gen, StreamState::new(dec), reported_dur);
+            }
+            Ok(DecodedPayload::BufferedStream { ring, duration_ms }) => {
+                let dur = if duration_ms > 0 { duration_ms } else { reported_dur };
+                self.install_decoded_stream(
+                    handle,
+                    result.load_gen,
+                    StreamState::new_buffered(ring),
+                    dur,
+                );
             }
             Ok(DecodedPayload::Amb {
                 script,
@@ -1375,26 +1750,259 @@ impl AudioEngine {
                 self.mark_dirty(handle);
             }
             Err(err) => {
-                log::warn!("civ3-audio: background decode failed for handle {handle} (err={err:#x})");
-                let pl_owner = match self.sounds.get_mut(&handle) {
-                    Some(SoundSlot::Wave(w)) if w.load_gen == result.load_gen => {
-                        w.loading_gen = None;
-                        w.pending_play = false;
-                        w.playlist_owner()
-                    }
-                    Some(SoundSlot::Amb(a)) if a.load_gen == result.load_gen => {
-                        a.loading_gen = None;
-                        a.pending_play = false;
-                        a.pending_anim_frame = None;
-                        None
-                    }
-                    _ => return,
-                };
+                log::warn!(
+                    "civ3-audio: background decode failed for handle {handle} ({raw_path}, err={err:#x})"
+                );
+                let (pl_owner, was_pending_play, active_fade, pan) =
+                    match self.sounds.get_mut(&handle) {
+                        Some(SoundSlot::Wave(w)) if w.load_gen == result.load_gen => {
+                            w.loading_gen = None;
+                            let pp = w.pending_play;
+                            w.pending_play = false;
+                            (w.playlist_owner(), pp, w.active_fade.take(), w.pan)
+                        }
+                        Some(SoundSlot::Amb(a)) if a.load_gen == result.load_gen => {
+                            a.loading_gen = None;
+                            a.pending_play = false;
+                            a.pending_anim_frame = None;
+                            (None, false, None, 0)
+                        }
+                        _ => return,
+                    };
                 self.mark_dirty(handle);
                 if let Some(pl) = pl_owner {
-                    self.mark_dirty(pl);
+                    self.handle_playlist_decode_error(pl, handle, was_pending_play, active_fade, pan);
                 }
             }
+        }
+    }
+
+    fn install_decoded_stream(
+        &mut self,
+        handle: SoundHandle,
+        load_gen: u64,
+        mut st: StreamState,
+        reported_dur: u32,
+    ) {
+        let pl_owner = match self.sounds.get_mut(&handle) {
+            Some(SoundSlot::Wave(w)) if w.load_gen == load_gen => {
+                if reported_dur > 0 {
+                    w.probed_duration_ms = reported_dur;
+                }
+                if let Some(seek_ms) = w.pending_seek_ms.take() {
+                    if st.seek_ms(seek_ms) {
+                        self.pending_decode_wake = true;
+                    }
+                }
+                st.looping = w.looping;
+                st.volume = w.volume;
+                st.pan = w.pan;
+                st.fade = w.active_fade.take();
+                st.chained_next = w.chained_next_pending.take();
+                st.playlist_owner = w.playlist_owner_pending.take();
+                st.sync_auto_loop();
+                let pl = st.playlist_owner;
+                let play_now = w.pending_play;
+                w.pending_play = false;
+                if play_now {
+                    st.playing = true;
+                    st.paused = false;
+                }
+                w.wav = None;
+                w.stream = Some(st);
+                w.loading_gen = None;
+                pl
+            }
+            _ => return,
+        };
+        self.mark_dirty(handle);
+        if let Some(pl) = pl_owner {
+            if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                p.consecutive_errors = 0;
+            }
+            self.mark_dirty(pl);
+        }
+    }
+
+    /// Recovers from a failed playlist track decode instead of going permanently
+    /// silent: if `p.current` failed, promotes `p.queued` or advances autonomously
+    /// to the next track in `p.synced_tracks` (bounded by `synced_tracks.len()`).
+    fn handle_playlist_decode_error(
+        &mut self,
+        pl: SoundHandle,
+        failed_handle: SoundHandle,
+        was_pending_play: bool,
+        inherited_fade: Option<FadeState>,
+        pan: i32,
+    ) {
+        let (is_current, is_queued, cur_handle, next_queued, scaled_vol, next_auto) =
+            match self.sounds.get_mut(&pl) {
+                Some(SoundSlot::Playlist(p)) => {
+                    let is_cur = p.current == Some(failed_handle);
+                    let is_q = p.queued == Some(failed_handle);
+                    if is_q {
+                        p.queued = None;
+                    }
+                    let mut promoted_q = None;
+                    let mut auto_track = None;
+                    if is_cur {
+                        p.current = None;
+                        if let Some(q) = p.queued.take() {
+                            p.current = Some(q);
+                            promoted_q = Some(q);
+                        } else if !p.synced_tracks.is_empty()
+                            && p.consecutive_errors < p.synced_tracks.len()
+                        {
+                            p.consecutive_errors += 1;
+                            p.current_track_idx = (p.current_track_idx + 1) % p.synced_tracks.len();
+                            auto_track = Some((
+                                p.current_track_idx,
+                                p.synced_tracks[p.current_track_idx].clone(),
+                            ));
+                        }
+                    }
+                    (is_cur, is_q, p.current, promoted_q, p.scaled_volume, auto_track)
+                }
+                _ => return,
+            };
+
+        if is_queued {
+            // Clear stale `chained_next` pointer on the currently playing track.
+            if let Some(cur) = cur_handle {
+                if let Some(SoundSlot::Wave(cw)) = self.sounds.get_mut(&cur) {
+                    if let Some(cst) = &mut cw.stream {
+                        if cst.chained_next == Some(failed_handle) {
+                            cst.chained_next = None;
+                        }
+                    } else if cw.chained_next_pending == Some(failed_handle) {
+                        cw.chained_next_pending = None;
+                    }
+                }
+                self.mark_dirty(cur);
+            }
+            self.sounds.remove(&failed_handle);
+            self.mark_dirty(pl);
+            return;
+        }
+
+        if is_current {
+            self.sounds.remove(&failed_handle);
+            if let Some(next_h) = next_queued {
+                if let Some(SoundSlot::Wave(nw)) = self.sounds.get_mut(&next_h) {
+                    nw.volume = scaled_vol;
+                    nw.pan = pan;
+                    nw.looping = true;
+                    let idx = nw.playlist_track_idx;
+                    if let Some(nst) = &mut nw.stream {
+                        nst.volume = scaled_vol;
+                        nst.pan = pan;
+                        nst.fade = inherited_fade;
+                        nst.looping = true;
+                        nst.playing = true;
+                        nst.paused = false;
+                    } else if nw.loading_gen.is_some() {
+                        nw.active_fade = inherited_fade;
+                        nw.pending_play = true;
+                    }
+                    if let Some(i) = idx {
+                        if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                            p.current_track_idx = i;
+                        }
+                    }
+                }
+                self.mark_dirty(next_h);
+            } else if let Some((next_idx, next_path)) = next_auto {
+                let _ = was_pending_play;
+                self.start_autonomous_playlist_track(
+                    pl,
+                    next_idx,
+                    next_path,
+                    scaled_vol,
+                    pan,
+                    inherited_fade,
+                );
+            }
+            self.mark_dirty(pl);
+        }
+    }
+
+    /// Starts the next track in `PlaylistObject::synced_tracks` autonomously
+    /// (both on EOF during a game-thread stall and on decode error recovery).
+    /// Returns the new track handle if it is immediately ready to mix.
+    fn start_autonomous_playlist_track(
+        &mut self,
+        pl: SoundHandle,
+        track_idx: usize,
+        raw_path: String,
+        vol: i32,
+        pan: i32,
+        inherited_fade: Option<FadeState>,
+    ) -> Option<SoundHandle> {
+        let next_h = self.alloc_internal_handle();
+        let mut w = WaveObject::new(SoundKind::Wave);
+        w.flags = 0x102;
+        w.looping = true;
+        w.volume = vol;
+        w.pan = pan;
+        w.playlist_owner_pending = Some(pl);
+        w.playlist_track_idx = Some(track_idx);
+
+        if self.async_decode_mode {
+            let load_gen = self.alloc_internal_load_gen();
+            w.load_gen = load_gen;
+            w.loading_gen = Some(load_gen);
+            w.pending_is_stream = true;
+            w.pending_play = true;
+            w.active_fade = inherited_fade;
+            self.sounds.insert(next_h, SoundSlot::Wave(w));
+            if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                p.current = Some(next_h);
+                p.current_track_idx = track_idx;
+            }
+            self.pending_decode_jobs.push(DecodeJob {
+                handle: next_h,
+                load_gen,
+                raw_path,
+                base_dir: self.base_dir.clone(),
+                kind: DecodeKind::WaveStream { auto_loop: false },
+            });
+            self.pending_decode_wake = true;
+            self.mark_dirty(next_h);
+            self.mark_dirty(pl);
+            None
+        } else {
+            self.sounds.insert(next_h, SoundSlot::Wave(w));
+            let res = self.cmd_load(next_h, &raw_path, 0x102);
+            if res.snderr != SNDERR_OK {
+                self.sounds.remove(&next_h);
+                if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                    p.current = None;
+                }
+                self.mark_dirty(pl);
+                return None;
+            }
+            if let Some(SoundSlot::Wave(nw)) = self.sounds.get_mut(&next_h) {
+                nw.volume = vol;
+                nw.pan = pan;
+                nw.looping = true;
+                if let Some(nst) = &mut nw.stream {
+                    nst.volume = vol;
+                    nst.pan = pan;
+                    nst.fade = inherited_fade;
+                    nst.looping = true;
+                    nst.playing = true;
+                    nst.paused = false;
+                    nst.playlist_owner = Some(pl);
+                }
+            }
+            if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                p.current = Some(next_h);
+                p.current_track_idx = track_idx;
+                p.consecutive_errors = 0;
+            }
+            self.mark_dirty(next_h);
+            self.mark_dirty(pl);
+            Some(next_h)
         }
     }
 
@@ -1588,16 +2196,19 @@ impl AudioEngine {
             }
             Op::SetPositionMs => {
                 let mut pl_owner = None;
+                let mut wake = false;
                 if let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&hdr.handle) {
                     let ms = hdr.a.max(0) as u32;
                     if let Some(s) = &mut w.stream {
-                        s.decoder.seek_ms(ms);
-                        s.primed = false;
+                        wake = s.seek_ms(ms);
                         pl_owner = s.playlist_owner;
                     } else if w.loading_gen.is_some() {
                         w.pending_seek_ms = Some(ms);
                         pl_owner = w.playlist_owner_pending;
                     }
+                }
+                if wake {
+                    self.pending_decode_wake = true;
                 }
                 self.mark_dirty(hdr.handle);
                 if let Some(pl) = pl_owner {
@@ -1637,6 +2248,11 @@ impl AudioEngine {
                 Response::default()
             }
             Op::PlaylistFade => self.cmd_playlist_fade(hdr.handle, hdr.a, hdr.c),
+            Op::PlaylistSyncTracks => {
+                self.cmd_playlist_sync_tracks(hdr.handle, hdr.a, path);
+                Response::default()
+            }
+            Op::Batch | Op::RegisterSharedState => Response::default(),
         }
     }
 
@@ -1840,17 +2456,24 @@ impl AudioEngine {
                     st.volume = w.volume;
                     st.pan = w.pan;
                     st.looping = w.looping;
+                    st.sync_auto_loop();
                     st.paused = false;
+                    let mut wake = false;
                     if !st.playing {
                         st.fade = None;
-                        st.rewind();
+                        if !st.at_start {
+                            wake = st.rewind();
+                        }
                         st.playing = true;
-                    } else if st.fade.as_ref().is_some_and(|f| f.stop_at_zero) {
+                    } else if st.fade.is_some_and(|f| f.is_stop_at_zero()) {
                         // Explicitly re-playing a stream that is mid-fade-out cancels
                         // the fade-out so playback continues cleanly.
                         st.fade = None;
                     }
                     let pl = st.playlist_owner;
+                    if wake {
+                        self.pending_decode_wake = true;
+                    }
                     self.mark_dirty(handle);
                     if let Some(pl) = pl {
                         self.mark_dirty(pl);
@@ -1859,7 +2482,7 @@ impl AudioEngine {
                 }
                 if w.loading_gen.is_some() {
                     w.pending_play = true;
-                    if w.active_fade.as_ref().is_some_and(|f| f.stop_at_zero) {
+                    if w.active_fade.is_some_and(|f| f.is_stop_at_zero()) {
                         w.active_fade = None;
                     }
                     let pl = w.playlist_owner_pending;
@@ -1981,15 +2604,16 @@ impl AudioEngine {
         match self.sounds.get(&handle) {
             Some(SoundSlot::Wave(w)) => {
                 let ms = w.fade_out_ms.max(1);
-                self.cmd_fade(handle, 0, -1, ms as i32)
+                self.cmd_fade_inner(handle, 0, -1, ms as i32, true, false)
             }
             Some(SoundSlot::Amb(_)) => {
                 self.cmd_stop(handle, false);
                 Response::default()
             }
             Some(SoundSlot::Playlist(_)) => {
-                // Type8::vt[+0x28] fades out current track over 2000ms and clears it.
-                self.cmd_playlist_fade(handle, 0, 2000)
+                // Type8::vt[+0x28] (command 0x10) fades out current track over 2000ms,
+                // stops playback, and clears `current`.
+                self.cmd_playlist_fade_out(handle, 2000)
             }
             _ => Response::default(),
         }
@@ -1999,24 +2623,44 @@ impl AudioEngine {
         if let Some(SoundSlot::Wave(w)) = self.sounds.get(&handle) {
             let ms = w.fade_in_ms.max(1);
             let vol = w.volume;
-            return self.cmd_fade(handle, vol, 0, ms as i32);
+            return self.cmd_fade_inner(handle, vol, 0, ms as i32, false, true);
         }
         Response::default()
     }
 
     /// `WaveSound::vt[+0x34](target_vol, start_vol, duration_ms)` where `-1`
-    /// means "current volume" (`0x1003C2F0`).
+    /// means "current volume" (`0x1003C2F0`). Unlike `Op::FadeOut` (`vt[+0x28]`),
+    /// fading to `0` keeps the stream alive and held muted (`FadeState::Held(0.0)`)
+    /// so a subsequent fade-up restores playback cleanly.
     fn cmd_fade(&mut self, handle: SoundHandle, target_arg: i32, start_arg: i32, ms: i32) -> Response {
+        let clear_on_done = target_arg < 0;
+        self.cmd_fade_inner(handle, target_arg, start_arg, ms, false, clear_on_done)
+    }
+
+    fn cmd_fade_inner(
+        &mut self,
+        handle: SoundHandle,
+        target_arg: i32,
+        start_arg: i32,
+        ms: i32,
+        stop_at_zero: bool,
+        clear_on_done: bool,
+    ) -> Response {
         let duration_ms = ms.max(1) as u32;
         if let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&handle) {
             let cur_norm = sw_volume_fixed(w.volume) as f64 / 65_536.0;
+            let base_norm = if w.is_ds_stream() { w.volume as f64 / 127.0 } else { cur_norm };
             let start = if start_arg < 0 {
                 if let Some(s) = &w.stream {
-                    s.fade.as_ref().map(|f| f.current).unwrap_or(w.volume as f64 / 127.0)
+                    s.fade.as_ref().map(FadeState::current_level).unwrap_or(base_norm)
                 } else if w.is_ds_stream() {
-                    w.active_fade.as_ref().map(|f| f.current).unwrap_or(w.volume as f64 / 127.0)
+                    w.active_fade.as_ref().map(FadeState::current_level).unwrap_or(base_norm)
                 } else {
-                    cur_norm
+                    self.sw_voices
+                        .iter()
+                        .find(|v| v.owner == handle)
+                        .and_then(|v| v.fade.as_ref().map(FadeState::current_level))
+                        .unwrap_or(cur_norm)
                 }
             } else if w.is_ds_stream() {
                 start_arg.clamp(0, 127) as f64 / 127.0
@@ -2024,18 +2668,15 @@ impl AudioEngine {
                 sw_volume_fixed(start_arg) as f64 / 65_536.0
             };
             let target = if target_arg < 0 {
-                if w.is_ds_stream() {
-                    w.volume as f64 / 127.0
-                } else {
-                    cur_norm
-                }
+                base_norm
             } else if w.is_ds_stream() {
                 target_arg.clamp(0, 127) as f64 / 127.0
             } else {
                 sw_volume_fixed(target_arg) as f64 / 65_536.0
             };
-            let stop_at_zero = target <= 0.0;
-            let fade = FadeState::new(start, target, duration_ms, stop_at_zero);
+            let will_stop = stop_at_zero && target <= 0.0;
+            let clear_done = !will_stop && (clear_on_done || (target > 0.0 && target >= base_norm - 1e-6));
+            let fade = FadeState::new(start, target, duration_ms, will_stop, clear_done);
             let pl_owner = w.playlist_owner();
             if let Some(st) = &mut w.stream {
                 st.fade = Some(fade);
@@ -2043,7 +2684,7 @@ impl AudioEngine {
                 let mut applied = false;
                 for v in &mut self.sw_voices {
                     if v.owner == handle {
-                        v.fade = Some(fade.clone());
+                        v.fade = Some(fade);
                         applied = true;
                     }
                 }
@@ -2051,7 +2692,7 @@ impl AudioEngine {
                     w.active_fade = Some(fade);
                 }
             }
-            if stop_at_zero {
+            if will_stop {
                 self.mark_dirty(handle);
                 if let Some(pl) = pl_owner {
                     self.mark_dirty(pl);
@@ -2133,6 +2774,7 @@ impl AudioEngine {
                 pl_owner = w.playlist_owner();
                 if let Some(st) = &mut w.stream {
                     st.looping = looping;
+                    st.sync_auto_loop();
                 }
                 for voice in &mut self.sw_voices {
                     if voice.owner == handle {
@@ -2291,10 +2933,10 @@ impl AudioEngine {
                         if v.amb_gate == Some((handle, channel, note)) {
                             v.amb_gate = None;
                             if release_ms == 0 {
-                                v.fade = Some(FadeState::new(0.0, 0.0, 1, true));
+                                v.fade = Some(FadeState::new(0.0, 0.0, 1, true, false));
                             } else {
                                 let cur = sw_volume_fixed(v.volume) as f64 / 65_536.0;
-                                v.fade = Some(FadeState::new(cur, 0.0, release_ms, true));
+                                v.fade = Some(FadeState::new(cur, 0.0, release_ms, true, false));
                             }
                         }
                     }
@@ -2314,6 +2956,7 @@ impl AudioEngine {
         }
         let cur_handle = p.current;
         let scaled_vol = p.scaled_volume;
+        let track_idx = p.find_track_index(raw_path);
 
         // Create an internal streaming WaveSound for this track.
         let track_h = self.alloc_internal_handle();
@@ -2321,6 +2964,7 @@ impl AudioEngine {
         w.flags = 0x102;
         w.looping = true;
         w.volume = scaled_vol;
+        w.playlist_track_idx = track_idx;
         self.sounds.insert(track_h, SoundSlot::Wave(w));
 
         let load_res = self.cmd_load(track_h, raw_path, 0x102);
@@ -2331,6 +2975,7 @@ impl AudioEngine {
         if let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&track_h) {
             if let Some(st) = &mut w.stream {
                 st.playlist_owner = Some(pl_handle);
+                st.sync_auto_loop();
             }
         }
 
@@ -2342,6 +2987,7 @@ impl AudioEngine {
             if let Some(SoundSlot::Wave(cw)) = self.sounds.get_mut(&cur) {
                 if let Some(cst) = &mut cw.stream {
                     cst.chained_next = Some(track_h);
+                    cst.sync_auto_loop();
                 } else {
                     cw.chained_next_pending = Some(track_h);
                 }
@@ -2368,9 +3014,16 @@ impl AudioEngine {
             c
         } else {
             let q = queued.unwrap();
+            let track_idx = match self.sounds.get(&q) {
+                Some(SoundSlot::Wave(w)) => w.playlist_track_idx,
+                _ => None,
+            };
             if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl_handle) {
                 p.current = Some(q);
                 p.queued = None;
+                if let Some(i) = track_idx {
+                    p.current_track_idx = i;
+                }
             }
             q
         };
@@ -2394,6 +3047,20 @@ impl AudioEngine {
         }
     }
 
+    /// `Playlist::vt[+0x28]` (`Op::FadeOut`, command `0x10`): fades out to 0,
+    /// stops playback, and clears `p.current`.
+    fn cmd_playlist_fade_out(&mut self, pl_handle: SoundHandle, ms: i32) -> Response {
+        let cur = match self.sounds.get(&pl_handle) {
+            Some(SoundSlot::Playlist(p)) => p.current,
+            _ => return Response::default(),
+        };
+        let Some(h) = cur else { return Response::default() };
+        self.cmd_fade_inner(h, 0, -1, ms, true, false)
+    }
+
+    /// `Playlist::vt[+0x34]` (`Op::PlaylistFade`, command `0x0e`): ducks/restores
+    /// music volume (used by Diplomacy and Wonder/Victory movies) WITHOUT
+    /// stopping playback or clearing `p.current`.
     fn cmd_playlist_fade(&mut self, pl_handle: SoundHandle, dir: i32, ms: i32) -> Response {
         let (cur, scaled_vol) = match self.sounds.get(&pl_handle) {
             Some(SoundSlot::Playlist(p)) => (p.current, p.scaled_volume),
@@ -2401,54 +3068,274 @@ impl AudioEngine {
         };
         let Some(h) = cur else { return Response::default() };
         if dir == 0 {
-            self.cmd_fade(h, 0, -1, ms)
+            self.cmd_fade_inner(h, 0, -1, ms, false, false)
         } else {
-            self.cmd_fade(h, scaled_vol, 0, ms)
+            // If already faded/ducked, ramp smoothly from the current attenuated level
+            // (0.0 when held muted, or intermediate level if Diplomacy closed early).
+            let has_fade = match self.sounds.get(&h) {
+                Some(SoundSlot::Wave(w)) => {
+                    w.stream.as_ref().is_some_and(|s| s.fade.is_some()) || w.active_fade.is_some()
+                }
+                _ => false,
+            };
+            let start_arg = if has_fade { -1 } else { 0 };
+            self.cmd_fade_inner(h, scaled_vol, start_arg, ms, false, true)
         }
     }
 
-    /// Renders `out.len() / 2` stereo frames at 44100 Hz into interleaved `i16`.
-    pub fn render_frames(&mut self, out: &mut [i16]) {
-        let frames = out.len() / 2;
+    /// Stores the full NUL-separated track list from `PlaylistObj.tracks[0..40]`
+    /// so the native engine can advance playlists autonomously during game-thread
+    /// stalls or track decode errors.
+    fn cmd_playlist_sync_tracks(&mut self, pl_handle: SoundHandle, hint_idx: i32, payload: &str) {
+        let tracks: Vec<String> = payload
+            .split('\0')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl_handle) {
+            p.synced_tracks = tracks;
+            p.consecutive_errors = 0;
+            if hint_idx >= 0 && (hint_idx as usize) < p.synced_tracks.len() {
+                p.current_track_idx = hint_idx as usize;
+            } else if p.current_track_idx >= p.synced_tracks.len() {
+                p.current_track_idx = 0;
+            }
+        }
+    }
+
+    /// Mixes one active streaming `WaveSound` (`sh`) into `block_l[start_frame..chunk]`
+    /// and `block_r[start_frame..chunk]` using block-based planar `f32` loops and
+    /// `self.ds_gain_lut`.
+    #[allow(clippy::too_many_arguments)]
+    fn mix_one_stream_into_block(
+        &mut self,
+        sh: SoundHandle,
+        block_l: &mut [f32],
+        block_r: &mut [f32],
+        start_frame: usize,
+        chunk: usize,
+        wake_decode: &mut bool,
+    ) {
+        let master = self.master_volume;
+        let mut pos = start_frame;
+
+        while pos < chunk {
+            let need = chunk - pos;
+            if self.stream_l_scratch.len() < need {
+                self.stream_l_scratch.resize(need, 0.0);
+                self.stream_r_scratch.resize(need, 0.0);
+            }
+
+            let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&sh) else {
+                return;
+            };
+            let Some(st) = &mut w.stream else {
+                return;
+            };
+            if !st.playing || st.paused {
+                return;
+            }
+
+            match st.fade {
+                None | Some(FadeState::Held(_)) => {
+                    let eff_vol = match st.fade {
+                        Some(FadeState::Held(lvl)) => (lvl * 127.0).trunc() as i32,
+                        _ => st.volume,
+                    };
+                    let (got, hit_eof) = st.pull_44100_planar_f32(
+                        &mut self.stream_l_scratch[..need],
+                        &mut self.stream_r_scratch[..need],
+                        wake_decode,
+                    );
+                    if got > 0 && eff_vol > 0 {
+                        let gain = self.ds_gain_lut.gain_f32(eff_vol, master);
+                        let (pl, pr) = self.ds_gain_lut.pan_f32(st.pan);
+                        let gl = gain * pl;
+                        let gr = gain * pr;
+                        let dst_l = &mut block_l[pos..pos + got];
+                        let dst_r = &mut block_r[pos..pos + got];
+                        let src_l = &self.stream_l_scratch[..got];
+                        let src_r = &self.stream_r_scratch[..got];
+                        if gl == 1.0 && gr == 1.0 {
+                            for i in 0..got {
+                                dst_l[i] += src_l[i];
+                                dst_r[i] += src_r[i];
+                            }
+                        } else {
+                            for i in 0..got {
+                                dst_l[i] += src_l[i] * gl;
+                                dst_r[i] += src_r[i] * gr;
+                            }
+                        }
+                    }
+                    pos += got;
+                    if hit_eof {
+                        if let Some(next_h) = st.chained_next.take() {
+                            st.playing = false;
+                            self.promoted_scratch.push((sh, next_h, st.playlist_owner, pos));
+                        } else if let Some(pl) = st.playlist_owner {
+                            st.playing = false;
+                            self.autonomous_eof_scratch.push((sh, pl, pos));
+                        } else {
+                            st.playing = false;
+                            self.stopped_scratch.push(sh);
+                        }
+                        return;
+                    }
+                    if got == 0 {
+                        return;
+                    }
+                }
+                Some(FadeState::Ramping { .. }) => {
+                    let (got, hit_eof) = st.pull_44100_planar_f32(
+                        &mut self.stream_l_scratch[..need],
+                        &mut self.stream_r_scratch[..need],
+                        wake_decode,
+                    );
+                    let (pl, pr) = self.ds_gain_lut.pan_f32(st.pan);
+                    let mut consumed = 0usize;
+                    let mut stopped_by_fade = false;
+                    let mut finished_ramp = false;
+
+                    for i in 0..got {
+                        let Some(fade) = &mut st.fade else {
+                            break;
+                        };
+                        let eff_vol = (fade.current_level() * 127.0).trunc() as i32;
+                        let done = fade.step_ramping();
+                        let mut stop_now = false;
+                        if let Some((stop, clear_on_done, target)) = done {
+                            if stop {
+                                st.fade = None;
+                                st.playing = false;
+                                stop_now = true;
+                            } else if clear_on_done {
+                                st.fade = None;
+                                finished_ramp = true;
+                            } else {
+                                st.fade = Some(FadeState::Held(target));
+                                finished_ramp = true;
+                            }
+                        }
+                        if stop_now {
+                            stopped_by_fade = true;
+                            break;
+                        }
+                        if eff_vol > 0 {
+                            let gain = self.ds_gain_lut.gain_f32(eff_vol, master);
+                            block_l[pos + i] += self.stream_l_scratch[i] * gain * pl;
+                            block_r[pos + i] += self.stream_r_scratch[i] * gain * pr;
+                        }
+                        consumed = i + 1;
+                        if finished_ramp {
+                            // Mix any already-pulled frames after ramp completion at the
+                            // settled gain before looping for the rest of the block.
+                            let settled_vol = match st.fade {
+                                Some(FadeState::Held(lvl)) => (lvl * 127.0).trunc() as i32,
+                                _ => st.volume,
+                            };
+                            if settled_vol > 0 && consumed < got {
+                                let gain = self.ds_gain_lut.gain_f32(settled_vol, master);
+                                let gl = gain * pl;
+                                let gr = gain * pr;
+                                for j in consumed..got {
+                                    block_l[pos + j] += self.stream_l_scratch[j] * gl;
+                                    block_r[pos + j] += self.stream_r_scratch[j] * gr;
+                                }
+                            }
+                            consumed = got;
+                            break;
+                        }
+                    }
+
+                    if stopped_by_fade {
+                        self.stopped_scratch.push(sh);
+                        if let Some(pl) = st.playlist_owner {
+                            self.faded_out_scratch.push((sh, pl));
+                            self.stopped_scratch.push(pl);
+                        }
+                        return;
+                    }
+                    pos += consumed;
+                    if hit_eof {
+                        if let Some(next_h) = st.chained_next.take() {
+                            st.playing = false;
+                            self.promoted_scratch.push((sh, next_h, st.playlist_owner, pos));
+                        } else if let Some(pl) = st.playlist_owner {
+                            st.playing = false;
+                            self.autonomous_eof_scratch.push((sh, pl, pos));
+                        } else {
+                            st.playing = false;
+                            self.stopped_scratch.push(sh);
+                        }
+                        return;
+                    }
+                    if consumed == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders `out_l.len().min(out_r.len())` planar stereo `f32` frames at
+    /// 44,100 Hz in `[-1.0, 1.0]`. Returns `true` if any buffered stream
+    /// crossed its low-water mark or requested a decode thread wakeup.
+    pub fn render_planar_f32(&mut self, out_l: &mut [f32], out_r: &mut [f32]) -> bool {
+        let frames = out_l.len().min(out_r.len());
         if frames == 0 {
-            return;
+            return false;
         }
         if self.wave_paused {
-            out.fill(0);
-            return;
+            out_l[..frames].fill(0.0);
+            out_r[..frames].fill(0.0);
+            return false;
         }
 
-        // Advance free-running `.amb` sequencers in small sub-blocks (1 ms = 44 frames)
-        // for crisp sample-accurate MIDI timing without per-sample HashMap scans.
-        const SUB_BLOCK: usize = 44;
-        let mut done_frames = 0usize;
-        let sw_bus_gain = ds_volume_gain(127, self.master_volume);
-
-        // Collect handles of active streaming WaveSounds once per render call.
-        let mut stream_handles: Vec<SoundHandle> = Vec::new();
-        let mut amb_handles: Vec<SoundHandle> = Vec::new();
+        // Collect handles of active streaming WaveSounds & `.amb` sequencers once
+        // per render call into reusable scratch buffers (zero heap allocations).
+        self.stream_handles_scratch.clear();
+        self.amb_handles_scratch.clear();
         for (&h, slot) in &self.sounds {
             match slot {
                 SoundSlot::Wave(w) if w.stream.as_ref().is_some_and(|s| s.playing && !s.paused) => {
-                    stream_handles.push(h);
+                    self.stream_handles_scratch.push(h);
                 }
                 SoundSlot::Amb(a) if a.sequencer.as_ref().is_some_and(|s| s.playing) => {
-                    amb_handles.push(h);
+                    self.amb_handles_scratch.push(h);
                 }
                 _ => {}
             }
         }
         // Sort handles for strict determinism across HashMap iteration order.
-        stream_handles.sort_unstable();
-        amb_handles.sort_unstable();
+        self.stream_handles_scratch.sort_unstable();
+        self.amb_handles_scratch.sort_unstable();
+
+        // Advance free-running `.amb` sequencers in 1 ms sub-blocks (44 frames);
+        // when no `.amb` sequencer is active, render full 512-frame blocks.
+        let sub_block = if !self.midi_paused && !self.amb_handles_scratch.is_empty() {
+            44usize
+        } else {
+            512usize
+        };
+        let sw_bus_scale = self.ds_gain_lut.gain_f64(127, self.master_volume) * (1.0 / 32_768.0);
+        let mut wake_decode = false;
+        let mut done_frames = 0usize;
 
         while done_frames < frames {
-            let chunk = (frames - done_frames).min(SUB_BLOCK);
+            let chunk = (frames - done_frames).min(sub_block);
+            let block_l = &mut out_l[done_frames..done_frames + chunk];
+            let block_r = &mut out_r[done_frames..done_frames + chunk];
+            block_l.fill(0.0);
+            block_r.fill(0.0);
 
             // Step `.amb` sequencers (unless MIDI device paused).
-            if !self.midi_paused && !amb_handles.is_empty() {
+            if !self.midi_paused && !self.amb_handles_scratch.is_empty() {
                 let dt_ms = (chunk as f64 * 1000.0) / f64::from(MIX_SAMPLE_RATE);
-                for &ah in &amb_handles {
+                let amb_count = self.amb_handles_scratch.len();
+                for ai in 0..amb_count {
+                    let ah = self.amb_handles_scratch[ai];
                     self.amb_actions_scratch.clear();
                     let mut ended = false;
                     if let Some(SoundSlot::Amb(a)) = self.sounds.get_mut(&ah) {
@@ -2467,142 +3354,192 @@ impl AudioEngine {
                 }
             }
 
-            let mut promoted: Vec<(SoundHandle, SoundHandle, Option<SoundHandle>)> = Vec::new();
-            let mut faded_out_playlist: Vec<(SoundHandle, SoundHandle)> = Vec::new();
-            let mut stopped_handles: Vec<SoundHandle> = Vec::new();
+            self.promoted_scratch.clear();
+            self.autonomous_eof_scratch.clear();
+            self.faded_out_scratch.clear();
+            self.stopped_scratch.clear();
 
-            for i in 0..chunk {
-                let mut sw_l = 0.0_f64;
-                let mut sw_r = 0.0_f64;
-
-                // 1. Software-mixed WAV / `.amb` voices.
-                let mut vi = 0;
-                while vi < self.sw_voices.len() {
-                    if self.sw_voices[vi].mix_frame(&mut sw_l, &mut sw_r) {
-                        vi += 1;
-                    } else {
-                        let removed = self.sw_voices.swap_remove(vi);
-                        stopped_handles.push(removed.owner);
-                    }
-                }
-
-                let mut sum_l = sw_l * sw_bus_gain;
-                let mut sum_r = sw_r * sw_bus_gain;
-
-                // 2. DirectSound streaming tracks (MP3 music / playlists).
-                for &sh in &stream_handles {
-                    let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&sh) else { continue };
-                    let Some(st) = &mut w.stream else { continue };
-                    if !st.playing || st.paused {
-                        continue;
-                    }
-                    let eff_vol = if let Some(fade) = &mut st.fade {
-                        let v = (fade.current * 127.0).trunc() as i32;
-                        let finished = fade.step();
-                        if finished {
-                            let stop_now = fade.stop_at_zero && fade.target <= 0.0;
-                            st.fade = None;
-                            if stop_now {
-                                st.playing = false;
-                                stopped_handles.push(sh);
-                                if let Some(pl) = st.playlist_owner {
-                                    faded_out_playlist.push((sh, pl));
-                                    stopped_handles.push(pl);
-                                }
-                                continue;
-                            }
-                        }
-                        v
-                    } else {
-                        st.volume
-                    };
-
-                    if let Some((sl, sr)) = st.pull_44100_frame() {
-                        let gain = ds_volume_gain(eff_vol, self.master_volume);
-                        let (pl, pr) = ds_pan_gains(st.pan);
-                        sum_l += sl * gain * pl;
-                        sum_r += sr * gain * pr;
-                    } else {
-                        // Stream reached EOF! Check for seamless chained next track.
-                        st.playing = false;
-                        if let Some(next_h) = st.chained_next.take() {
-                            promoted.push((sh, next_h, st.playlist_owner));
+            // 1. Software-mixed WAV / `.amb` voices (skipped cleanly when none active).
+            if !self.sw_voices.is_empty() {
+                for i in 0..chunk {
+                    let mut sw_l = 0.0_f64;
+                    let mut sw_r = 0.0_f64;
+                    let mut vi = 0;
+                    while vi < self.sw_voices.len() {
+                        if self.sw_voices[vi].mix_frame(&mut sw_l, &mut sw_r) {
+                            vi += 1;
                         } else {
-                            stopped_handles.push(sh);
-                            if let Some(pl) = st.playlist_owner {
-                                stopped_handles.push(pl);
-                            }
+                            let removed = self.sw_voices.swap_remove(vi);
+                            self.stopped_scratch.push(removed.owner);
                         }
                     }
+                    block_l[i] = (sw_l * sw_bus_scale) as f32;
+                    block_r[i] = (sw_r * sw_bus_scale) as f32;
                 }
-
-                // Clear playlist `current` and remove faded-out track so
-                // `STATE_LOADED` and `obj.current_marker` reset cleanly.
-                if !faded_out_playlist.is_empty() {
-                    for (old_h, pl) in faded_out_playlist.drain(..) {
-                        if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
-                            if p.current == Some(old_h) {
-                                p.current = None;
-                            }
-                        }
-                        self.sounds.remove(&old_h);
-                        stopped_handles.push(old_h);
-                        stopped_handles.push(pl);
-                    }
-                }
-
-                // Handle any seamless playlist handoff immediately so the next
-                // frame pulls from the new track with zero gap!
-                if !promoted.is_empty() {
-                    for (old_h, next_h, pl_owner) in promoted.drain(..) {
-                        let (vol, pan, fade) = match self.sounds.get_mut(&old_h) {
-                            Some(SoundSlot::Wave(w)) => {
-                                let f = w.stream.as_mut().and_then(|s| s.fade.take());
-                                (w.volume, w.pan, f)
-                            }
-                            _ => (127, 0, None),
-                        };
-                        let mut ready_now = false;
-                        if let Some(SoundSlot::Wave(nw)) = self.sounds.get_mut(&next_h) {
-                            nw.volume = vol;
-                            nw.pan = pan;
-                            nw.looping = true;
-                            if let Some(nst) = &mut nw.stream {
-                                nst.volume = vol;
-                                nst.pan = pan;
-                                nst.fade = fade;
-                                nst.looping = true;
-                                nst.playing = true;
-                                nst.paused = false;
-                                ready_now = true;
-                            } else if nw.loading_gen.is_some() {
-                                // Chained track is still finishing async open; start it immediately on arrival.
-                                nw.active_fade = fade;
-                                nw.pending_play = true;
-                            }
-                        }
-                        if let Some(pl) = pl_owner {
-                            if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
-                                p.current = Some(next_h);
-                                p.queued = None;
-                            }
-                            stopped_handles.push(pl);
-                        }
-                        self.sounds.remove(&old_h);
-                        stopped_handles.push(old_h);
-                        stopped_handles.push(next_h);
-                        if ready_now {
-                            stream_handles.push(next_h);
-                        }
-                    }
-                }
-
-                let idx = (done_frames + i) * 2;
-                out[idx] = clamp_i16(sum_l);
-                out[idx + 1] = clamp_i16(sum_r);
             }
 
-            for h in stopped_handles {
+            // 2. DirectSound streaming tracks (MP3 music / playlists), block-based.
+            let stream_count = self.stream_handles_scratch.len();
+            for si in 0..stream_count {
+                let sh = self.stream_handles_scratch[si];
+                self.mix_one_stream_into_block(sh, block_l, block_r, 0, chunk, &mut wake_decode);
+            }
+
+            // Clear playlist `current` and remove faded-out track on `Op::FadeOut`.
+            if !self.faded_out_scratch.is_empty() {
+                let mut faded = std::mem::take(&mut self.faded_out_scratch);
+                for (old_h, pl) in faded.drain(..) {
+                    if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                        if p.current == Some(old_h) {
+                            p.current = None;
+                        }
+                    }
+                    self.sounds.remove(&old_h);
+                    self.stopped_scratch.push(old_h);
+                    self.stopped_scratch.push(pl);
+                }
+                self.faded_out_scratch = faded;
+            }
+
+            // Handle seamless playlist promotions & autonomous advancement mid-block
+            // (bounded to 4 hops to avoid infinite loops on empty tracks).
+            for _hop in 0..4 {
+                if self.promoted_scratch.is_empty() && self.autonomous_eof_scratch.is_empty() {
+                    break;
+                }
+                let mut promoted = std::mem::take(&mut self.promoted_scratch);
+                for (old_h, next_h, pl_owner, resume_at) in promoted.drain(..) {
+                    let (vol, pan, fade) = match self.sounds.get_mut(&old_h) {
+                        Some(SoundSlot::Wave(w)) => {
+                            let f = w.stream.as_mut().and_then(|s| s.fade.take());
+                            (w.volume, w.pan, f)
+                        }
+                        _ => (127, 0, None),
+                    };
+                    let mut ready_now = false;
+                    let mut next_idx = None;
+                    if let Some(SoundSlot::Wave(nw)) = self.sounds.get_mut(&next_h) {
+                        nw.volume = vol;
+                        nw.pan = pan;
+                        nw.looping = true;
+                        next_idx = nw.playlist_track_idx;
+                        if let Some(nst) = &mut nw.stream {
+                            nst.volume = vol;
+                            nst.pan = pan;
+                            nst.fade = fade;
+                            nst.looping = true;
+                            nst.playing = true;
+                            nst.paused = false;
+                            ready_now = true;
+                        } else if nw.loading_gen.is_some() {
+                            nw.active_fade = fade;
+                            nw.pending_play = true;
+                        }
+                    }
+                    if let Some(pl) = pl_owner {
+                        if let Some(SoundSlot::Playlist(p)) = self.sounds.get_mut(&pl) {
+                            p.current = Some(next_h);
+                            p.queued = None;
+                            if let Some(idx) = next_idx {
+                                p.current_track_idx = idx;
+                            }
+                        }
+                        self.stopped_scratch.push(pl);
+                    }
+                    self.sounds.remove(&old_h);
+                    self.stopped_scratch.push(old_h);
+                    self.stopped_scratch.push(next_h);
+                    if ready_now {
+                        self.stream_handles_scratch.push(next_h);
+                        if resume_at < chunk {
+                            self.mix_one_stream_into_block(
+                                next_h,
+                                block_l,
+                                block_r,
+                                resume_at,
+                                chunk,
+                                &mut wake_decode,
+                            );
+                        }
+                    }
+                }
+                self.promoted_scratch = promoted;
+
+                let mut auto_eofs = std::mem::take(&mut self.autonomous_eof_scratch);
+                for (old_h, pl, resume_at) in auto_eofs.drain(..) {
+                    let (vol, pan, fade, looping) = match self.sounds.get_mut(&old_h) {
+                        Some(SoundSlot::Wave(w)) => {
+                            let f = w.stream.as_mut().and_then(|s| s.fade.take());
+                            let lp = w.stream.as_ref().is_some_and(|s| s.looping);
+                            (w.volume, w.pan, f, lp)
+                        }
+                        _ => (127, 0, None, false),
+                    };
+                    let next_track = match self.sounds.get(&pl) {
+                        Some(SoundSlot::Playlist(p))
+                            if p.current == Some(old_h) && p.synced_tracks.len() > 1 =>
+                        {
+                            let next_idx = (p.current_track_idx + 1) % p.synced_tracks.len();
+                            Some((next_idx, p.synced_tracks[next_idx].clone(), p.scaled_volume))
+                        }
+                        _ => None,
+                    };
+
+                    if let Some((next_idx, next_path, scaled_vol)) = next_track {
+                        self.sounds.remove(&old_h);
+                        self.stopped_scratch.push(old_h);
+                        let next_vol = if vol > 0 { vol } else { scaled_vol };
+                        if let Some(next_h) = self.start_autonomous_playlist_track(
+                            pl, next_idx, next_path, next_vol, pan, fade,
+                        ) {
+                            self.stream_handles_scratch.push(next_h);
+                            if resume_at < chunk {
+                                self.mix_one_stream_into_block(
+                                    next_h,
+                                    block_l,
+                                    block_r,
+                                    resume_at,
+                                    chunk,
+                                    &mut wake_decode,
+                                );
+                            }
+                        } else {
+                            wake_decode = true;
+                        }
+                    } else if looping {
+                        // Single-track or unsynced playlist: rewind and keep looping cleanly.
+                        let mut rewound = false;
+                        if let Some(SoundSlot::Wave(w)) = self.sounds.get_mut(&old_h) {
+                            if let Some(st) = &mut w.stream {
+                                st.fade = fade;
+                                st.playing = true;
+                                if st.rewind() {
+                                    wake_decode = true;
+                                }
+                                rewound = true;
+                            }
+                        }
+                        if rewound && resume_at < chunk {
+                            self.mix_one_stream_into_block(
+                                old_h,
+                                block_l,
+                                block_r,
+                                resume_at,
+                                chunk,
+                                &mut wake_decode,
+                            );
+                        }
+                    } else {
+                        self.stopped_scratch.push(old_h);
+                        self.stopped_scratch.push(pl);
+                    }
+                }
+                self.autonomous_eof_scratch = auto_eofs;
+            }
+
+            let stopped_count = self.stopped_scratch.len();
+            for i in 0..stopped_count {
+                let h = self.stopped_scratch[i];
                 self.mark_dirty(h);
             }
 
@@ -2610,19 +3547,57 @@ impl AudioEngine {
             self.total_frames_rendered = self.total_frames_rendered.saturating_add(chunk as u64);
         }
 
-        if let Some(rec) = &mut self.recorder {
-            rec.write_samples(&out[..frames * 2]);
+        if self.recorder.is_some() {
+            self.record_i16_scratch.resize(frames * 2, 0);
+            for i in 0..frames {
+                self.record_i16_scratch[i * 2] = clamp_i16(f64::from(out_l[i]) * 32_768.0);
+                self.record_i16_scratch[i * 2 + 1] = clamp_i16(f64::from(out_r[i]) * 32_768.0);
+            }
+            if let Some(rec) = &mut self.recorder {
+                rec.write_samples(&self.record_i16_scratch[..frames * 2]);
+            }
         }
+
+        wake_decode
     }
 
-    /// Renders stereo `f32` samples in `[-1.0, 1.0]` at 44100 Hz.
-    pub fn render_f32(&mut self, out: &mut [f32], scratch_i16: &mut Vec<i16>) {
-        scratch_i16.resize(out.len(), 0);
-        self.render_frames(scratch_i16);
-        const SCALE: f32 = 1.0 / 32_768.0;
-        for (dst, &src) in out.iter_mut().zip(scratch_i16.iter()) {
-            *dst = f32::from(src) * SCALE;
+    /// Renders `out.len() / 2` stereo frames at 44100 Hz into interleaved `i16`.
+    pub fn render_frames(&mut self, out: &mut [i16]) {
+        let frames = out.len() / 2;
+        if frames == 0 {
+            return;
         }
+        let mut l = std::mem::take(&mut self.render_l_scratch);
+        let mut r = std::mem::take(&mut self.render_r_scratch);
+        l.resize(frames, 0.0);
+        r.resize(frames, 0.0);
+        self.render_planar_f32(&mut l[..frames], &mut r[..frames]);
+        for i in 0..frames {
+            out[i * 2] = clamp_i16(f64::from(l[i]) * 32_768.0);
+            out[i * 2 + 1] = clamp_i16(f64::from(r[i]) * 32_768.0);
+        }
+        self.render_l_scratch = l;
+        self.render_r_scratch = r;
+    }
+
+    /// Renders stereo `f32` samples in `[-1.0, 1.0]` at 44100 Hz directly without
+    /// `i16` quantization roundtrips.
+    pub fn render_f32(&mut self, out: &mut [f32], _scratch_i16: &mut Vec<i16>) {
+        let frames = out.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        let mut l = std::mem::take(&mut self.render_l_scratch);
+        let mut r = std::mem::take(&mut self.render_r_scratch);
+        l.resize(frames, 0.0);
+        r.resize(frames, 0.0);
+        self.render_planar_f32(&mut l[..frames], &mut r[..frames]);
+        for i in 0..frames {
+            out[i * 2] = l[i];
+            out[i * 2 + 1] = r[i];
+        }
+        self.render_l_scratch = l;
+        self.render_r_scratch = r;
     }
 }
 
@@ -2696,9 +3671,10 @@ mod tests {
         let h = engine.alloc_handle();
         let mut w = WaveObject::new(SoundKind::Wave);
         w.wav = Some(synthetic_wav(44_100, vec![10_000; 44_100]));
+        w.fade_out_ms = 10;
         engine.sounds.insert(h, SoundSlot::Wave(w));
         engine.cmd_play(h);
-        engine.cmd_fade(h, 0, -1, 10); // 10ms = 441 frames
+        engine.cmd_fade_out(h); // 10ms = 441 frames
 
         let mut out = vec![0i16; 1000 * 2];
         engine.render_frames(&mut out);
@@ -3130,15 +4106,20 @@ mod tests {
     }
 
     #[test]
-    fn playlist_volume_clamps_and_fade_out_clears_current_and_loaded_state() {
+    fn playlist_fade_holds_muted_and_resumes_while_fade_out_stops_and_clears() {
         let dir = std::env::temp_dir().join(format!("civ3-pl-fade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let track = dir.join("music.wav");
-        let samples = vec![10_000i16; 44_100]; // 1 second mono at 44.1 kHz
-        let mut bytes = make_wav_header(44_100, 1, (samples.len() * 2) as u32).to_vec();
-        bytes.extend_from_slice(bytemuck::cast_slice(&samples));
-        std::fs::write(&track, bytes).unwrap();
+        let write_const_wav = |name: &str, amp: i16, frames: usize| -> PathBuf {
+            let p = dir.join(name);
+            let samples = vec![amp; frames];
+            let mut bytes = make_wav_header(44_100, 1, (samples.len() * 2) as u32).to_vec();
+            bytes.extend_from_slice(bytemuck::cast_slice(&samples));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let track1 = write_const_wav("music1.wav", 10_000, 44_100); // 1 s
+        let track2 = write_const_wav("music2.wav", 12_000, 44_100); // 1 s
 
         let mut engine = AudioEngine::new();
         let pl = engine
@@ -3162,30 +4143,217 @@ mod tests {
             panic!("expected playlist slot");
         }
 
-        // Queue and play track on playlist.
-        let q = engine.handle_request(
-            RequestHeader::new(Op::PlaylistQueueTrack, pl),
-            track.to_str().unwrap(),
+        // Queue track1, play, then queue track2 so promotion happens during diplomacy ducking.
+        assert_eq!(
+            engine
+                .handle_request(RequestHeader::new(Op::PlaylistQueueTrack, pl), track1.to_str().unwrap())
+                .snderr,
+            SNDERR_OK
         );
-        assert_eq!(q.snderr, SNDERR_OK);
         assert_eq!(engine.handle_request(RequestHeader::new(Op::Play, pl), "").snderr, SNDERR_OK);
-        assert_ne!(
-            engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value & STATE_LOADED,
-            0
-        );
-        assert_ne!(
-            engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value & STATE_PLAYING,
-            0
+        assert_eq!(
+            engine
+                .handle_request(RequestHeader::new(Op::PlaylistQueueTrack, pl), track2.to_str().unwrap())
+                .snderr,
+            SNDERR_OK
         );
 
-        // Fade out via PlaylistFade(dir=0, ms=20) and render 40 ms -> track stops AND p.current clears.
-        engine.handle_request(RequestHeader::new(Op::PlaylistFade, pl).with_a(0).with_c(20), "");
-        let mut buf = vec![0i16; 1_764 * 2]; // 40 ms
+        // 1. Diplomacy / Wonder movie duck: PlaylistFade(dir=0, ms=20) fades to 0 and HOLDS muted
+        //    WITHOUT stopping or clearing p.current — even across 1.2s (spanning track1 -> track2 promotion!).
+        engine.handle_request(
+            RequestHeader::new(Op::PlaylistFade, pl).with_a(0).with_b(-1).with_c(20),
+            "",
+        );
+        let mut ramp_down = vec![0i16; 2_205 * 2]; // 50 ms
+        engine.render_frames(&mut ramp_down);
+        assert_eq!(ramp_down[ramp_down.len() - 2], 0, "tail after fade down must be muted");
+
+        let st_ducked = engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value;
+        assert_ne!(st_ducked & STATE_PLAYING, 0, "PlaylistFade(0) must keep stream playing while ducked");
+        assert_ne!(st_ducked & STATE_LOADED, 0, "PlaylistFade(0) must preserve p.current");
+
+        // Render another 1.2 seconds while still in Diplomacy -> track1 finishes and promotes track2,
+        // which MUST inherit Held(0.0) and stay silent!
+        let mut hold_chunk = vec![0i16; 4_410 * 2];
+        for step in 0..12 {
+            engine.render_frames(&mut hold_chunk);
+            assert!(
+                hold_chunk.iter().all(|&s| s == 0),
+                "ducked playlist must remain silent across track promotion (step {step})"
+            );
+        }
+        let st_after_promo = engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value;
+        assert_ne!(st_after_promo & STATE_PLAYING, 0);
+        assert_eq!(
+            st_after_promo & STATE_PLAYLIST_HAS_QUEUED,
+            0,
+            "track2 should have promoted to current while muted"
+        );
+
+        // 2. Close Diplomacy: PlaylistFade(dir=-1, b=0, ms=20) restores track2 cleanly to full amplitude!
+        engine.handle_request(
+            RequestHeader::new(Op::PlaylistFade, pl).with_a(-1).with_b(0).with_c(20),
+            "",
+        );
+        let mut ramp_up = vec![0i16; 2_205 * 2]; // 50 ms
+        engine.render_frames(&mut ramp_up);
+        let tail = ramp_up[ramp_up.len() - 2];
+        assert!(
+            (tail - 12_000).abs() <= 4,
+            "PlaylistFade(-1) after diplomacy must restore promoted track2 (~12000), got {tail}"
+        );
+
+        // 3. Explicit stop via Op::FadeOut (vt[+0x28]): fades out over 2000 ms, STOPS playback,
+        //    and CLEARS p.current (`STATE_LOADED == 0`).
+        engine.handle_request(RequestHeader::new(Op::FadeOut, pl), "");
+        let mut stop_buf = vec![0i16; 4_410 * 2]; // 100 ms chunks x 22 = 2.2 s
+        for _ in 0..22 {
+            engine.render_frames(&mut stop_buf);
+        }
+        let st_stopped = engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value;
+        assert_eq!(st_stopped & STATE_PLAYING, 0, "Op::FadeOut must stop playlist");
+        assert_eq!(st_stopped & STATE_LOADED, 0, "Op::FadeOut must clear p.current");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autonomous_playlist_advances_during_game_stall_and_honors_explicit_queue() {
+        let dir = std::env::temp_dir().join(format!("civ3-pl-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_const = |name: &str, amp: i16| -> PathBuf {
+            let p = dir.join(name);
+            let samples = vec![amp; 4_410]; // 100 ms at 44.1 kHz
+            let mut bytes = make_wav_header(44_100, 1, (samples.len() * 2) as u32).to_vec();
+            bytes.extend_from_slice(bytemuck::cast_slice(&samples));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let ta = write_const("a.wav", 4_000);
+        let tb = write_const("b.wav", 8_000);
+        let tc = write_const("c.wav", 12_000);
+
+        let mut engine = AudioEngine::new();
+        let pl = engine
+            .handle_request(
+                RequestHeader::new(Op::CreateSound, 0).with_a(SoundKind::Playlist as i32),
+                "",
+            )
+            .value;
+
+        // Sync full track list [A, B, C] from PlaylistObj.tracks.
+        let synced = format!("{}\0{}\0{}", ta.display(), tb.display(), tc.display());
+        engine.handle_request(RequestHeader::new(Op::PlaylistSyncTracks, pl).with_a(0), &synced);
+
+        // Queue A and start playing; then simulate game thread stalling (zero further calls).
+        assert_eq!(
+            engine
+                .handle_request(RequestHeader::new(Op::PlaylistQueueTrack, pl), ta.to_str().unwrap())
+                .snderr,
+            SNDERR_OK
+        );
+        assert_eq!(engine.handle_request(RequestHeader::new(Op::Play, pl), "").snderr, SNDERR_OK);
+
+        // Render 350 ms across 3.5 tracks: must play A (4000) -> B (8000) -> C (12000) -> A (4000)
+        // autonomously with ZERO silence gaps!
+        let mut buf = vec![0i16; 15_435 * 2]; // 350 ms
         engine.render_frames(&mut buf);
+        let sample_at_ms = |ms: usize| -> i16 { buf[(ms * 44_100 / 1000) * 2] };
+        assert!((sample_at_ms(50) - 4_000).abs() <= 4, "expected track A at 50 ms, got {}", sample_at_ms(50));
+        assert!((sample_at_ms(150) - 8_000).abs() <= 4, "expected track B at 150 ms, got {}", sample_at_ms(150));
+        assert!((sample_at_ms(250) - 12_000).abs() <= 4, "expected track C at 250 ms, got {}", sample_at_ms(250));
+        assert!((sample_at_ms(320) - 4_000).abs() <= 4, "expected wrap to track A at 320 ms, got {}", sample_at_ms(320));
 
-        let st = engine.handle_request(RequestHeader::new(Op::QueryState, pl), "").value;
-        assert_eq!(st & STATE_PLAYING, 0, "playlist must stop after fade-out");
-        assert_eq!(st & STATE_LOADED, 0, "playlist current track must clear after fade-out");
+        // Now game thread wakes up during track A and explicitly queues track C (skipping B):
+        // explicit queue MUST be honored over autonomous round-robin!
+        assert_eq!(
+            engine
+                .handle_request(RequestHeader::new(Op::PlaylistQueueTrack, pl), tc.to_str().unwrap())
+                .snderr,
+            SNDERR_OK
+        );
+        let mut buf2 = vec![0i16; 6_615 * 2]; // 150 ms -> past end of A into C
+        engine.render_frames(&mut buf2);
+        let tail = buf2[buf2.len() - 2];
+        assert!(
+            (tail - 12_000).abs() <= 4,
+            "explicit PlaylistQueueTrack(C) must override autonomous B, got {tail}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playlist_decode_error_promotes_queued_or_advances_synced_tracks() {
+        let dir = std::env::temp_dir().join(format!("civ3-pl-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.wav");
+        let samples = vec![9_000i16; 8_820];
+        let mut bytes = make_wav_header(44_100, 1, (samples.len() * 2) as u32).to_vec();
+        bytes.extend_from_slice(bytemuck::cast_slice(&samples));
+        std::fs::write(&good, bytes).unwrap();
+        let bad = dir.join("missing.mp3");
+
+        // Case 1: p.current fails async decode while p.queued is ready -> promotes p.queued!
+        let mut engine = AudioEngine::new();
+        engine.set_async_decode_mode(true);
+        let pl = engine
+            .handle_request(
+                RequestHeader::new(Op::CreateSound, 0).with_a(SoundKind::Playlist as i32),
+                "",
+            )
+            .value;
+        let h_bad = engine.alloc_handle();
+        let h_good = engine.alloc_handle();
+        let _ = engine.begin_async_playlist_queue(pl, h_bad, 1, bad.to_string_lossy().into_owned(), 0);
+        assert_eq!(engine.handle_request(RequestHeader::new(Op::Play, pl), "").snderr, SNDERR_OK);
+        let job_good = engine
+            .begin_async_playlist_queue(pl, h_good, 2, good.to_string_lossy().into_owned(), 200)
+            .expect("queued job");
+        let mut cache = HashMap::new();
+        let res_good = execute_decode_job(job_good, &mut cache);
+        engine.finish_async_decode(res_good);
+
+        // Now deliver Err for h_bad (p.current): h_good MUST be promoted immediately and start playing!
+        engine.finish_async_decode(DecodedResult {
+            handle: h_bad,
+            load_gen: 1,
+            raw_path: bad.to_string_lossy().into_owned(),
+            duration_ms: 0,
+            payload: Err(SNDERR_INVALID_FORMAT),
+        });
+        assert!(engine.is_playing(pl), "playlist must promote queued track on current decode error");
+        let mut out = vec![0i16; 512 * 2];
+        engine.render_frames(&mut out);
+        assert!((out[0] - 9_000).abs() <= 4, "promoted good track should sound (~9000), got {}", out[0]);
+
+        // Case 2: p.current fails with p.queued == None -> autonomously skips to next synced track!
+        let pl2 = engine
+            .handle_request(
+                RequestHeader::new(Op::CreateSound, 0).with_a(SoundKind::Playlist as i32),
+                "",
+            )
+            .value;
+        let synced = format!("{}\0{}", bad.display(), good.display());
+        engine.handle_request(RequestHeader::new(Op::PlaylistSyncTracks, pl2).with_a(0), &synced);
+        let h_bad2 = engine.alloc_handle();
+        let _ = engine.begin_async_playlist_queue(pl2, h_bad2, 10, bad.to_string_lossy().into_owned(), 0);
+        assert_eq!(engine.handle_request(RequestHeader::new(Op::Play, pl2), "").snderr, SNDERR_OK);
+        engine.finish_async_decode(DecodedResult {
+            handle: h_bad2,
+            load_gen: 10,
+            raw_path: bad.to_string_lossy().into_owned(),
+            duration_ms: 0,
+            payload: Err(SNDERR_FILE_OPEN),
+        });
+        let jobs = engine.take_pending_decode_jobs();
+        assert_eq!(jobs.len(), 1, "should emit autonomous DecodeJob for good.wav");
+        assert!(jobs[0].raw_path.ends_with("good.wav"));
+        let res2 = execute_decode_job(jobs.into_iter().next().unwrap(), &mut cache);
+        engine.finish_async_decode(res2);
+        assert!(engine.is_playing(pl2), "autonomous error-promoted track must play");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

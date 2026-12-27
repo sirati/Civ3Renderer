@@ -552,8 +552,12 @@ mod unix_side {
         },
     }
 
+    fn capped_overlay_threads(available: usize) -> usize {
+        available.saturating_sub(2).max(1)
+    }
+
     fn overlay_threads() -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        std::thread::available_parallelism().map_or(1, |n| capped_overlay_threads(n.get()))
     }
 
     /// Persistent [`Civ3Loader`] kept on the art thread across jobs with matching roots.
@@ -1365,7 +1369,17 @@ mod unix_side {
         AUDIO_INIT
             .ensure(|| -> Result<(), ()> {
                 let rt = civ3_audio::output::AudioRuntime::start(|name, f| {
-                    wine_unixlib::unix::spawn_native(name, f).map(drop)
+                    let is_mixer = name == "civ3r-native-audio";
+                    let is_decode = name == "civ3r-native-audio-decode";
+                    wine_unixlib::unix::spawn_native(name, move || {
+                        if is_mixer {
+                            crate::art_priority::set_realtime_audio();
+                        } else if is_decode {
+                            crate::art_priority::set_background(false);
+                        }
+                        f();
+                    })
+                    .map(drop)
                 })
                 .map_err(|e| {
                     log::error!("civ3r-native: starting native audio thread: {e}");
@@ -1382,15 +1396,54 @@ mod unix_side {
         let Ok(bytes) = wine_unixlib::unix::read(args.req) else {
             return STATUS_INVALID_PARAMETER;
         };
-        let Some((hdr, path)) = civ3_audio::wire::decode_request(&bytes) else {
+        let Some((hdr, payload)) = civ3_audio::wire::decode_request_raw(&bytes) else {
             return STATUS_INVALID_PARAMETER;
         };
         let Some(rt) = audio_runtime() else {
             return STATUS_UNSUCCESSFUL;
         };
-        let resp = rt.dispatch(hdr, path);
+
+        let (resp, seq) = if civ3_audio::wire::Op::from_u32(hdr.op)
+            == Some(civ3_audio::wire::Op::RegisterSharedState)
+        {
+            let table_addr = hdr.a as u32;
+            let table_len = hdr.b as u32;
+            if table_addr == 0
+                || (table_len as usize) < civ3_audio::wire::SHARED_AUDIO_TABLE_BYTES
+                || table_addr.checked_add(table_len).is_none()
+                || payload.len() < 8
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let guest_now_ms = u64::from_le_bytes(
+                payload[..8].try_into().expect("8-byte guest_now_ms"),
+            );
+            rt.attach_shared_state(
+                guest_now_ms,
+                Box::new(move |offset, data| {
+                    let Some(addr) = table_addr.checked_add(offset) else {
+                        return false;
+                    };
+                    let Ok(len) = u32::try_from(data.len()) else {
+                        return false;
+                    };
+                    if offset.checked_add(len).is_none_or(|end| end > table_len) {
+                        return false;
+                    }
+                    wine_unixlib::unix::write(Buffer32 { addr, len }, data).is_ok()
+                }),
+            );
+            (civ3_audio::wire::Response::default(), 0u64)
+        } else {
+            let Some(res) = rt.dispatch_raw(&bytes) else {
+                return STATUS_INVALID_PARAMETER;
+            };
+            res
+        };
+
         let resp_bytes = bytemuck::bytes_of(&resp);
         args.resp_len = resp_bytes.len() as u32;
+        args._pad = seq as u32;
         if resp_bytes.len() > args.resp.len as usize {
             return STATUS_BUFFER_TOO_SMALL;
         }
@@ -1574,6 +1627,16 @@ mod unix_side {
             );
             assert_eq!(st, STATUS_SUCCESS);
             assert_eq!(received, b"new-resp");
+        }
+
+        #[test]
+        fn overlay_threads_leaves_two_cores_for_audio_and_coreaudio() {
+            assert_eq!(capped_overlay_threads(0), 1);
+            assert_eq!(capped_overlay_threads(1), 1);
+            assert_eq!(capped_overlay_threads(2), 1);
+            assert_eq!(capped_overlay_threads(3), 1);
+            assert_eq!(capped_overlay_threads(6), 4);
+            assert_eq!(capped_overlay_threads(16), 14);
         }
 
         #[test]

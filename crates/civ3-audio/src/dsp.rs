@@ -1,6 +1,8 @@
 //! Exact DSP, attenuation, panning, pitch-table, and clamping math matching
 //! Civilization III's `sound.dll` and DirectSound (`docs/audio-engine.md` §4).
 
+use std::sync::LazyLock;
+
 /// Internal canonical mixing rate matching `sound.dll`'s DirectSound primary
 /// buffer (`0x1001204D`).
 pub const MIX_SAMPLE_RATE: u32 = 44_100;
@@ -81,6 +83,20 @@ pub fn sw_pan_gains_from_fixed(vol_fixed: i32, pan: i32) -> (f64, f64) {
     (vl as f64 * INV_65536, vr as f64 * INV_65536)
 }
 
+/// Computes the integer combined volume index (`0..=127`) used by
+/// `DSBuf_set_vol` (`0x1000F430`):
+/// `trunc((master / 127.0) * (vol / 127.0) * 127.0)`.
+#[inline]
+pub fn ds_combined_index(sound_vol: i32, master_vol: i32) -> usize {
+    // Exact f64 reciprocal from sound.dll at 0x1005a488 (`1.0 / 127.0`).
+    // Multiplying by `INV_127` reproduces `sound.dll`'s exact `__ftol`
+    // truncation on every `(sound_vol, master_vol)` pair (e.g. (64, 127) -> 64).
+    const INV_127: f64 = 1.0 / 127.0;
+    let v = sound_vol.clamp(0, 127) as f64;
+    let m = master_vol.clamp(0, 127) as f64;
+    (((m * INV_127) * (v * INV_127) * 127.0).trunc() as usize).min(127)
+}
+
 /// Computes the exact DirectSound volume in hundredths of a dB (`mB`, in
 /// `[-10000, 0]`) from sound volume (`0..=127`) and master volume (`0..=127`),
 /// matching `DSBuf_set_vol` (`0x1000F430`):
@@ -91,14 +107,9 @@ pub fn sw_pan_gains_from_fixed(vol_fixed: i32, pan: i32) -> (f64, f64) {
 /// ```
 #[inline]
 pub fn ds_volume_mb(sound_vol: i32, master_vol: i32) -> i32 {
-    // Exact f64 reciprocal from sound.dll at 0x1005a488 (`1.0 / 127.0`).
-    // Multiplying by `INV_127` reproduces `sound.dll`'s exact `__ftol`
-    // truncation on every `(sound_vol, master_vol)` pair (e.g. (64, 127) -> -701 mB).
     const INV_127: f64 = 1.0 / 127.0;
-    let v = sound_vol.clamp(0, 127) as f64;
-    let m = master_vol.clamp(0, 127) as f64;
-    let combined = ((m * INV_127) * (v * INV_127) * 127.0).trunc() as i32;
-    if combined <= 0 {
+    let combined = ds_combined_index(sound_vol, master_vol);
+    if combined == 0 {
         DSBVOLUME_MIN
     } else {
         ((combined as f64 * INV_127).ln() * 10.0 * 100.0).trunc() as i32
@@ -118,17 +129,79 @@ pub fn ds_mb_to_gain(mb: i32) -> f64 {
     }
 }
 
-/// Computes the exact linear amplitude gain for a DirectSound streaming buffer
-/// (MP3 music / playlist) at `(sound_vol, master_vol)`.
-#[inline]
-pub fn ds_volume_gain(sound_vol: i32, master_vol: i32) -> f64 {
-    ds_mb_to_gain(ds_volume_mb(sound_vol, master_vol))
+/// Bit-exact 128-entry lookup tables for DirectSound volume attenuation and
+/// stereo panning, eliminating per-sample `.ln()` and `10.0_f64.powf()` calls.
+#[derive(Clone, Debug)]
+pub struct DsGainLut {
+    gain_f64: [f64; 128],
+    gain_f32: [f32; 128],
+    pan_l_f64: [f64; 128],
+    pan_r_f64: [f64; 128],
+    pan_l_f32: [f32; 128],
+    pan_r_f32: [f32; 128],
 }
 
-/// Computes left/right linear pan multipliers for DirectSound buffers when
-/// `pan != 0` (DirectSound attenuates only the opposite channel).
+impl DsGainLut {
+    pub fn new() -> Self {
+        const INV_127: f64 = 1.0 / 127.0;
+        let mut gain_f64 = [0.0_f64; 128];
+        let mut gain_f32 = [0.0_f32; 128];
+        for c in 1..=127usize {
+            let mb = ((c as f64 * INV_127).ln() * 10.0 * 100.0).trunc() as i32;
+            let g = ds_mb_to_gain(mb);
+            gain_f64[c] = g;
+            gain_f32[c] = g as f32;
+        }
+
+        let mut pan_l_f64 = [1.0_f64; 128];
+        let mut pan_r_f64 = [1.0_f64; 128];
+        let mut pan_l_f32 = [1.0_f32; 128];
+        let mut pan_r_f32 = [1.0_f32; 128];
+        for idx in 0..128usize {
+            let p = idx as i32 - 64; // -64..=63
+            let (l, r) = ds_pan_gains_exact(p);
+            pan_l_f64[idx] = l;
+            pan_r_f64[idx] = r;
+            pan_l_f32[idx] = l as f32;
+            pan_r_f32[idx] = r as f32;
+        }
+
+        Self { gain_f64, gain_f32, pan_l_f64, pan_r_f64, pan_l_f32, pan_r_f32 }
+    }
+
+    #[inline]
+    pub fn gain_f64(&self, sound_vol: i32, master_vol: i32) -> f64 {
+        self.gain_f64[ds_combined_index(sound_vol, master_vol)]
+    }
+
+    #[inline]
+    pub fn gain_f32(&self, sound_vol: i32, master_vol: i32) -> f32 {
+        self.gain_f32[ds_combined_index(sound_vol, master_vol)]
+    }
+
+    #[inline]
+    pub fn pan_f64(&self, pan: i32) -> (f64, f64) {
+        let idx = (pan.clamp(-64, 63) + 64) as usize;
+        (self.pan_l_f64[idx], self.pan_r_f64[idx])
+    }
+
+    #[inline]
+    pub fn pan_f32(&self, pan: i32) -> (f32, f32) {
+        let idx = (pan.clamp(-64, 63) + 64) as usize;
+        (self.pan_l_f32[idx], self.pan_r_f32[idx])
+    }
+}
+
+impl Default for DsGainLut {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static DS_GAIN_LUT: LazyLock<DsGainLut> = LazyLock::new(DsGainLut::new);
+
 #[inline]
-pub fn ds_pan_gains(pan: i32) -> (f64, f64) {
+fn ds_pan_gains_exact(pan: i32) -> (f64, f64) {
     let p = pan.clamp(-64, 63);
     if p == 0 {
         return (1.0, 1.0);
@@ -144,6 +217,20 @@ pub fn ds_pan_gains(pan: i32) -> (f64, f64) {
         let mb = if frac <= 0.0 { DSBVOLUME_MIN } else { (1000.0 * frac.ln()).trunc() as i32 };
         (ds_mb_to_gain(mb), 1.0)
     }
+}
+
+/// Computes the exact linear amplitude gain for a DirectSound streaming buffer
+/// (MP3 music / playlist) at `(sound_vol, master_vol)`.
+#[inline]
+pub fn ds_volume_gain(sound_vol: i32, master_vol: i32) -> f64 {
+    DS_GAIN_LUT.gain_f64(sound_vol, master_vol)
+}
+
+/// Computes left/right linear pan multipliers for DirectSound buffers when
+/// `pan != 0` (DirectSound attenuates only the opposite channel).
+#[inline]
+pub fn ds_pan_gains(pan: i32) -> (f64, f64) {
+    DS_GAIN_LUT.pan_f64(pan)
 }
 
 /// Computes the exact software-mixer pitch ratio from cents (`-1200..=1200`,
@@ -240,6 +327,40 @@ mod tests {
         assert!((pitch_ratio_from_cents(-50) - 0.971_937_156_340_85).abs() < 1e-12);
         // Wrap >1200 via % 1200
         assert_eq!(pitch_ratio_from_cents(1500), pitch_ratio_from_cents(300));
+    }
+
+    #[test]
+    fn ds_gain_lut_is_bit_exact_across_all_16384_volume_pairs_and_all_pans() {
+        let lut = DsGainLut::new();
+        let mut max_f64_err = 0.0_f64;
+        let mut max_f32_err = 0.0_f64;
+        for master in 0..=127i32 {
+            for vol in 0..=127i32 {
+                let exact = ds_mb_to_gain(ds_volume_mb(vol, master));
+                let g64 = lut.gain_f64(vol, master);
+                let g32 = lut.gain_f32(vol, master);
+                assert_eq!(
+                    g64.to_bits(),
+                    exact.to_bits(),
+                    "f64 LUT mismatch at vol={vol}, master={master}"
+                );
+                assert_eq!(ds_volume_gain(vol, master).to_bits(), exact.to_bits());
+                max_f64_err = max_f64_err.max((g64 - exact).abs());
+                max_f32_err = max_f32_err.max((f64::from(g32) - exact).abs());
+            }
+        }
+        assert_eq!(max_f64_err, 0.0);
+        assert!(max_f32_err < 1e-7, "f32 LUT max error {max_f32_err}");
+
+        for pan in -64..=63i32 {
+            let (el, er) = ds_pan_gains_exact(pan);
+            let (gl, gr) = lut.pan_f64(pan);
+            assert_eq!((gl.to_bits(), gr.to_bits()), (el.to_bits(), er.to_bits()));
+            assert_eq!(ds_pan_gains(pan), (el, er));
+            let (gl32, gr32) = lut.pan_f32(pan);
+            assert!((f64::from(gl32) - el).abs() < 1e-7);
+            assert!((f64::from(gr32) - er).abs() < 1e-7);
+        }
     }
 
     #[test]

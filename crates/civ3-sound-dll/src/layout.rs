@@ -72,6 +72,10 @@ pub struct WaveSoundObj {
     pub deferred_path_len: u32,
     /// `+0x74`: deferred path bytes (UTF-8 decoded once from Windows-1252).
     pub deferred_path: [u8; 512],
+    /// Internal sequence of the last mutating command sent for this handle.
+    pub last_cmd_seq: u32,
+    /// Non-zero once playback started (used to flush live volume/pan changes immediately).
+    pub maybe_playing: u8,
 }
 
 impl WaveSoundObj {
@@ -128,6 +132,10 @@ pub struct AmbSoundObj {
     pub cur_frame: u32,
     /// `+0x68`: loaded flag (`0` or `0xFFFF_FFFF`).
     pub is_loaded: u32,
+    /// Internal sequence of the last mutating command sent for this handle.
+    pub last_cmd_seq: u32,
+    /// Non-zero once playback started.
+    pub maybe_playing: u8,
 }
 
 /// Stub object for Types 2, 4, 6, 7 (`VoiceSound` vtable has 38 slots, `0x00..0x94`).
@@ -185,6 +193,12 @@ pub struct PlaylistObj {
     pub scaled_volume: i32,
     /// `+0x10C`: native `SoundHandle` (past the original `0x10C` struct end).
     pub handle: u32,
+    /// FNV-1a hash of the last `tracks[0..40]` table synced via `Op::PlaylistSyncTracks`.
+    pub tracks_hash: u64,
+    /// Internal sequence of the last mutating command sent for this handle.
+    pub last_cmd_seq: u32,
+    /// Non-zero once playback started.
+    pub maybe_playing: u8,
 }
 
 /// Exact vtable slot counts verified against `sound.dll`.
@@ -265,6 +279,8 @@ mod tests {
             duration_ms: 0,
             deferred_path_len: 0,
             deferred_path: [0; 512],
+            last_cmd_seq: 0,
+            maybe_playing: 0,
         };
         // Simulate read_cstr decoding Windows-1252 ANSI bytes once to UTF-8.
         let decoded = crate::client::cp1252_to_utf8(&[
