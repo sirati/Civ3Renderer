@@ -179,6 +179,7 @@
             gawk
             gnutar
             gzip
+            patchelf
           ];
         in
         {

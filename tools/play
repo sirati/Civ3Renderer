@@ -192,6 +192,14 @@ dist=${dist:-${CIV3R_DIST:-"$repo/dist/linux"}}
   die "missing '$dist/bin/IFC23.dll' (run 'nix run .#build-linux')"
 [ -x "${wine_bin:-}" ] ||
   die "Wine not found (run via 'nix run .#play -- ...' or pass --wine /path/to/wine)"
+# Verify Wine supports 64-bit WoW64 (required to thunk 32-bit Civ3Conquests.exe
+# into x86_64-unix/civ3r_native.so) and Wayland. Classic split wine64 packages
+# (such as Ubuntu 24.04's stock wine 9.0 without wine32/WoW64) cannot run 32-bit PEs.
+wine_ver=$("$wine_bin" --version 2>&1 || true)
+wine_major=$(printf '%s\n' "$wine_ver" | sed -n 's/.*wine-\([0-9][0-9]*\)\..*/\1/p' | head -n 1)
+if printf '%s' "$wine_ver" | grep -qi 'wine32.*missing' || { [ -n "$wine_major" ] && [ "$wine_major" -lt 10 ]; }; then
+  die "selected Wine ('$wine_bin': ${wine_ver%%$'\n'*}) lacks Wine 10+ WoW64/Wayland support required by Civ3Renderer; install WineHQ >= 10 (winehq-stable/winehq-devel) with WoW64 or launch via 'nix run .#play'"
+fi
 [ -n "${WAYLAND_DISPLAY:-}" ] ||
   die "WAYLAND_DISPLAY is not set (Civ3Renderer on Linux requires a Wayland session)"
 

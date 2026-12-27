@@ -33,6 +33,8 @@ Run the Nix command for your target platform from the repository root:
   sudo apt install ./dist/civ3renderer_0.1.0_amd64.deb
   ```
 
+  Running `civ3renderer` from the `.deb` requires Wine 10+ with 64-bit WoW64 and Wayland support (such as WineHQ `winehq-stable` / `winehq-devel`); stock Ubuntu 24.04 `wine` 9.0 lacks WoW64, so install WineHQ or launch via `nix run .#play`.
+
 - **macOS (Apple Silicon or Intel, Metal):**
 
   ```sh

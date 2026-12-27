@@ -312,6 +312,18 @@ enum RecoveryAction {
     Reopen,
 }
 
+/// Whether a CPAL stream error requires tearing down and recreating the
+/// output stream. Transient buffer underruns (`Xrun`), automatic route
+/// switches (`DeviceChanged`), and non-fatal real-time scheduling warnings
+/// (`RealtimeDenied`) leave the stream alive and must not trigger a recreate
+/// storm.
+fn is_fatal_stream_error(err: &cpal::Error) -> bool {
+    !matches!(
+        err.kind(),
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
 /// Deterministic state machine tracking CPAL output stream health and
 /// exponential reopen backoff after disconnect or sleep/wake stalls.
 struct OutputRecovery {
@@ -325,6 +337,8 @@ impl OutputRecovery {
     const STALL_TIMEOUT_MS: u64 = 500;
     const INITIAL_BACKOFF_MS: u64 = 250;
     const MAX_BACKOFF_MS: u64 = 4_000;
+    /// Minimum healthy runtime after a reopen before resetting error backoff.
+    const HEALTHY_RESET_MS: u64 = 2_000;
 
     fn new() -> Self {
         Self {
@@ -351,17 +365,28 @@ impl OutputRecovery {
     ) -> RecoveryAction {
         if errored {
             self.stalled_since_ms = None;
-            return RecoveryAction::Reopen;
+            return if self.should_retry_open(now_ms) {
+                RecoveryAction::Reopen
+            } else {
+                RecoveryAction::Healthy
+            };
         }
         if callbacks != self.last_callbacks {
             self.last_callbacks = callbacks;
             self.stalled_since_ms = None;
-            self.backoff_ms = Self::INITIAL_BACKOFF_MS;
+            if self
+                .last_attempt_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= Self::HEALTHY_RESET_MS)
+            {
+                self.backoff_ms = Self::INITIAL_BACKOFF_MS;
+            }
             return RecoveryAction::Healthy;
         }
         if ring_full {
             let since = *self.stalled_since_ms.get_or_insert(now_ms);
-            if now_ms.saturating_sub(since) >= Self::STALL_TIMEOUT_MS {
+            if now_ms.saturating_sub(since) >= Self::STALL_TIMEOUT_MS
+                && self.should_retry_open(now_ms)
+            {
                 self.stalled_since_ms = None;
                 return RecoveryAction::Reopen;
             }
@@ -377,10 +402,13 @@ impl OutputRecovery {
     }
 
     fn record_attempt(&mut self, now_ms: u64, succeeded: bool) {
+        let rapid = self
+            .last_attempt_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < Self::HEALTHY_RESET_MS);
         self.last_attempt_ms = Some(now_ms);
         self.stalled_since_ms = None;
         self.last_callbacks = 0;
-        if succeeded {
+        if succeeded && !rapid {
             self.backoff_ms = Self::INITIAL_BACKOFF_MS;
         } else {
             self.backoff_ms = self.backoff_ms.saturating_mul(2).min(Self::MAX_BACKOFF_MS);
@@ -398,9 +426,12 @@ fn build_cpal_stream(
 ) -> Option<Stream> {
     let channels = cfg.channels as usize;
     let err_health = Arc::clone(&health);
-    let err_fn = move |err| {
+    let err_fn = move |err: cpal::Error| {
+        let fatal = is_fatal_stream_error(&err);
         err_limiter.log_error(err);
-        err_health.errored.store(true, Ordering::Release);
+        if fatal {
+            err_health.errored.store(true, Ordering::Release);
+        }
     };
     match sample_format {
         SampleFormat::F32 => {
@@ -490,7 +521,10 @@ struct LiveOutput {
     health: Arc<StreamHealth>,
 }
 
-fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
+fn open_cpal_output(
+    ring: Arc<SpscRing>,
+    err_limiter: Arc<StreamErrorLimiter>,
+) -> Option<LiveOutput> {
     if std::env::var_os("CIV3R_AUDIO_NULL").is_some() {
         log::info!("civ3-audio: CIV3R_AUDIO_NULL set; running silent headless clock");
         return None;
@@ -509,7 +543,6 @@ fn open_cpal_output(ring: Arc<SpscRing>) -> Option<LiveOutput> {
 
     let preferred_buf = choose_output_buffer_size(sample_rate, supported_buf);
     cfg.buffer_size = preferred_buf;
-    let err_limiter = Arc::new(StreamErrorLimiter::new());
     let health = Arc::new(StreamHealth::new());
 
     let (stream, used_buf) = match build_cpal_stream(
@@ -1562,6 +1595,7 @@ fn process_job(
     output: &mut Option<LiveOutput>,
     resampler: &mut Option<HostResampler>,
     recovery: &mut OutputRecovery,
+    err_limiter: &Arc<StreamErrorLimiter>,
     wave_active: &mut bool,
     null_output: bool,
     shared: &SharedRuntimeState,
@@ -1588,7 +1622,7 @@ fn process_job(
                     *wave_active = true;
                     if !null_output && output.is_none() {
                         *ring = Arc::new(SpscRing::new(SPSC_RING_CAPACITY));
-                        *output = open_cpal_output(Arc::clone(ring));
+                        *output = open_cpal_output(Arc::clone(ring), Arc::clone(err_limiter));
                         *resampler = output.as_ref().and_then(|o| {
                             if o.sample_rate != MIX_SAMPLE_RATE {
                                 HostResampler::new(o.sample_rate)
@@ -1673,6 +1707,7 @@ async fn audio_async_loop(
     let mut output: Option<LiveOutput> = None;
     let mut resampler: Option<HostResampler> = None;
     let mut recovery = OutputRecovery::new();
+    let err_limiter = Arc::new(StreamErrorLimiter::new());
     let mut wave_active = false;
     let null_output = shared.headless || std::env::var_os("CIV3R_AUDIO_NULL").is_some();
 
@@ -1724,6 +1759,7 @@ async fn audio_async_loop(
                     &mut output,
                     &mut resampler,
                     &mut recovery,
+                    &err_limiter,
                     &mut wave_active,
                     null_output,
                     &shared,
@@ -1752,6 +1788,7 @@ async fn audio_async_loop(
                 &mut output,
                 &mut resampler,
                 &mut recovery,
+                &err_limiter,
                 &mut wave_active,
                 null_output,
                 &shared,
@@ -1788,7 +1825,7 @@ async fn audio_async_loop(
                 drop(output.take());
                 drop(resampler.take());
                 ring = Arc::new(SpscRing::new(SPSC_RING_CAPACITY));
-                output = open_cpal_output(Arc::clone(&ring));
+                output = open_cpal_output(Arc::clone(&ring), Arc::clone(&err_limiter));
                 resampler = output.as_ref().and_then(|o| {
                     if o.sample_rate != MIX_SAMPLE_RATE {
                         HostResampler::new(o.sample_rate)
@@ -2493,10 +2530,21 @@ mod tests {
         rec.record_attempt(8_300, false);
         assert_eq!(rec.backoff_ms, OutputRecovery::MAX_BACKOFF_MS);
 
-        // Successful reopen resets backoff; CPAL error callback triggers immediate Reopen.
+        // Successful reopen after the previous failure cools down before another
+        // error reopen; rapid re-errors back off instead of storming.
         rec.record_attempt(12_300, true);
         assert_eq!(rec.backoff_ms, OutputRecovery::INITIAL_BACKOFF_MS);
-        assert_eq!(rec.observe_live(12_310, true, 0, false), RecoveryAction::Reopen);
+        assert_eq!(rec.observe_live(12_310, true, 0, false), RecoveryAction::Healthy);
+        assert_eq!(rec.observe_live(12_550, true, 0, false), RecoveryAction::Reopen);
+        rec.record_attempt(12_550, true);
+        assert_eq!(rec.backoff_ms, OutputRecovery::INITIAL_BACKOFF_MS * 2);
+
+        // Transient xruns, route changes, and realtime warnings must not trigger recreate.
+        assert!(!is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::Xrun)));
+        assert!(!is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::DeviceChanged)));
+        assert!(!is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::RealtimeDenied)));
+        assert!(is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable)));
+        assert!(is_fatal_stream_error(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated)));
     }
 
     #[test]

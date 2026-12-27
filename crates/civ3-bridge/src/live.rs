@@ -1683,15 +1683,20 @@ fn publish(
         // an underlying advisor here would cover the world when this
         // screen is placed in a pane of its own.
         let mut menu_items = menu_ui.as_ref().filter(|_| screen_part.is_none()).map(|f| with_tabs(menu_memo, f)).unwrap_or_default();
-        if !directplay_draws.is_empty() {
-            menu_items.extend(crate::prefs::items(&directplay_draws));
-        }
-        let popup_layers: Vec<_> = popup_frames.iter().map(|part| {
+        let mut popup_layers: Vec<_> = popup_frames.iter().map(|part| {
             // Canvas identity survives pushes/pops; depth-based IDs would
             // confuse a replaced dialog with its still-open parent.
             let id = part.canvas;
             (id, part.rect, with_tabs(popup_memo, &part.frame))
         }).collect();
+        if !directplay_draws.is_empty() {
+            let dp_items = crate::prefs::items(&directplay_draws);
+            if !popup_layers.is_empty() && popup_layers.len() < 4 {
+                popup_layers.push((crate::directplay::VIEW_ID, directplay.overlay_rect(), dp_items));
+            } else {
+                menu_items.extend(dp_items);
+            }
+        }
         let popup_items: Vec<_> = popup_layers.iter().flat_map(|(_, _, items)| items.iter().cloned()).collect();
         let popup_view = popup_layers.last().map(|(id, _, _)| *id);
         let layers_now: Vec<(u32, [i32; 4], bool)> = popup_frames.iter().map(|p| (p.canvas, p.rect, p.attached)).collect();

@@ -22,6 +22,9 @@ use crate::ui::{Frame, ScreenDraw};
 
 /// The panel definition (`menu::panel` format).
 pub const PANELS: &str = include_str!("../../../assets/civ3/directplay.toml");
+/// Dedicated topmost modal layer view ID when rendered over a game popup (such
+/// as the Load Game dialog).
+pub const VIEW_ID: u32 = 0x4450_3830;
 const PANEL: &str = "directplay_missing";
 const ACTION: &str = "dialog.action";
 const PANEL_SIZE: (i32, i32) = (704, 380);
@@ -88,6 +91,14 @@ impl DirectPlayGuard {
     /// Whether the missing-DirectPlay notice dialog is currently open.
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Full viewport rectangle covered by the dimmed backdrop and centered notice
+    /// dialog (in game screen pixels).
+    pub fn overlay_rect(&self) -> [i32; 4] {
+        let vw = self.viewport.0.max(PANEL_SIZE.0 as u32) as i32;
+        let vh = self.viewport.1.max(PANEL_SIZE.1 as u32) as i32;
+        [0, 0, vw, vh]
     }
 
     /// Updates the title menu's Multiplayer row rectangle (in game pixels).
@@ -294,6 +305,7 @@ mod tests {
         let fonts = Fonts::default();
         let draws = guard.draws(&fonts);
         assert!(!draws.is_empty());
+        assert_eq!(guard.overlay_rect(), [0, 0, 1920, 1080]);
         let looks = guard.looks(&fonts);
         assert_eq!(looks.len(), 1, "Close button should expose one look/target");
 

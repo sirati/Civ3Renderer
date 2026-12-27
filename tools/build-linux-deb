@@ -59,6 +59,9 @@ ctrl="$tmp/control"
 mkdir -p "$stage/opt/civ3renderer" "$stage/usr/bin" "$stage/usr/share/applications" "$ctrl"
 
 cp -R "$dist/." "$stage/opt/civ3renderer/"
+if command -v patchelf >/dev/null 2>&1; then
+  patchelf --remove-rpath "$stage/opt/civ3renderer/native/x86_64-unix/civ3r_native.so"
+fi
 play_src="$script_dir/play"
 [ -f "$play_src" ] || play_src="$repo/tools/play"
 [ -f "$play_src" ] || { echo "build-linux-deb: missing tools/play helper" >&2; exit 1; }
@@ -112,7 +115,7 @@ Section: games
 Priority: optional
 Architecture: ${arch}
 Installed-Size: ${installed_kb}
-Depends: wine | wine64 | wine-stable, libvulkan1, libxkbcommon0, libwayland-client0
+Depends: winehq-stable | winehq-devel | wine-stable | wine | wine64, libasound2t64 | libasound2, libvulkan1, libxkbcommon0, libwayland-client0
 Maintainer: Civ3Renderer Contributors
 Homepage: https://github.com/sirati/Civ3Renderer
 Description: GPU-driven replacement renderer and native audio for Civilization III

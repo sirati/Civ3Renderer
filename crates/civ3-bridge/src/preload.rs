@@ -262,6 +262,9 @@ impl Remembered {
         if self.lines.len() == self.written {
             return;
         }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let temporary = path.with_extension(format!("txt.{}.tmp", std::process::id()));
         let written = std::fs::write(&temporary, format!("{header}{}", self.text())).and_then(|()| std::fs::rename(&temporary, path));
         match written {

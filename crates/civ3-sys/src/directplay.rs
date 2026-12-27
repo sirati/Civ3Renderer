@@ -111,6 +111,62 @@ pub fn is_explicit_path(path: &str) -> bool {
     path.contains('\\') || path.contains('/') || path.contains(':')
 }
 
+/// Maps a 32-bit COM registration pointing at `%SystemRoot%\System32\...` to
+/// `%SystemRoot%\SysWOW64\...`. Under `WineWoW64onWindows`, `wine-host.exe` is
+/// 64-bit and does not get native Windows WOW64 filesystem redirection on
+/// `System32`, so 32-bit DirectPlay DLLs live in `SysWOW64`.
+#[cfg(any(windows, test))]
+pub(crate) fn wow64_system32_fallback(path: &str, system_root: Option<&str>) -> Option<String> {
+    let root = system_root
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(['\\', '/']);
+    let norm_path = path.replace('/', "\\");
+    let norm_root = root.replace('/', "\\");
+    let prefix = format!(r"{norm_root}\system32\");
+    let lower_path = norm_path.to_ascii_lowercase();
+    let lower_prefix = prefix.to_ascii_lowercase();
+    let rest = lower_path
+        .strip_prefix(&lower_prefix)
+        .map(|_| &norm_path[prefix.len()..])?;
+    (!rest.is_empty()).then(|| format!(r"{norm_root}\SysWOW64\{rest}"))
+}
+
+/// Returns candidate filesystem paths for a bare 32-bit DLL name across
+/// `%SystemRoot%\SysWOW64` and `WINEDLLPATH` (including `i386-windows` and
+/// sibling `runtime\native-wine\i386-windows` directories used by
+/// `civ3r-wow64.cmd`).
+#[cfg(any(windows, test))]
+pub(crate) fn bare_dll_search_candidates(
+    dll_name: &str,
+    system_root: Option<&str>,
+    winedllpath: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let root = system_root
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(r"C:\Windows")
+        .trim_end_matches(['\\', '/']);
+    out.push(format!(r"{root}\SysWOW64\{dll_name}"));
+    if let Some(paths) = winedllpath {
+        for entry in paths.split(';') {
+            let trimmed = entry.trim().trim_end_matches(['\\', '/']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            out.push(format!(r"{trimmed}\{dll_name}"));
+            out.push(format!(r"{trimmed}\i386-windows\{dll_name}"));
+            // `civ3r-wow64.cmd` sets `WINEDLLPATH=%ROOT%\dllpath`, while
+            // `install-windows.ps1` stages DirectPlay DLLs in
+            // `%ROOT%\runtime\native-wine\i386-windows` (and `%ROOT%\directplay`).
+            if let Some(parent) = trimmed.rsplit_once(['\\', '/']).map(|(p, _)| p).filter(|p| !p.is_empty()) {
+                out.push(format!(r"{parent}\runtime\native-wine\i386-windows\{dll_name}"));
+            }
+        }
+    }
+    out
+}
+
 /// Whether this process is running inside `WineWoW64onWindows`.
 #[cfg(windows)]
 pub fn on_wine_wow64_windows() -> bool {
@@ -145,8 +201,9 @@ mod win {
     use std::ptr;
 
     use super::{
-        DirectPlayStatus, ERROR_SUCCESS, ProbeOutcome, REG_EXPAND_SZ, com_init_decision,
-        evaluate_probe, is_explicit_path, parse_inproc_server_value, validate_reg_query,
+        DirectPlayStatus, ERROR_SUCCESS, ProbeOutcome, REG_EXPAND_SZ, bare_dll_search_candidates,
+        com_init_decision, evaluate_probe, is_explicit_path, parse_inproc_server_value,
+        validate_reg_query, wow64_system32_fallback,
     };
 
     const HKEY_CLASSES_ROOT: usize = 0x8000_0000;
@@ -336,15 +393,30 @@ mod win {
     }
 
     fn dll_reachable(path: &str) -> bool {
+        let system_root = std::env::var("SystemRoot")
+            .ok()
+            .or_else(|| std::env::var("WINDIR").ok());
         if is_explicit_path(path) {
-            return Path::new(path).is_file();
+            if Path::new(path).is_file() {
+                return true;
+            }
+            if let Some(syswow64) = wow64_system32_fallback(path, system_root.as_deref()) {
+                return Path::new(&syswow64).is_file();
+            }
+            return false;
         }
         let file_w = wide(path);
         // SAFETY: NUL-terminated UTF-16 filename; query length without writing buffer.
         let found = unsafe {
             SearchPathW(ptr::null(), file_w.as_ptr(), ptr::null(), 0, ptr::null_mut(), ptr::null_mut())
         };
-        found != 0
+        if found != 0 {
+            return true;
+        }
+        let winedllpath = std::env::var("WINEDLLPATH").ok();
+        bare_dll_search_candidates(path, system_root.as_deref(), winedllpath.as_deref())
+            .into_iter()
+            .any(|cand| Path::new(&cand).is_file())
     }
 
     fn clsid_inproc_reachable(sub_key: &str) -> bool {
@@ -501,5 +573,28 @@ mod tests {
         assert_eq!(com_init_decision(1), Some(true)); // S_FALSE
         assert_eq!(com_init_decision(0x8001_0106u32 as i32), Some(false)); // RPC_E_CHANGED_MODE
         assert_eq!(com_init_decision(0x8007_0057u32 as i32), None); // E_INVALIDARG
+    }
+
+    #[test]
+    fn maps_system32_explicit_paths_to_syswow64_and_searches_winedllpath() {
+        assert_eq!(
+            wow64_system32_fallback(r"C:\WINDOWS\system32\dplayx.dll", Some(r"C:\Windows")),
+            Some(r"C:\Windows\SysWOW64\dplayx.dll".to_string())
+        );
+        assert_eq!(
+            wow64_system32_fallback(r"C:\Games\Civ3\dpnet.dll", Some(r"C:\Windows")),
+            None
+        );
+
+        let cands = bare_dll_search_candidates(
+            "dplayx.dll",
+            Some(r"C:\Windows"),
+            Some(r"C:\Games\Civ3\civ3r-wow64\dllpath"),
+        );
+        assert!(cands.iter().any(|c| c == r"C:\Windows\SysWOW64\dplayx.dll"));
+        assert!(cands.iter().any(|c| c == r"C:\Games\Civ3\civ3r-wow64\dllpath\i386-windows\dplayx.dll"));
+        assert!(cands
+            .iter()
+            .any(|c| c == r"C:\Games\Civ3\civ3r-wow64\runtime\native-wine\i386-windows\dplayx.dll"));
     }
 }

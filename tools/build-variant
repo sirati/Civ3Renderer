@@ -16,6 +16,7 @@ stages them into [output-dir] (default: ./dist/<variant>).
 Environment overrides:
   CARGO_TARGET_DIR       Cargo build directory (default: ./target)
   CIV3_PRECOMPILED_SPV   Path to a precompiled civ3_shaders.spv module
+  VIEWER_PRECOMPILED_SPV Path to a precompiled viewer_shaders.spv module
   CIV3R_DIRECTPLAY_DIR   Directory containing Microsoft DirectPlay i386 DLLs
   CIV3R_WOW64_RUNTIME    Path to a WineWoW64onWindows output directory (windows)
   CIV3R_BRIDGE           Prebuilt i686 IFC23.dll (optional on macos)
@@ -124,6 +125,13 @@ EOF
       *) die "unsupported macOS architecture: $arch" ;;
     esac
 
+    if [ -z "${VIEWER_PRECOMPILED_SPV:-}" ] && [ -n "${CIV3_PRECOMPILED_SPV:-}" ]; then
+      viewer_spv_sibling="$(dirname "$CIV3_PRECOMPILED_SPV")/viewer_shaders.spv"
+      if [ -f "$viewer_spv_sibling" ]; then
+        export VIEWER_PRECOMPILED_SPV="$viewer_spv_sibling"
+      fi
+    fi
+
     echo "==> Building native macOS launcher and in-process renderer ($unix_dir)..."
     cargo build --locked --release -p civ3r-launcher --bin civ3-play-macos --bin civ3-app-macos
     cargo build --locked --release -p civ3r-native
@@ -164,8 +172,8 @@ EOF
     echo "==> Cross-building 32-bit Windows game DLLs for macOS (IFC23.dll, sound.dll, steam_api.dll, civ3r_native.dll)..."
     build_i686_dlls
 
-    echo "==> Precompiling GPU shaders (civ3_shaders.spv)..."
-    cargo build --locked --release -p civ3-spirv
+    echo "==> Precompiling GPU shaders (civ3_shaders.spv and viewer_shaders.spv)..."
+    cargo check --locked --release -p civ3-spirv -p civ3-ui
 
     mkdir -p "$out/bin" "$out/native/i386-windows"
     cp -f "$target/i686-pc-windows-gnu/release/ifc23.dll" "$out/bin/IFC23.dll"
@@ -188,6 +196,20 @@ EOF
     [ -n "$spv" ] && [ -s "$spv" ] ||
       die "compiled civ3_shaders.spv not found under '$target/spirv-builder' or '$target/release/build'"
     cp -f "$spv" "$out/civ3_shaders.spv"
+
+    viewer_spv=$(find_latest_file "$target/spirv-builder" '*/release/build/*/out/viewer_shaders.spv')
+    if [ -z "$viewer_spv" ]; then
+      viewer_spv=$(find_latest_file "$target/spirv-builder" '*/out/viewer_shaders.spv')
+    fi
+    if [ -z "$viewer_spv" ]; then
+      viewer_spv=$(find_latest_file "$target/release/build" '*/viewer-spirv-*/out/viewer_shaders.spv')
+    fi
+    if [ -z "$viewer_spv" ] && [ -n "${VIEWER_PRECOMPILED_SPV:-}" ] && [ -f "$VIEWER_PRECOMPILED_SPV" ]; then
+      viewer_spv=$VIEWER_PRECOMPILED_SPV
+    fi
+    [ -n "$viewer_spv" ] && [ -s "$viewer_spv" ] ||
+      die "compiled viewer_shaders.spv not found under '$target/spirv-builder' or '$target/release/build'"
+    cp -f "$viewer_spv" "$out/viewer_shaders.spv"
 
     echo "Built macOS companion DLLs and shaders in: $out"
     ;;
