@@ -63,6 +63,7 @@ pub(crate) fn copied(sprite: u32, from: u32) {
 
 pub(crate) fn reset(sprite: u32) { SOURCES.with_borrow_mut(|s| { s.sprites.remove(&sprite); }); }
 
+#[cfg(test)]
 pub(crate) fn sprite_index(sprite: u32, x: i32, y: i32) -> Option<u8> {
     SOURCES.with_borrow(|s| Some(s.sprites.get(&sprite)?.index(x, y).unwrap_or(0xFF)))
 }

@@ -622,9 +622,9 @@ impl Prefs {
             match input {
                 Input::Window { width, height, scale_milli } => {
                     // Fresh installs keep the compiled defaults on HiDPI
-                    // displays (matching tsneo). On 1x displays, switch the
-                    // default 192 px Retina cursor to the system cursor size
-                    // so it is not oversized on first launch.
+                    // displays. On 1x displays, switch the default 192 px
+                    // Retina cursor to the system cursor size so it is not
+                    // oversized on first launch.
                     if self.first_run_scale_pending && !self.native {
                         self.first_run_scale_pending = false;
                         let default_cursor = civ3_ui::viewer::default_settings().display.cursor_size;

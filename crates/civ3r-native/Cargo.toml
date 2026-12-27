@@ -31,7 +31,7 @@ workspace = true
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
+rev = "7b410e15a7551e0a321b2a5e4d5077218143a1ba"
 
 [dependencies.log]
 workspace = true
@@ -57,11 +57,11 @@ rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [target."cfg(not(target_arch = \"x86\"))".dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
+rev = "7b410e15a7551e0a321b2a5e4d5077218143a1ba"
 
 [target."cfg(not(target_arch = \"x86\"))".dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
+rev = "7b410e15a7551e0a321b2a5e4d5077218143a1ba"
 
 [target."cfg(not(target_arch = \"x86\"))".dependencies.civ3-ui]
 path = "../civ3-ui"
@@ -78,4 +78,4 @@ workspace = true
 
 [target."cfg(target_os = \"macos\")".dependencies.application-icon]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "471517c551f4b57996e244b68e3b40b04a4ce683"
+rev = "7b410e15a7551e0a321b2a5e4d5077218143a1ba"

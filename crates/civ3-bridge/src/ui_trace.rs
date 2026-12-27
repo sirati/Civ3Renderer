@@ -1072,9 +1072,9 @@ fn replay_operation(navigator: u32, operation: crate::replay::Operation) -> bool
 /// Written by the game's thread (the only writer), read by the publisher.
 static FORM_SURFACES: handoff::Latest<Vec<(u32, &'static str)>> = handoff::Latest::new();
 
-/// Loaded indexed sheets whose exe-side +0x58 transform changes the bytes
-/// later read by sprite crops. This is a game-thread lifetime map, not a
-/// general canvas keep set.
+// Loaded indexed sheets whose exe-side +0x58 transform changes the bytes
+// later read by sprite crops. This is a game-thread lifetime map, not a
+// general canvas keep set.
 thread_local! {
     static DATA_IMAGES: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }

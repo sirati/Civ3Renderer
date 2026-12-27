@@ -170,43 +170,44 @@ pub fn decode_rgb24(bytes: &[u8]) -> Result<Rgb24, PcxError> {
     }
     let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u32;
     let stride = word(66).max(width) as usize;
+    let row_bytes = stride.checked_mul(3).ok_or(PcxError::Truncated)?;
     let w = width as usize;
     let h = height as usize;
     let total = w.checked_mul(h).ok_or(PcxError::Truncated)?;
     let mut pixels = vec![[0u8, 0, 0, 255]; total];
+    let mut scanline = vec![0u8; row_bytes];
     let mut at = 128usize;
     let len = bytes.len();
     for y in 0..h {
-        let row = &mut pixels[y * w..(y + 1) * w];
-        for plane in 0..3 {
-            let mut x = 0usize;
-            while x < stride {
+        // Real 24-bit PCX encoders compress each full 3-plane scanline
+        // (`[R; stride] [G; stride] [B; stride]`) as one RLE stream, so a single
+        // run can legitimately cross the R->G or G->B plane boundaries.
+        let mut x = 0usize;
+        while x < row_bytes {
+            if at >= len {
+                return Err(PcxError::Truncated);
+            }
+            let b = bytes[at];
+            at += 1;
+            if b & 0xC0 == 0xC0 {
                 if at >= len {
                     return Err(PcxError::Truncated);
                 }
-                let b = bytes[at];
+                let value = bytes[at];
                 at += 1;
-                if b & 0xC0 == 0xC0 {
-                    if at >= len {
-                        return Err(PcxError::Truncated);
-                    }
-                    let value = bytes[at];
-                    at += 1;
-                    let n = ((b & 0x3F) as usize).min(stride - x);
-                    if x < w {
-                        let vis = n.min(w - x);
-                        for px in &mut row[x..x + vis] {
-                            px[plane] = value;
-                        }
-                    }
-                    x += n;
-                } else {
-                    if x < w {
-                        row[x][plane] = b;
-                    }
-                    x += 1;
-                }
+                let n = ((b & 0x3F) as usize).min(row_bytes - x);
+                scanline[x..x + n].fill(value);
+                x += n;
+            } else {
+                scanline[x] = b;
+                x += 1;
             }
+        }
+        let row = &mut pixels[y * w..(y + 1) * w];
+        let (r_plane, gb) = scanline.split_at(stride);
+        let (g_plane, b_plane) = gb.split_at(stride);
+        for col in 0..w {
+            row[col] = [r_plane[col], g_plane[col], b_plane[col], 255];
         }
     }
     Ok(Rgb24 { width, height, pixels })
@@ -377,5 +378,69 @@ mod tests {
             assert_eq!(decode_rgb24(&encoded).unwrap(), img);
             assert!(matches!(decode(&encoded), Err(PcxError::Unsupported { bits: 8, planes: 3 })));
         }
+    }
+
+    #[test]
+    fn rgb24_decode_handles_plane_crossing_runs_and_stride_padding() {
+        let header = |w: u16, h: u16, stride: u16| {
+            let mut hdr = vec![0u8; 128];
+            hdr[0] = 0x0A;
+            hdr[1] = 5;
+            hdr[2] = 1;
+            hdr[3] = 8;
+            hdr[8..10].copy_from_slice(&(w - 1).to_le_bytes());
+            hdr[10..12].copy_from_slice(&(h - 1).to_le_bytes());
+            hdr[65] = 3;
+            hdr[66..68].copy_from_slice(&stride.to_le_bytes());
+            hdr[68] = 1;
+            hdr
+        };
+
+        // Case 1: 3x2 image with stride 4 (1 padding byte per plane), testing:
+        // - Row 0: R->G crossing run and G->B crossing run across stride padding.
+        //   R = [10, 20, 30, 30], G = [30, 30, 40, 50], B = [50, 50, 50, 60]
+        // - Row 1: R->G->B crossing run spanning all three planes in one RLE pair.
+        //   R = [1, 77, 77, 77], G = [77, 77, 77, 77], B = [77, 77, 2, 3]
+        let mut bytes = header(3, 2, 4);
+        // Row 0 (12 bytes): 10, 20, 4x30 (R[2..4] + G[0..2]), 40, 4x50 (G[3] + B[0..3]), 60
+        bytes.extend_from_slice(&[10, 20, 0xC0 | 4, 30, 40, 0xC0 | 4, 50, 60]);
+        // Row 1 (12 bytes): 1, 9x77 (R[1..4] + G[0..4] + B[0..2]), 2, 3
+        bytes.extend_from_slice(&[1, 0xC0 | 9, 77, 2, 3]);
+
+        let decoded = decode_rgb24(&bytes).unwrap();
+        assert_eq!(decoded.width, 3);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(
+            decoded.pixels,
+            vec![
+                // Row 0
+                [10, 30, 50, 255],
+                [20, 30, 50, 255],
+                [30, 40, 50, 255],
+                // Row 1
+                [1, 77, 77, 255],
+                [77, 77, 77, 255],
+                [77, 77, 2, 255],
+            ]
+        );
+
+        // Case 2: high byte value (>= 0xC0) crossing R->G->B on a single scanline
+        // with trailing run spilling past 3 * stride clamped to scanline end.
+        let mut bytes2 = header(2, 2, 4);
+        // Row 0 (12 bytes): 10x0xE5 (R[0..4] + G[0..4] + B[0..2]), 5x0x11 (clamped to B[2..4])
+        bytes2.extend_from_slice(&[0xC0 | 10, 0xE5, 0xC0 | 5, 0x11]);
+        // Row 1 (12 bytes): 12x0xC2 (entire R/G/B scanline in one run)
+        bytes2.extend_from_slice(&[0xC0 | 12, 0xC2]);
+
+        let decoded2 = decode_rgb24(&bytes2).unwrap();
+        assert_eq!(
+            decoded2.pixels,
+            vec![
+                [0xE5, 0xE5, 0xE5, 255],
+                [0xE5, 0xE5, 0xE5, 255],
+                [0xC2, 0xC2, 0xC2, 255],
+                [0xC2, 0xC2, 0xC2, 255],
+            ]
+        );
     }
 }

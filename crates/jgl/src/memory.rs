@@ -216,12 +216,24 @@ impl RowCopy {
         if size(dst) != (w, h) || w < 0 || h < 0 { return Err(error::ARGUMENT); }
         let empty = Self { source: 0, target: 0, source_stride, target_stride, bytes: 0, rows: 0 };
         if w == 0 || h == 0 { return Ok(empty); }
-        if intersect(src, source.bounds()) != Some(src) { return Err(error::ARGUMENT); }
-        let Some(area) = intersect(dst, clip).and_then(|r| intersect(r, target.bounds())) else { return Ok(empty) };
-        let sx = i64::from(src.left) + i64::from(area.left) - i64::from(dst.left);
-        let sy = i64::from(src.top) + i64::from(area.top) - i64::from(dst.top);
+        let Some(dst_clipped) = intersect(dst, clip).and_then(|r| intersect(r, target.bounds())) else { return Ok(empty) };
+        let src_dx = i64::from(src.left) - i64::from(dst.left);
+        let src_dy = i64::from(src.top) - i64::from(dst.top);
+        let mapped_src = Rect::new(
+            (i64::from(dst_clipped.left) + src_dx).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(dst_clipped.top) + src_dy).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(dst_clipped.right) + src_dx).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            (i64::from(dst_clipped.bottom) + src_dy).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        );
+        let Some(src_area) = intersect(mapped_src, source.bounds()) else { return Ok(empty) };
+        let area = Rect::new(
+            (i64::from(src_area.left) - src_dx) as i32,
+            (i64::from(src_area.top) - src_dy) as i32,
+            (i64::from(src_area.right) - src_dx) as i32,
+            (i64::from(src_area.bottom) - src_dy) as i32,
+        );
         Ok(Self {
-            source: sy as usize * source_stride + sx as usize * bytes,
+            source: src_area.top as usize * source_stride + src_area.left as usize * bytes,
             target: area.top as usize * target_stride + area.left as usize * bytes,
             source_stride, target_stride,
             bytes: (area.right - area.left) as usize * bytes,
@@ -315,6 +327,45 @@ mod tests {
         let before = output;
         assert!(RowCopy::new(source, target, source.bounds(), Rect::new(0, 0, 5, 4), target.bounds()).is_err());
         assert_eq!(output, before);
+    }
+
+    #[test]
+    fn data_copy_clips_negative_and_overflowing_source_rects_with_target() {
+        let source = Plane { width: 4, height: 4, row: 4, bits: 16 };
+        let target = Plane { width: 4, height: 4, row: 4, bits: 16 };
+        let bytes: Vec<u8> = (0..32).collect();
+        let mut output = [0xAA; 32];
+        // Navigator city-square copy at the left/top edge passes negative-origin
+        // rects (e.g. left = -1, top = -1) for both src and dst.
+        RowCopy::new(source, target, Rect::new(-1, -1, 2, 2), Rect::new(-1, -1, 2, 2), target.bounds())
+            .unwrap()
+            .copy(&bytes, &mut output)
+            .unwrap();
+        // Only the in-bounds [0..2, 0..2] overlap should be copied.
+        assert_eq!(&output[0..4], &bytes[0..4]);
+        assert_eq!(&output[4..8], &[0xAA; 4]);
+        assert_eq!(&output[8..12], &bytes[8..12]);
+        assert_eq!(&output[12..], &[0xAA; 20]);
+
+        // Source extends past right/bottom edge with offset destination.
+        let mut output2 = [0xBB; 32];
+        RowCopy::new(source, target, Rect::new(2, 2, 5, 5), Rect::new(0, 0, 3, 3), target.bounds())
+            .unwrap()
+            .copy(&bytes, &mut output2)
+            .unwrap();
+        // Source [2..4, 2..4] copies into target [0..2, 0..2]; target col/row 2 untouched.
+        assert_eq!(&output2[0..4], &bytes[20..24]);
+        assert_eq!(&output2[4..8], &[0xBB; 4]);
+        assert_eq!(&output2[8..12], &bytes[28..32]);
+        assert_eq!(&output2[12..], &[0xBB; 20]);
+
+        // Completely out-of-bounds source produces an empty no-op copy.
+        let before = output2;
+        RowCopy::new(source, target, Rect::new(-3, -3, 0, 0), Rect::new(0, 0, 3, 3), target.bounds())
+            .unwrap()
+            .copy(&bytes, &mut output2)
+            .unwrap();
+        assert_eq!(output2, before);
     }
 
     #[test]
