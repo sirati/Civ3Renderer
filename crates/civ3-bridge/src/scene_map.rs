@@ -45,7 +45,9 @@ pub fn overlay_screen_sprites(scene: &mut Scene) {
     let (screen, world): (Vec<_>, Vec<_>) = std::mem::take(&mut scene.sprites).into_iter().partition(|s| s.screen);
     scene.sprites = world;
     let (top, under): (Vec<_>, Vec<_>) = screen.into_iter().partition(|s| s.after_pass == u32::MAX);
-    scene.view_mut(GAME_VIEW).overlay.extend(under);
+    if !under.is_empty() {
+        scene.view_mut(GAME_VIEW).overlay.extend(under);
+    }
     let interface = scene.view_mut(INTERFACE_VIEW);
     interface.view.interface_only = true;
     interface.overlay.extend(top);
@@ -56,7 +58,9 @@ pub fn overlay_screen_sprites(scene: &mut Scene) {
 /// no menu view without menus.
 pub fn overlay_menus(scene: &mut Scene, sprites: Vec<scene::FreeSprite>) {
     let (top, under): (Vec<_>, Vec<_>) = sprites.into_iter().partition(|s| s.after_pass == u32::MAX);
-    scene.view_mut(GAME_VIEW).overlay.extend(under);
+    if !under.is_empty() {
+        scene.view_mut(GAME_VIEW).overlay.extend(under);
+    }
     if top.is_empty() {
         return;
     }
@@ -700,6 +704,38 @@ mod edge_fog_tests {
         assert!(growth_affects_map(&district_g), "district growth must trigger map rebuild");
         let terrain_g = make_growth(&mut growing, "Std_Terrain_Images", "t0");
         assert!(growth_affects_map(&terrain_g), "terrain growth must trigger map rebuild");
+    }
+
+    #[test]
+    fn overlay_helpers_skip_game_view_on_worldless_top_level_scenes() {
+        let top = |set: u32| scene::FreeSprite { set, screen: true, after_pass: u32::MAX, ..Default::default() };
+        let under = |set: u32| scene::FreeSprite { set, screen: true, after_pass: 3, ..Default::default() };
+
+        let mut scene = Scene::empty(WorldShape::default(), 0);
+        scene.sprites.push(top(1));
+        overlay_screen_sprites(&mut scene);
+        assert!(scene.view(GAME_VIEW).is_none(), "overlay_screen_sprites must not create GAME_VIEW without under-pass sprites");
+        let interface = scene.view(INTERFACE_VIEW).expect("INTERFACE_VIEW exists");
+        assert!(interface.view.interface_only);
+        assert_eq!(interface.overlay.len(), 1);
+
+        overlay_menus(&mut scene, vec![top(2)]);
+        assert!(scene.view(GAME_VIEW).is_none(), "overlay_menus must not create GAME_VIEW without under-pass sprites");
+        let menu = scene.view(MENU_VIEW).expect("MENU_VIEW exists");
+        assert!(menu.view.interface_only && menu.view.menu);
+        assert_eq!(menu.overlay.len(), 1);
+
+        let mut empty = Scene::empty(WorldShape::default(), 0);
+        overlay_screen_sprites(&mut empty);
+        overlay_menus(&mut empty, Vec::new());
+        assert!(empty.view(GAME_VIEW).is_none());
+        assert!(empty.view(MENU_VIEW).is_none());
+
+        let mut with_under = Scene::empty(WorldShape::default(), 0);
+        with_under.sprites.push(under(3));
+        overlay_screen_sprites(&mut with_under);
+        overlay_menus(&mut with_under, vec![under(4)]);
+        assert_eq!(with_under.view(GAME_VIEW).expect("GAME_VIEW created for under-pass sprites").overlay.len(), 2);
     }
 }
 

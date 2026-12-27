@@ -168,7 +168,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 [[package]]
 name = "application-icon"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "application-icon-macos",
  "image",
@@ -179,7 +179,7 @@ dependencies = [
 [[package]]
 name = "application-icon-macos"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1084,7 +1084,7 @@ dependencies = [
 [[package]]
 name = "function-keys"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "function-keys-macos",
  "log",
@@ -1093,7 +1093,7 @@ dependencies = [
 [[package]]
 name = "function-keys-macos"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "block2 0.6.2",
  "log",
@@ -1711,7 +1711,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 [[package]]
 name = "marker"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "tile-render",
 ]
@@ -1734,7 +1734,7 @@ dependencies = [
 [[package]]
 name = "menu"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "render-desc",
  "scene",
@@ -2698,7 +2698,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "render-desc"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "bytemuck",
  "log",
@@ -2814,7 +2814,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "scene"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "crossbeam-channel",
  "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
@@ -3299,7 +3299,7 @@ dependencies = [
 [[package]]
 name = "tile-game"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "scene",
  "tile-render",
@@ -3332,7 +3332,7 @@ dependencies = [
 [[package]]
 name = "tile-viewer"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "application-icon",
  "dispatch2",
@@ -3599,7 +3599,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "viewer-settings"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3609,7 +3609,7 @@ dependencies = [
 [[package]]
 name = "viewer-spirv"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "shader-build",
 ]
@@ -3617,7 +3617,7 @@ dependencies = [
 [[package]]
 name = "viewer-transport"
 version = "0.1.0"
-source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=4ba58f78031e8038ab8e3f479c426160ecd8384a#4ba58f78031e8038ab8e3f479c426160ecd8384a"
+source = "git+https://github.com/sirati/tilerenderer-gameengine.git?rev=66295258bd9b7d598eccdcdae3c8037c0f27c3d4#66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 dependencies = [
  "handoff 0.1.0 (git+https://github.com/sirati/tilerenderer.git?rev=e20a05ab4e41d72033327915162a2f5c563fa18c)",
  "scene",

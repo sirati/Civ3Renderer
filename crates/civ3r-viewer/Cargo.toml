@@ -21,7 +21,7 @@ rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [dependencies.application-icon]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "4ba58f78031e8038ab8e3f479c426160ecd8384a"
+rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 
 [dependencies.handoff]
 git = "https://github.com/sirati/tilerenderer.git"
@@ -29,22 +29,22 @@ rev = "e20a05ab4e41d72033327915162a2f5c563fa18c"
 
 [dependencies.viewer-transport]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "4ba58f78031e8038ab8e3f479c426160ecd8384a"
+rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 
 [dependencies.scene]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "4ba58f78031e8038ab8e3f479c426160ecd8384a"
+rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 
 [dependencies.civ3-assets]
 path = "../civ3-assets"
 
 [dependencies.render-desc]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "4ba58f78031e8038ab8e3f479c426160ecd8384a"
+rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 
 [dependencies.tile-viewer]
 git = "https://github.com/sirati/tilerenderer-gameengine.git"
-rev = "4ba58f78031e8038ab8e3f479c426160ecd8384a"
+rev = "66295258bd9b7d598eccdcdae3c8037c0f27c3d4"
 
 [dependencies.civ3-ui]
 path = "../civ3-ui"
