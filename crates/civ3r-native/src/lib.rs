@@ -230,6 +230,59 @@ mod unix_side {
     const ATLAS_CACHE_MAX_FILES: usize = 8;
     const MAX_STEAM_RESP_BYTES: usize = 4 * 1024 * 1024;
     const MAX_TABLE_QUEUE_ENTRIES: usize = 32;
+    /// Maximum retained capacity for thread-local `SCENE_WIRE_BUF` after an
+    /// unusually large scene transfer so transient spikes do not pin excess
+    /// memory while steady-state publishes stay allocation-free.
+    const SCENE_WIRE_BUF_MAX_RETAINED_CAP: usize = 16 * 1024 * 1024;
+    /// Minimum interval between repeated scene-transfer read warnings.
+    const SCENE_TRANSFER_WARN_INTERVAL_MS: u64 = 5_000;
+
+    /// Lock-free millisecond rate limiter for warning logs on hot transfer paths.
+    struct RateLimiter {
+        epoch: OnceLock<std::time::Instant>,
+        last_ms: AtomicU64,
+        suppressed: AtomicU64,
+    }
+
+    impl RateLimiter {
+        const fn new() -> Self {
+            Self {
+                epoch: OnceLock::new(),
+                last_ms: AtomicU64::new(0),
+                suppressed: AtomicU64::new(0),
+            }
+        }
+
+        /// Returns `Some(suppressed)` when at least `interval_ms` has elapsed
+        /// since the previous allowed event (or on the first call); otherwise
+        /// counts the suppressed occurrence and returns `None`.
+        fn check(&self, interval_ms: u64) -> Option<u64> {
+            let now_ms = self
+                .epoch
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis()
+                .min(u64::MAX as u128 - 1) as u64
+                + 1;
+            loop {
+                let prev = self.last_ms.load(Ordering::Relaxed);
+                if prev != 0 && now_ms.saturating_sub(prev) < interval_ms {
+                    self.suppressed.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                if self
+                    .last_ms
+                    .compare_exchange_weak(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Some(self.suppressed.swap(0, Ordering::Relaxed));
+                }
+            }
+        }
+    }
+
+    static PUBLISH_READ_WARN: RateLimiter = RateLimiter::new();
+    static PUSH_READ_WARN: RateLimiter = RateLimiter::new();
 
     #[derive(Clone)]
     struct TableEntry {
@@ -1337,26 +1390,114 @@ mod unix_side {
         static SCENE_WIRE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    fn publish_scene_buffer(scene_buf: Buffer32) -> Status {
-        if VIEWER.get().is_some_and(|v| v.driver.busy()) {
+    fn invalid_wire_access(src: Buffer32) -> wine_unixlib::unix::AccessError {
+        wine_unixlib::unix::AccessError {
+            addr: src.addr,
+            len: src.len,
+            source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+        }
+    }
+
+    /// Copies a guest `Buffer32` scene payload into reusable scratch buffer
+    /// `buf`, resizing `buf` to fit before invoking `wine_unixlib::unix::read_into`
+    /// and returning the exact populated slice.
+    fn read_wire_into<'a>(
+        buf: &'a mut Vec<u8>,
+        src: Buffer32,
+    ) -> Result<&'a [u8], wine_unixlib::unix::AccessError> {
+        if src.len == 0 {
+            buf.clear();
+            if buf.capacity() > SCENE_WIRE_BUF_MAX_RETAINED_CAP {
+                buf.shrink_to(0);
+            }
+            return Ok(&[]);
+        }
+        if src.addr == 0
+            || src.len > wine_unixlib::unix::MAX_BUFFER_LEN
+            || src.addr.checked_add(src.len).is_none()
+        {
+            return Err(invalid_wire_access(src));
+        }
+        let len = src.len as usize;
+        buf.clear();
+        if buf.capacity() > SCENE_WIRE_BUF_MAX_RETAINED_CAP
+            && len <= SCENE_WIRE_BUF_MAX_RETAINED_CAP
+        {
+            buf.shrink_to(len);
+        }
+        if buf.capacity() < len {
+            buf.try_reserve(len).map_err(|_| wine_unixlib::unix::AccessError {
+                addr: src.addr,
+                len: src.len,
+                source: std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+            })?;
+        }
+        buf.resize(len, 0);
+        let slice = wine_unixlib::unix::read_into(src, &mut buf[..len])?;
+        Ok(&*slice)
+    }
+
+    enum SceneTransferError {
+        Read(wine_unixlib::unix::AccessError),
+        Decode(scene::wire::WireError),
+    }
+
+    fn report_scene_read_error(
+        limiter: &RateLimiter,
+        label: &str,
+        context: &str,
+        err: &wine_unixlib::unix::AccessError,
+    ) {
+        if let Some(suppressed) = limiter.check(SCENE_TRANSFER_WARN_INTERVAL_MS) {
+            if suppressed > 0 {
+                log::warn!("civ3r-native: {label} read failed ({suppressed} suppressed): {err}");
+            } else {
+                log::warn!("civ3r-native: {label} read failed: {err}");
+            }
+        }
+        render_errors::report(render_errors::Kind::SceneTransfer, context, format_args!("{err}"));
+    }
+
+    fn publish_scene_buffer_to(scene_buf: Buffer32, driver: Option<&Driver>) -> Status {
+        if driver.is_some_and(|d| d.busy()) {
             return STATUS_DEVICE_BUSY;
         }
         let started = std::time::Instant::now();
         let (read_elapsed, decode_elapsed, byte_len, decoded) = SCENE_WIRE_BUF.with_borrow_mut(|buf| {
-            let Ok(slice) = wine_unixlib::unix::read_into(scene_buf, buf) else {
-                return (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize, Err(None));
+            let slice = match read_wire_into(buf, scene_buf) {
+                Ok(slice) => slice,
+                Err(err) => {
+                    return (
+                        std::time::Duration::ZERO,
+                        std::time::Duration::ZERO,
+                        0usize,
+                        Err(SceneTransferError::Read(err)),
+                    );
+                }
             };
             let read_elapsed = started.elapsed();
             let decoding = std::time::Instant::now();
-            let decoded = scene::wire::decode_updates(slice).map_err(Some);
+            let decoded = scene::wire::decode_updates(slice).map_err(SceneTransferError::Decode);
             (read_elapsed, decoding.elapsed(), slice.len(), decoded)
         });
         let updates = match decoded {
             Ok(u) => u,
-            Err(None) => return STATUS_INVALID_PARAMETER,
-            Err(Some(e)) => {
+            Err(SceneTransferError::Read(e)) => {
+                report_scene_read_error(
+                    &PUBLISH_READ_WARN,
+                    "updates",
+                    "reading updates from the bridge",
+                    &e,
+                );
+                return STATUS_INVALID_PARAMETER;
+            }
+            Err(SceneTransferError::Decode(e)) => {
                 log::warn!("civ3r-native: updates: {e}");
-                render_errors::report(render_errors::Kind::SceneTransfer, "updates from the bridge", format_args!("{e}"));
+                render_errors::report(
+                    render_errors::Kind::SceneTransfer,
+                    "updates from the bridge",
+                    format_args!("{e}"),
+                );
                 return STATUS_INVALID_PARAMETER;
             }
         };
@@ -1373,13 +1514,17 @@ mod unix_side {
                 }
             }
         });
-        match VIEWER.get() {
-            Some(v) => {
-                v.driver.send(updates);
+        match driver {
+            Some(d) => {
+                d.send(updates);
                 STATUS_SUCCESS
             }
             None => STATUS_UNSUCCESSFUL,
         }
+    }
+
+    fn publish_scene_buffer(scene_buf: Buffer32) -> Status {
+        publish_scene_buffer_to(scene_buf, VIEWER.get().map(|v| &v.driver))
     }
 
     /// `STATUS_DEVICE_BUSY` while the viewer has not taken the last batch:
@@ -1401,29 +1546,44 @@ mod unix_side {
         status
     }
 
-    /// [`CALL_PUSH`]: never busy.
-    pub fn push(args: &mut Publish) -> Status {
+    fn push_scene_buffer_to(scene_buf: Buffer32, driver: Option<&Driver>) -> Status {
         let decoded = SCENE_WIRE_BUF.with_borrow_mut(|buf| {
-            let Ok(slice) = wine_unixlib::unix::read_into(args.scene, buf) else {
-                return Err(None);
-            };
-            scene::wire::decode_updates(slice).map_err(Some)
+            let slice = read_wire_into(buf, scene_buf).map_err(SceneTransferError::Read)?;
+            scene::wire::decode_updates(slice).map_err(SceneTransferError::Decode)
         });
         let updates = match decoded {
             Ok(u) => u,
-            Err(None) => return STATUS_INVALID_PARAMETER,
-            Err(Some(e)) => {
+            Err(SceneTransferError::Read(e)) => {
+                report_scene_read_error(
+                    &PUSH_READ_WARN,
+                    "pushed updates",
+                    "reading pushed updates from the bridge",
+                    &e,
+                );
+                return STATUS_INVALID_PARAMETER;
+            }
+            Err(SceneTransferError::Decode(e)) => {
                 log::warn!("civ3r-native: pushed updates: {e}");
+                render_errors::report(
+                    render_errors::Kind::SceneTransfer,
+                    "pushed updates from the bridge",
+                    format_args!("{e}"),
+                );
                 return STATUS_INVALID_PARAMETER;
             }
         };
-        match VIEWER.get() {
-            Some(v) => {
-                v.driver.send(updates);
+        match driver {
+            Some(d) => {
+                d.send(updates);
                 STATUS_SUCCESS
             }
             None => STATUS_UNSUCCESSFUL,
         }
+    }
+
+    /// [`CALL_PUSH`]: never busy.
+    pub fn push(args: &mut Publish) -> Status {
+        push_scene_buffer_to(args.scene, VIEWER.get().map(|v| &v.driver))
     }
 
     pub fn input(args: &mut TakeInput) -> Status {
@@ -2216,6 +2376,298 @@ cell = [8, 8]
             assert_eq!(publish_status(&mut probe), STATUS_SUCCESS);
             assert_eq!(probe.in_flight, 0);
             assert_eq!(probe.flags & PIGGYBACK_BUSY, 0);
+        }
+
+        #[test]
+        fn read_wire_into_validates_empty_null_overflow_and_oversize() {
+            let mut buf = Vec::new();
+            assert_eq!(read_wire_into(&mut buf, Buffer32 { addr: 0, len: 0 }).unwrap(), &[]);
+            assert_eq!(buf.capacity(), 0);
+
+            // Null address with non-zero length rejected before resizing.
+            let err = read_wire_into(&mut buf, Buffer32 { addr: 0, len: 16 }).unwrap_err();
+            assert_eq!(err.source.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(buf.capacity(), 0);
+
+            // 32-bit address wraparound rejected before resizing.
+            let err = read_wire_into(&mut buf, Buffer32 { addr: u32::MAX - 4, len: 16 }).unwrap_err();
+            assert_eq!(err.source.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(buf.capacity(), 0);
+
+            // Oversize (> MAX_BUFFER_LEN) rejected before resizing.
+            let err = read_wire_into(
+                &mut buf,
+                Buffer32 { addr: 0x1000, len: wine_unixlib::unix::MAX_BUFFER_LEN + 1 },
+            )
+            .unwrap_err();
+            assert_eq!(err.source.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(buf.capacity(), 0);
+        }
+
+        #[test]
+        fn rate_limiter_emits_first_then_counts_suppressed() {
+            let limiter = RateLimiter::new();
+            assert_eq!(limiter.check(60_000), Some(0));
+            assert_eq!(limiter.check(60_000), None);
+            assert_eq!(limiter.check(60_000), None);
+            assert_eq!(limiter.check(0), Some(2));
+            assert_eq!(limiter.check(0), Some(0));
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        struct LowGuestMem {
+            ptr: *mut u8,
+            len: usize,
+            used: usize,
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        impl LowGuestMem {
+            fn new(len: usize) -> Self {
+                const PROT_READ: i32 = 1;
+                const PROT_WRITE: i32 = 2;
+                const MAP_PRIVATE: i32 = 0x02;
+                const MAP_ANONYMOUS: i32 = 0x20;
+                const MAP_32BIT: i32 = 0x40;
+                unsafe extern "C" {
+                    fn mmap(
+                        addr: *mut core::ffi::c_void,
+                        len: usize,
+                        prot: i32,
+                        flags: i32,
+                        fd: i32,
+                        offset: isize,
+                    ) -> *mut core::ffi::c_void;
+                }
+                // SAFETY: anonymous private mapping below 4 GiB for testing `Buffer32` reads.
+                let raw = unsafe {
+                    mmap(
+                        core::ptr::null_mut(),
+                        len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(raw, usize::MAX as *mut core::ffi::c_void, "MAP_32BIT mmap failed");
+                assert!(u32::try_from(raw as usize).is_ok(), "mapping must fit in 32-bit address");
+                Self { ptr: raw.cast::<u8>(), len, used: 0 }
+            }
+
+            fn write(&mut self, data: &[u8]) -> Buffer32 {
+                assert!(
+                    self.used.checked_add(data.len()).is_some_and(|end| end <= self.len),
+                    "LowGuestMem exhausted"
+                );
+                let dst = unsafe { self.ptr.add(self.used) };
+                // SAFETY: `dst..dst+data.len()` lies within the mapped writable range.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+                }
+                self.used += data.len();
+                Buffer32 { addr: dst as usize as u32, len: data.len() as u32 }
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        impl Drop for LowGuestMem {
+            fn drop(&mut self) {
+                unsafe extern "C" {
+                    fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+                }
+                // SAFETY: unmaps the mapping created in `LowGuestMem::new`.
+                let _ = unsafe { munmap(self.ptr.cast(), self.len) };
+            }
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[test]
+        fn read_wire_into_grows_shrinks_and_caps_capacity_from_empty_vec() {
+            let mut guest = LowGuestMem::new(16 * 1024);
+            let mut buf = Vec::new();
+            assert_eq!(buf.len(), 0);
+            assert_eq!(buf.capacity(), 0);
+
+            // Empty payload with non-null low address.
+            let empty_src = guest.write(&[]);
+            assert_eq!(read_wire_into(&mut buf, empty_src).unwrap(), &[]);
+
+            // Growth 0 -> N.
+            let payload_n: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(3).wrapping_add(1)).collect();
+            let src_n = guest.write(&payload_n);
+            assert_eq!(read_wire_into(&mut buf, src_n).unwrap(), payload_n.as_slice());
+            assert_eq!(buf.len(), payload_n.len());
+
+            // Subsequent smaller M < N returns exact M bytes with no stale tail.
+            let payload_m: Vec<u8> = (0..29u8).map(|i| 0xA0u8.wrapping_add(i)).collect();
+            let src_m = guest.write(&payload_m);
+            assert_eq!(read_wire_into(&mut buf, src_m).unwrap(), payload_m.as_slice());
+            assert_eq!(buf.len(), payload_m.len());
+
+            // Subsequent larger K > N grows cleanly and matches byte-for-byte.
+            let payload_k: Vec<u8> = (0..4096usize).map(|i| (i * 7 + 13) as u8).collect();
+            let src_k = guest.write(&payload_k);
+            assert_eq!(read_wire_into(&mut buf, src_k).unwrap(), payload_k.as_slice());
+            assert_eq!(buf.len(), payload_k.len());
+
+            // Oversize (> MAX_BUFFER_LEN) rejected cleanly without disturbing subsequent reads.
+            let err = read_wire_into(
+                &mut buf,
+                Buffer32 { addr: src_k.addr, len: wine_unixlib::unix::MAX_BUFFER_LEN + 1 },
+            )
+            .unwrap_err();
+            assert_eq!(err.source.kind(), std::io::ErrorKind::InvalidInput);
+
+            // Retained capacity above 16 MiB shrinks when a smaller payload arrives.
+            let mut spike_buf = Vec::with_capacity(SCENE_WIRE_BUF_MAX_RETAINED_CAP + 4096);
+            assert!(spike_buf.capacity() > SCENE_WIRE_BUF_MAX_RETAINED_CAP);
+            assert_eq!(read_wire_into(&mut spike_buf, src_m).unwrap(), payload_m.as_slice());
+            assert!(spike_buf.capacity() <= SCENE_WIRE_BUF_MAX_RETAINED_CAP);
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[test]
+        fn publish_and_push_succeed_from_fresh_empty_scene_wire_buf_and_report_read_errors() {
+            // Run on fresh threads so thread-local `SCENE_WIRE_BUF` starts as `Vec::new()` (len 0).
+            std::thread::spawn(|| {
+                let mut guest = LowGuestMem::new(16 * 1024);
+                let (driver, mut display) = scene::connect();
+
+                // 0 -> N: initial non-empty scene update batch.
+                let first_updates = vec![
+                    scene::Update::Assets(3),
+                    scene::Update::Tick(42),
+                    scene::Update::World {
+                        shape: scene::WorldShape { cols: 2, rows: 2, wrap_x: false, wrap_y: false },
+                        layers: vec![scene::LayerCells {
+                            values: vec![1, 2, 3, 4],
+                            phases: None,
+                            offsets: None,
+                        }],
+                    },
+                ];
+                let bytes_n = scene::wire::encode_updates(&first_updates);
+                let buf_n = guest.write(&bytes_n);
+                assert_eq!(publish_scene_buffer_to(buf_n, Some(&driver)), STATUS_SUCCESS);
+                assert!(display.receive(std::time::Duration::ZERO));
+                assert_eq!(display.scene().assets, 3);
+                assert_eq!(display.scene().tick, 42);
+                assert_eq!(display.scene().layers[0].values, vec![1, 2, 3, 4]);
+
+                // M < N: smaller subsequent update batch.
+                let bytes_m = scene::wire::encode_updates(&[scene::Update::Tick(43)]);
+                assert!(bytes_m.len() < bytes_n.len());
+                let buf_m = guest.write(&bytes_m);
+                assert_eq!(publish_scene_buffer_to(buf_m, Some(&driver)), STATUS_SUCCESS);
+                assert!(display.receive(std::time::Duration::ZERO));
+                assert_eq!(display.scene().tick, 43);
+
+                // K > N: larger subsequent update batch.
+                let large_cells: Vec<(u32, u32, u32)> =
+                    (0..200u32).map(|i| (0, i % 4, i + 10)).collect();
+                let bytes_k = scene::wire::encode_updates(&[
+                    scene::Update::Cells(large_cells),
+                    scene::Update::Tick(44),
+                ]);
+                assert!(bytes_k.len() > bytes_n.len());
+                let buf_k = guest.write(&bytes_k);
+                assert_eq!(publish_scene_buffer_to(buf_k, Some(&driver)), STATUS_SUCCESS);
+                assert!(display.receive(std::time::Duration::ZERO));
+                assert_eq!(display.scene().tick, 44);
+
+                // Public `publish_scene_buffer` without a started viewer decodes cleanly and
+                // returns `STATUS_UNSUCCESSFUL` rather than failing read with `STATUS_INVALID_PARAMETER`.
+                assert_eq!(publish_scene_buffer(buf_m), STATUS_UNSUCCESSFUL);
+
+                // Oversize buffer returns `STATUS_INVALID_PARAMETER` and records `SceneTransfer`.
+                let key = render_errors::key_hash(
+                    render_errors::Kind::SceneTransfer,
+                    "reading updates from the bridge",
+                );
+                let before = render_errors::ERRORS.count_of(key);
+                assert_eq!(
+                    publish_scene_buffer_to(
+                        Buffer32 { addr: buf_m.addr, len: wine_unixlib::unix::MAX_BUFFER_LEN + 1 },
+                        Some(&driver),
+                    ),
+                    STATUS_INVALID_PARAMETER,
+                );
+                assert!(render_errors::ERRORS.count_of(key) > before);
+            })
+            .join()
+            .unwrap();
+
+            // Fresh thread for `push` starting from empty `SCENE_WIRE_BUF`.
+            std::thread::spawn(|| {
+                let mut guest = LowGuestMem::new(16 * 1024);
+                let (driver, mut display) = scene::connect();
+
+                let walk_n = scene::Walk {
+                    key: 7,
+                    serial: 1,
+                    origin: (64, 32),
+                    tiles: vec![
+                        scene::WalkTile { start_ms: 10, way: (64, 32), ms: 100 },
+                        scene::WalkTile { start_ms: 110, way: (128, 64), ms: 100 },
+                    ],
+                    planned: 0,
+                };
+                let bytes_n = scene::wire::encode_updates(&[scene::Update::Walk(walk_n)]);
+                let buf_n = guest.write(&bytes_n);
+                assert_eq!(push_scene_buffer_to(buf_n, Some(&driver)), STATUS_SUCCESS);
+                assert!(display.receive(std::time::Duration::ZERO));
+                let (walk, _) = display.walk(7).expect("walk 7 delivered");
+                assert_eq!(walk.key, 7);
+                assert_eq!(walk.tiles.len(), 2);
+
+                // Smaller M < N pushed update.
+                let bytes_m = scene::wire::encode_updates(&[scene::Update::Tick(99)]);
+                assert!(bytes_m.len() < bytes_n.len());
+                let buf_m = guest.write(&bytes_m);
+                assert_eq!(push_scene_buffer_to(buf_m, Some(&driver)), STATUS_SUCCESS);
+                assert!(display.receive(std::time::Duration::ZERO));
+                assert_eq!(display.scene().tick, 99);
+
+                // Larger K > N pushed update.
+                let long_walk = scene::Walk {
+                    key: 8,
+                    serial: 2,
+                    origin: (0, 0),
+                    tiles: (0..32)
+                        .map(|i| scene::WalkTile { start_ms: i * 10, way: (i as i32, i as i32), ms: 10 })
+                        .collect(),
+                    planned: 0,
+                };
+                let bytes_k = scene::wire::encode_updates(&[scene::Update::Walk(long_walk)]);
+                assert!(bytes_k.len() > bytes_n.len());
+                let buf_k = guest.write(&bytes_k);
+                assert_eq!(push_scene_buffer_to(buf_k, Some(&driver)), STATUS_SUCCESS);
+                assert!(display.receive(std::time::Duration::ZERO));
+                let (walk8, _) = display.walk(8).expect("walk 8 delivered");
+                assert_eq!(walk8.tiles.len(), 32);
+
+                // Public `push` without a started viewer decodes cleanly (`STATUS_UNSUCCESSFUL`).
+                let mut args = Publish { scene: buf_m };
+                assert_eq!(push(&mut args), STATUS_UNSUCCESSFUL);
+
+                // Invalid/oversize push fails with `STATUS_INVALID_PARAMETER` and records `SceneTransfer`.
+                let key = render_errors::key_hash(
+                    render_errors::Kind::SceneTransfer,
+                    "reading pushed updates from the bridge",
+                );
+                let before = render_errors::ERRORS.count_of(key);
+                assert_eq!(
+                    push_scene_buffer_to(
+                        Buffer32 { addr: 0, len: 32 },
+                        Some(&driver),
+                    ),
+                    STATUS_INVALID_PARAMETER,
+                );
+                assert!(render_errors::ERRORS.count_of(key) > before);
+            })
+            .join()
+            .unwrap();
         }
     }
 }

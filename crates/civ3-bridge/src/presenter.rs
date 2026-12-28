@@ -121,11 +121,98 @@ pub fn push(updates: Vec<Update>) -> bool {
         Some(Push::Native(lib)) => {
             let bytes = scene::wire::encode_updates(&updates);
             let mut args = civ3r_native::Publish { scene: wine_unixlib::pe::buffer(&bytes) };
-            lib.call(civ3r_native::CALL_PUSH, &mut args) == 0
+            let status = lib.call(civ3r_native::CALL_PUSH, &mut args);
+            if status != 0 {
+                report_native_transfer_failure(
+                    &NATIVE_PUSH_WARN,
+                    "push",
+                    "pushing updates to the native viewer",
+                    status,
+                    bytes.len(),
+                );
+            }
+            status == 0
         }
         Some(Push::External(client)) => client.upgrade().is_some_and(|c| c.push(&updates)),
         None => false,
     }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+const NATIVE_TRANSFER_WARN_INTERVAL_MS: u64 = 5_000;
+
+/// Lock-free millisecond rate limiter for warning logs on native transfer
+/// failures so errors are never silent without flooding the log.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+struct WarnThrottle {
+    epoch: std::sync::OnceLock<std::time::Instant>,
+    last_ms: std::sync::atomic::AtomicU64,
+    suppressed: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+impl WarnThrottle {
+    const fn new() -> Self {
+        Self {
+            epoch: std::sync::OnceLock::new(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+            suppressed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn check(&self, interval_ms: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now_ms = self
+            .epoch
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128 - 1) as u64
+            + 1;
+        loop {
+            let prev = self.last_ms.load(Relaxed);
+            if prev != 0 && now_ms.saturating_sub(prev) < interval_ms {
+                self.suppressed.fetch_add(1, Relaxed);
+                return None;
+            }
+            if self
+                .last_ms
+                .compare_exchange_weak(prev, now_ms, Relaxed, Relaxed)
+                .is_ok()
+            {
+                return Some(self.suppressed.swap(0, Relaxed));
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86"))]
+static NATIVE_PUBLISH_WARN: WarnThrottle = WarnThrottle::new();
+#[cfg(all(windows, target_arch = "x86"))]
+static NATIVE_PUSH_WARN: WarnThrottle = WarnThrottle::new();
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+fn report_native_transfer_failure(
+    throttle: &WarnThrottle,
+    op: &str,
+    context: &str,
+    status: wine_unixlib::Status,
+    bytes: usize,
+) {
+    if let Some(suppressed) = throttle.check(NATIVE_TRANSFER_WARN_INTERVAL_MS) {
+        if suppressed > 0 {
+            log::warn!(
+                "native viewer: {op}: status {status:#x} ({bytes} bytes, {suppressed} suppressed)"
+            );
+        } else {
+            log::warn!("native viewer: {op}: status {status:#x} ({bytes} bytes)");
+        }
+    }
+    render_errors::report(
+        render_errors::Kind::SceneTransfer,
+        context,
+        format_args!("status {status:#x} ({bytes} bytes)"),
+    );
 }
 
 /// Queues `update` onto the lock-free push mailbox and wakes the background
@@ -1460,7 +1547,13 @@ impl Native {
                 self.lib.call(civ3r_native::CALL_PUBLISH, &mut args)
             };
             if status != 0 && status != wine_unixlib::STATUS_DEVICE_BUSY {
-                log::debug!("native viewer: publish: status {status:#x}");
+                report_native_transfer_failure(
+                    &NATIVE_PUBLISH_WARN,
+                    "publish",
+                    "publishing updates to the native viewer",
+                    status,
+                    bytes.len(),
+                );
             }
             (status == 0, bytes.len())
         }
@@ -1898,5 +1991,33 @@ mod table_tests {
         assert!(display.receive(std::time::Duration::ZERO));
         assert_eq!(display.scene().layers, s.layers);
         assert_eq!(presenter.sent.layers, s.layers);
+    }
+
+    #[test]
+    fn native_transfer_failure_reports_scene_transfer_and_throttles_warnings() {
+        let throttle = super::WarnThrottle::new();
+        assert_eq!(throttle.check(60_000), Some(0));
+        assert_eq!(throttle.check(60_000), None);
+        assert_eq!(throttle.check(0), Some(1));
+
+        let ctx = "publishing updates to the native viewer (test)";
+        let key = render_errors::key_hash(render_errors::Kind::SceneTransfer, ctx);
+        let before = render_errors::ERRORS.count_of(key);
+        let t2 = super::WarnThrottle::new();
+        super::report_native_transfer_failure(
+            &t2,
+            "publish",
+            ctx,
+            wine_unixlib::STATUS_INVALID_PARAMETER,
+            128,
+        );
+        super::report_native_transfer_failure(
+            &t2,
+            "publish",
+            ctx,
+            wine_unixlib::STATUS_INVALID_PARAMETER,
+            128,
+        );
+        assert_eq!(render_errors::ERRORS.count_of(key), before + 2);
     }
 }
