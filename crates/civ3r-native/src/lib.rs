@@ -143,6 +143,36 @@ pub const CALL_TAKE_TABLES: u32 = 11;
 /// [`Limits::_pad`] advertises that [`CALL_TAKE_TABLES`] exists.
 pub const LIMIT_TAKE_TABLES: u32 = 64;
 
+/// Call 12. Publishes a scene batch (or probes busy/status when
+/// `scene.len == 0`) and piggybacks viewer queue depth, art status,
+/// uploaded generation, and ready-tables/log flags on the return path.
+pub const CALL_PUBLISH_STATUS: u32 = 12;
+/// [`Limits::_pad`] advertises [`CALL_PUBLISH_STATUS`] and piggybacked
+/// status flags in [`TakeInput::_pad`] on [`CALL_INPUT`] return.
+pub const LIMIT_PUBLISH_STATUS: u32 = 128;
+
+/// Piggyback status bits returned in [`PublishStatus::flags`] and in
+/// [`TakeInput::_pad`] on [`CALL_INPUT`] return when [`LIMIT_PUBLISH_STATUS`]
+/// is supported.
+pub const PIGGYBACK_TABLES_READY: u32 = 1;
+pub const PIGGYBACK_BUSY: u32 = 2;
+pub const PIGGYBACK_HAS_LOG: u32 = 4;
+
+/// Call 12. Publishes `scene` (when `scene.len > 0`) or runs a lightweight
+/// status/busy probe (when `scene.len == 0`), always filling the piggybacked
+/// status fields on return.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PublishStatus {
+    pub scene: Buffer32,
+    pub in_flight: u32,
+    pub flags: u32,
+    pub art_status_lo: u32,
+    pub art_status_hi: u32,
+    pub uploaded_lo: u32,
+    pub uploaded_hi: u32,
+}
+
 /// [`TakeTables::kind`] values.
 pub const TAKE_TABLES_NONE: u32 = 0;
 pub const TAKE_TABLES_WHOLE: u32 = 1;
@@ -185,7 +215,7 @@ mod unix_side {
     #[cfg(unix)]
     use std::path::Path;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, OnceLock};
 
     use civ3_assets::GameFiles;
@@ -211,21 +241,41 @@ mod unix_side {
     /// Bounded lock-free queue of compact encoded table blobs handed from the
     /// native art thread to the 32-bit guest via [`CALL_TAKE_TABLES`].
     /// A newer whole generation prunes all older entries so superseded tables
-    /// are dropped cleanly.
-    struct TableQueue(Latest<std::collections::VecDeque<TableEntry>>);
+    /// are dropped cleanly. Tracks ready count and monotonic epoch atomically
+    /// so [`CALL_PUBLISH_STATUS`] and [`CALL_INPUT`] can piggyback wakeup
+    /// notifications without polling [`CALL_TAKE_TABLES`] every 2 ms.
+    struct TableQueue {
+        queue: Latest<std::collections::VecDeque<TableEntry>>,
+        ready: AtomicU32,
+        epoch: AtomicU64,
+    }
 
     impl TableQueue {
         const fn new() -> Self {
-            Self(Latest::new())
+            Self {
+                queue: Latest::new(),
+                ready: AtomicU32::new(0),
+                epoch: AtomicU64::new(0),
+            }
+        }
+
+        fn has_ready(&self) -> bool {
+            self.ready.load(Ordering::Acquire) > 0
+        }
+
+        fn epoch(&self) -> u64 {
+            self.epoch.load(Ordering::Acquire)
         }
 
         fn push(&self, generation: u64, kind: u32, bytes: Vec<u8>) {
             let entry = TableEntry { generation, kind, bytes: Arc::new(bytes) };
-            self.0.update(|old| {
+            let mut new_len = 0usize;
+            self.queue.update(|old| {
                 let mut q = old.cloned().unwrap_or_default();
                 if kind == TAKE_TABLES_WHOLE {
                     q.retain(|e| e.generation > generation);
                 } else if q.iter().any(|e| e.kind == TAKE_TABLES_WHOLE && e.generation > generation) {
+                    new_len = q.len();
                     return Some(q);
                 }
                 q.retain(|e| e.generation != generation);
@@ -238,8 +288,11 @@ mod unix_side {
                         q.pop_front();
                     }
                 }
+                new_len = q.len();
                 Some(q)
             });
+            self.ready.store(new_len as u32, Ordering::Release);
+            self.epoch.fetch_add(1, Ordering::Release);
         }
 
         fn take(
@@ -247,11 +300,12 @@ mod unix_side {
             out_cap: usize,
             write_out: impl FnOnce(&[u8]) -> Result<(), ()>,
         ) -> (Status, u64, u32, u32) {
-            let front = match self.0.load() {
+            let front = match self.queue.load() {
                 Some(q) => q.front().cloned(),
                 None => None,
             };
             let Some(entry) = front else {
+                self.ready.store(0, Ordering::Release);
                 return (STATUS_SUCCESS, 0, TAKE_TABLES_NONE, 0);
             };
             let len = entry.bytes.len() as u32;
@@ -262,18 +316,27 @@ mod unix_side {
                 return (STATUS_INVALID_PARAMETER, 0, TAKE_TABLES_NONE, 0);
             }
             let consumed = entry.generation;
-            self.0.update(|old| {
+            let mut remaining = 0usize;
+            self.queue.update(|old| {
                 let mut q = old.cloned().unwrap_or_default();
                 if let Some(pos) = q.iter().position(|e| e.generation == consumed) {
                     q.remove(pos);
                 }
+                remaining = q.len();
                 Some(q)
             });
+            self.ready.store(remaining as u32, Ordering::Release);
             (STATUS_SUCCESS, entry.generation, entry.kind, len)
         }
     }
 
     static TABLES_QUEUE: TableQueue = TableQueue::new();
+    /// Number of art compile/growth jobs currently queued or executing on the
+    /// native art thread (used by `input()` to wake promptly when tables land).
+    static ART_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+    /// Last `TABLES_QUEUE.epoch()` already notified via an immediate `CALL_INPUT`
+    /// return so `civ3r-input` wakes once per newly pushed table without spinning.
+    static LAST_NOTIFIED_TABLES_EPOCH: AtomicU64 = AtomicU64::new(0);
 
     pub fn take_tables(args: &mut TakeTables) -> Status {
         let out_buf = args.out;
@@ -884,7 +947,8 @@ mod unix_side {
                 | LIMIT_SOURCE_SAMPLE
                 | LIMIT_AUDIO
                 | LIMIT_STEAM
-                | LIMIT_TAKE_TABLES,
+                | LIMIT_TAKE_TABLES
+                | LIMIT_PUBLISH_STATUS,
         };
         STATUS_SUCCESS
     }
@@ -1050,9 +1114,11 @@ mod unix_side {
                 // (Done with it, compiled, failed or superseded: the bridge
                 // waits for no more.)
                 PROCESSED.fetch_max(a.generation, std::sync::atomic::Ordering::Release);
+                ART_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
             }})
             .map(drop)
         })?;
+        ART_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
         NEXT.push(a);
         Ok(())
     }
@@ -1228,38 +1294,85 @@ mod unix_side {
             .ok()
     }
 
-    /// `STATUS_DEVICE_BUSY` while the viewer has not taken the last batch:
-    /// the bridge folds this one into its next.
-    pub fn publish(args: &mut Publish) -> Status {
+    fn has_pending_log() -> bool {
+        FOR_DRIVER.len() > 0
+            || LOG_DROPPED.load(Ordering::Relaxed) > 0
+            || LOG_PENDING.load().is_some_and(|v| !v.is_empty())
+    }
+
+    fn piggyback_flags(busy: bool) -> u32 {
+        let mut flags = 0u32;
+        if TABLES_QUEUE.has_ready() {
+            flags |= PIGGYBACK_TABLES_READY;
+        }
+        if busy {
+            flags |= PIGGYBACK_BUSY;
+        }
+        if has_pending_log() {
+            flags |= PIGGYBACK_HAS_LOG;
+        }
+        flags
+    }
+
+    fn fill_piggyback_status(args: &mut PublishStatus) {
+        let (in_flight, busy, given, uploaded) = match VIEWER.get() {
+            Some(v) => (
+                v.driver.in_flight() as u32,
+                v.driver.busy(),
+                v.assets.latest(),
+                v.assets.uploaded_generation(),
+            ),
+            None => (0, false, 0, 0),
+        };
+        let art = given.max(PROCESSED.load(Ordering::Acquire));
+        args.in_flight = in_flight;
+        args.flags = piggyback_flags(busy);
+        args.art_status_lo = art as u32;
+        args.art_status_hi = (art >> 32) as u32;
+        args.uploaded_lo = uploaded as u32;
+        args.uploaded_hi = (uploaded >> 32) as u32;
+    }
+
+    thread_local! {
+        static SCENE_WIRE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn publish_scene_buffer(scene_buf: Buffer32) -> Status {
         if VIEWER.get().is_some_and(|v| v.driver.busy()) {
             return STATUS_DEVICE_BUSY;
         }
         let started = std::time::Instant::now();
-        let Ok(bytes) = wine_unixlib::unix::read(args.scene) else { return STATUS_INVALID_PARAMETER };
-        let read = started.elapsed();
-        let decoding = std::time::Instant::now();
-        let decoded = scene::wire::decode_updates(&bytes);
+        let (read_elapsed, decode_elapsed, byte_len, decoded) = SCENE_WIRE_BUF.with_borrow_mut(|buf| {
+            let Ok(slice) = wine_unixlib::unix::read_into(scene_buf, buf) else {
+                return (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize, Err(None));
+            };
+            let read_elapsed = started.elapsed();
+            let decoding = std::time::Instant::now();
+            let decoded = scene::wire::decode_updates(slice).map_err(Some);
+            (read_elapsed, decoding.elapsed(), slice.len(), decoded)
+        });
+        let updates = match decoded {
+            Ok(u) => u,
+            Err(None) => return STATUS_INVALID_PARAMETER,
+            Err(Some(e)) => {
+                log::warn!("civ3r-native: updates: {e}");
+                render_errors::report(render_errors::Kind::SceneTransfer, "updates from the bridge", format_args!("{e}"));
+                return STATUS_INVALID_PARAMETER;
+            }
+        };
         // Where the time goes (`TILE_VIEWER_PROFILE=1`).
         PROFILE.with_borrow_mut(|profile| {
             if let Some(p) = profile.get_or_insert_with(|| tile_viewer::profile::env_on("TILE_VIEWER_PROFILE").then(|| tile_viewer::profile::Profile::new("native publish", std::time::Duration::from_secs(5)))) {
                 p.round_start();
-                p.add("read", read);
-                p.add("decode", decoding.elapsed());
-                p.count("bytes", bytes.len());
+                p.add("read", read_elapsed);
+                p.add("decode", decode_elapsed);
+                p.count("bytes", byte_len);
                 p.round_end();
                 if let Some(report) = p.report() {
                     log::info!("{report}");
                 }
             }
         });
-        let updates = match decoded {
-            Ok(u) => u,
-            Err(e) => {
-                log::warn!("civ3r-native: updates: {e}");
-                render_errors::report(render_errors::Kind::SceneTransfer, "updates from the bridge", format_args!("{e}"));
-                return STATUS_INVALID_PARAMETER;
-            }
-        };
         match VIEWER.get() {
             Some(v) => {
                 v.driver.send(updates);
@@ -1269,12 +1382,37 @@ mod unix_side {
         }
     }
 
+    /// `STATUS_DEVICE_BUSY` while the viewer has not taken the last batch:
+    /// the bridge folds this one into its next.
+    pub fn publish(args: &mut Publish) -> Status {
+        publish_scene_buffer(args.scene)
+    }
+
+    /// [`CALL_PUBLISH_STATUS`]: probes busy/status when `args.scene.len == 0`,
+    /// otherwise publishes `args.scene`, and always piggybacks viewer queue
+    /// depth, art/upload generations, and ready-tables/log flags on return.
+    pub fn publish_status(args: &mut PublishStatus) -> Status {
+        let status = if args.scene.len == 0 {
+            STATUS_SUCCESS
+        } else {
+            publish_scene_buffer(args.scene)
+        };
+        fill_piggyback_status(args);
+        status
+    }
+
     /// [`CALL_PUSH`]: never busy.
     pub fn push(args: &mut Publish) -> Status {
-        let Ok(bytes) = wine_unixlib::unix::read(args.scene) else { return STATUS_INVALID_PARAMETER };
-        let updates = match scene::wire::decode_updates(&bytes) {
+        let decoded = SCENE_WIRE_BUF.with_borrow_mut(|buf| {
+            let Ok(slice) = wine_unixlib::unix::read_into(args.scene, buf) else {
+                return Err(None);
+            };
+            scene::wire::decode_updates(slice).map_err(Some)
+        });
+        let updates = match decoded {
             Ok(u) => u,
-            Err(e) => {
+            Err(None) => return STATUS_INVALID_PARAMETER,
+            Err(Some(e)) => {
                 log::warn!("civ3r-native: pushed updates: {e}");
                 return STATUS_INVALID_PARAMETER;
             }
@@ -1289,25 +1427,63 @@ mod unix_side {
     }
 
     pub fn input(args: &mut TakeInput) -> Status {
+        let wait_ms = args._pad.min(1000);
         let Some(v) = VIEWER.get() else {
             args.len = 0;
+            args._pad = piggyback_flags(false);
             return STATUS_SUCCESS;
         };
         let mut pending = take_all(&INPUT_PENDING);
         pending.extend(v.driver.take_input());
-        if pending.is_empty() && args._pad > 0 {
-            pending = v.driver.wait_input(std::time::Duration::from_millis(args._pad.min(1000).into()));
+        if pending.is_empty() && wait_ms > 0 {
+            let start_epoch = TABLES_QUEUE.epoch();
+            let unnotified_table =
+                TABLES_QUEUE.has_ready() && start_epoch != LAST_NOTIFIED_TABLES_EPOCH.load(Ordering::Acquire);
+            if unnotified_table {
+                LAST_NOTIFIED_TABLES_EPOCH.store(start_epoch, Ordering::Release);
+            } else if ART_IN_FLIGHT.load(Ordering::Acquire) > 0 {
+                // While the native art thread is actively compiling, slice the
+                // input wait to <= 5 ms so `civ3r-input` wakes the bridge
+                // immediately when a compiled table lands instead of waiting
+                // for the full 200 ms input timeout.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms.into());
+                loop {
+                    let now_epoch = TABLES_QUEUE.epoch();
+                    if TABLES_QUEUE.has_ready() && now_epoch != LAST_NOTIFIED_TABLES_EPOCH.load(Ordering::Acquire) {
+                        LAST_NOTIFIED_TABLES_EPOCH.store(now_epoch, Ordering::Release);
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let slice = remaining.min(std::time::Duration::from_millis(5));
+                    pending = v.driver.wait_input(slice);
+                    if !pending.is_empty() {
+                        break;
+                    }
+                }
+            } else {
+                pending = v.driver.wait_input(std::time::Duration::from_millis(wait_ms.into()));
+            }
         }
         let bytes = scene::wire::encode_input(&pending);
         args.len = bytes.len() as u32;
         if bytes.len() > args.out.len as usize {
             put_back(&INPUT_PENDING, pending);
+            args._pad = 0;
             return STATUS_BUFFER_TOO_SMALL;
         }
         if wine_unixlib::unix::write(args.out, &bytes).is_err() {
             put_back(&INPUT_PENDING, pending);
+            args._pad = 0;
             return STATUS_INVALID_PARAMETER;
         }
+        let epoch_now = TABLES_QUEUE.epoch();
+        if TABLES_QUEUE.has_ready() {
+            LAST_NOTIFIED_TABLES_EPOCH.store(epoch_now, Ordering::Release);
+        }
+        args._pad = piggyback_flags(v.driver.busy());
         STATUS_SUCCESS
     }
 
@@ -2010,11 +2186,42 @@ cell = [8, 8]
 
             let _ = std::fs::remove_dir_all(&tmp);
         }
+
+        #[test]
+        fn table_queue_tracks_ready_flag_epoch_and_publish_status_zero_byte_probe() {
+            let q = TableQueue::new();
+            assert!(!q.has_ready());
+            assert_eq!(q.epoch(), 0);
+
+            q.push(1, TAKE_TABLES_WHOLE, vec![1, 2, 3, 4]);
+            assert!(q.has_ready());
+            assert_eq!(q.epoch(), 1);
+
+            // Buffer too small does NOT consume entry or clear ready flag.
+            let (st, generation, kind, len) = q.take(2, |_| Ok(()));
+            assert_eq!((st, generation, kind, len), (STATUS_BUFFER_TOO_SMALL, 1, TAKE_TABLES_WHOLE, 4));
+            assert!(q.has_ready());
+
+            let mut out = Vec::new();
+            let (st, generation, kind, len) = q.take(16, |b| {
+                out = b.to_vec();
+                Ok(())
+            });
+            assert_eq!((st, generation, kind, len), (STATUS_SUCCESS, 1, TAKE_TABLES_WHOLE, 4));
+            assert_eq!(out, vec![1, 2, 3, 4]);
+            assert!(!q.has_ready());
+
+            // Zero-byte `publish_status` probe succeeds without a viewer or scene buffer.
+            let mut probe = PublishStatus::default();
+            assert_eq!(publish_status(&mut probe), STATUS_SUCCESS);
+            assert_eq!(probe.in_flight, 0);
+            assert_eq!(probe.flags & PIGGYBACK_BUSY, 0);
+        }
     }
 }
 
 #[cfg(not(target_arch = "x86"))]
-use unix_side::{assets, audio, input, limits, publish, push, source_sample, status, steam, take_log, take_tables, uploaded};
+use unix_side::{assets, audio, input, limits, publish, publish_status, push, source_sample, status, steam, take_log, take_tables, uploaded};
 
 #[cfg(not(target_arch = "x86"))]
-wine_unixlib::unix_call_table![assets, publish, input, take_log, status, limits, uploaded, push, source_sample, audio, steam, take_tables];
+wine_unixlib::unix_call_table![assets, publish, input, take_log, status, limits, uploaded, push, source_sample, audio, steam, take_tables, publish_status];

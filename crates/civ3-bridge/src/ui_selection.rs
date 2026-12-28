@@ -241,6 +241,12 @@ impl civ3_sys::controls::Mem for Memory {
         if self.recording { self.blocks.borrow_mut().entry((at, len)).or_insert_with(|| civ3_sys::controls::Live.read_bytes(at, len)).clone() }
         else { civ3_sys::controls::Live.read_bytes(at, len) }
     }
+    fn read_struct(&self, at: u32, buf: &mut [u8]) -> Option<usize> {
+        if self.recording { None } else { civ3_sys::controls::Live.read_struct(at, buf) }
+    }
+    fn cache_immutable_code(&self) -> bool {
+        !self.recording
+    }
     fn index_regions(&self, pcx: u32) -> Option<Vec<(u8, [i32; 4])>> {
         if let Some(options) = crate::option_masks::regions(pcx) {
             self.options.borrow_mut().insert(pcx, options.clone());

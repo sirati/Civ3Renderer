@@ -7,12 +7,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use render_desc::Compiled;
 use scene::{Scene, View, WorldShape};
 
 use crate::rules;
-use crate::world::{Civ3View, Civ3World};
+use crate::world::{Civ3City, Civ3Improvement, Civ3Tile, Civ3View, Civ3World, IconBuilding, WallBuilding};
 
 /// How far the map's sprites reach beyond their cells (left, top, right,
 /// bottom; see `tile_render::Camera::overhang`): tall art (mountains,
@@ -70,21 +71,156 @@ pub fn overlay_menus(scene: &mut Scene, sprites: Vec<scene::FreeSprite>) {
     menus.overlay.extend(top);
 }
 
+/// Pre-resolved layer indices and hot sprite value tables for [`Mapper`],
+/// eliminating per-tile `format!` string allocations and hash lookups on the
+/// map rebuild and incremental dirty-tile update paths.
+struct MapLookup {
+    terrain: Option<usize>,
+    polar_cap: Option<usize>,
+    flood_plain: Option<usize>,
+    rivers_under: Option<usize>,
+    rivers_over: Option<usize>,
+    fog: Option<usize>,
+    fog_edge: Option<usize>,
+    hills: Option<usize>,
+    mountain: Option<usize>,
+    irrigation: Option<usize>,
+    tnt: Option<usize>,
+    forest: Option<usize>,
+    forest_over_road: Option<usize>,
+    forest_over_railroad: Option<usize>,
+    road: Option<usize>,
+    railroad: Option<usize>,
+    city: Option<usize>,
+    grid: Option<usize>,
+    victory_location: Option<usize>,
+    resource_shadow: Option<usize>,
+    resource: Option<usize>,
+    border_shade: [Option<usize>; 4],
+    border: [Option<usize>; 4],
+    district_under: Vec<Option<usize>>,
+    district_layers: Vec<Option<usize>>,
+    district_res: Vec<Option<usize>>,
+    /// Every layer written by [`Mapper::update_cell`] (everything except
+    /// `unit_*` layers and `fog_edge`), cleared before rewriting a dirty cell.
+    map_cell_layers: Vec<usize>,
+    std_terrain: Vec<u32>,
+    lm_terrain: Vec<u32>,
+    border_shade_vals: [[u32; 8]; 4],
+    border_vals: [[[u32; 8]; 4]; 32],
+}
+
+impl MapLookup {
+    fn new(compiled: &Compiled) -> Self {
+        let li = |name: &str| compiled.layer_index(name);
+        let terrain = li("terrain");
+        let border_shade = [
+            li("border_nw_shade"),
+            li("border_ne_shade"),
+            li("border_sw_shade"),
+            li("border_se_shade"),
+        ];
+        let border = [li("border_nw"), li("border_ne"), li("border_sw"), li("border_se")];
+        let map_cell_layers = compiled
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.name.starts_with("unit_") && l.name != "fog_edge")
+            .map(|(i, _)| i)
+            .collect();
+
+        // Pre-resolve the 9*81 = 729 standard and landmark terrain sprites.
+        let std_terrain = if terrain.is_some() {
+            (0..729)
+                .map(|i| compiled.value_in("terrain", &format!("Std_Terrain_Images/{i}"), 0).unwrap_or(0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let lm_terrain = if terrain.is_some() {
+            (0..729)
+                .map(|i| compiled.value_in("terrain", &format!("LM_Terrain_Images/{i}"), 0).unwrap_or(0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let dirs = ["nw", "ne", "sw", "se"];
+        let mut border_shade_vals = [[0u32; 8]; 4];
+        for (d, dir) in dirs.iter().enumerate() {
+            if border_shade[d].is_some() {
+                let layer = format!("border_{dir}_shade");
+                for i in 0..8 {
+                    border_shade_vals[d][i] = compiled.value_in(&layer, &format!("Territory_Shade/{i}"), 0).unwrap_or(0);
+                }
+            }
+        }
+        let mut border_vals = [[[0u32; 8]; 4]; 32];
+        for colors in 0..32usize {
+            let palette = compiled.palette(&format!("ntp@{colors}")).unwrap_or(0);
+            for (d, dir) in dirs.iter().enumerate() {
+                if border[d].is_some() {
+                    let layer = format!("border_{dir}");
+                    for i in 0..8 {
+                        border_vals[colors][d][i] =
+                            compiled.value_in(&layer, &format!("Territory_Images/{i}"), palette).unwrap_or(0);
+                    }
+                }
+            }
+        }
+
+        Self {
+            terrain,
+            polar_cap: li("polar_cap"),
+            flood_plain: li("flood_plain"),
+            rivers_under: li("rivers_under"),
+            rivers_over: li("rivers_over"),
+            fog: li("fog"),
+            fog_edge: li("fog_edge"),
+            hills: li("hills"),
+            mountain: li("mountain"),
+            irrigation: li("irrigation"),
+            tnt: li("tnt"),
+            forest: li("forest"),
+            forest_over_road: li("forest_over_road"),
+            forest_over_railroad: li("forest_over_railroad"),
+            road: li("road"),
+            railroad: li("railroad"),
+            city: li("city"),
+            grid: li("grid"),
+            victory_location: li("victory_location"),
+            resource_shadow: li("resource_shadow"),
+            resource: li("resource"),
+            border_shade,
+            border,
+            district_under: crate::district_art::UNDER_RESOURCE_LAYERS.iter().map(|l| li(l)).collect(),
+            district_layers: crate::district_art::LAYERS.iter().map(|l| li(l)).collect(),
+            district_res: crate::district_art::RESOURCE_LAYERS.iter().map(|l| li(l)).collect(),
+            map_cell_layers,
+            std_terrain,
+            lm_terrain,
+            border_shade_vals,
+            border_vals,
+        }
+    }
+}
+
 /// Resolves (layer, sprite) names to cell values, caching the lookups.
 pub struct Mapper<'a> {
     compiled: &'a Compiled,
+    lookup: MapLookup,
     cache: RefCell<HashMap<(usize, String, u32), u32>>,
 }
 
 impl<'a> Mapper<'a> {
     pub fn new(compiled: &'a Compiled) -> Self {
-        Self { compiled, cache: RefCell::new(HashMap::new()) }
+        Self { compiled, lookup: MapLookup::new(compiled), cache: RefCell::new(HashMap::new()) }
     }
 
     /// Creates a `Mapper` reusing an existing lookup cache (valid across
     /// growths that do not touch map layers).
     pub fn with_cache(compiled: &'a Compiled, cache: HashMap<(usize, String, u32), u32>) -> Self {
-        Self { compiled, cache: RefCell::new(cache) }
+        Self { compiled, lookup: MapLookup::new(compiled), cache: RefCell::new(cache) }
     }
 
     /// Consumes the `Mapper` and returns its lookup cache so `compiled` can
@@ -97,6 +233,15 @@ impl<'a> Mapper<'a> {
         self.put_in(scene, layer, col, row, sprite, 0);
     }
 
+    fn put_idx(&self, scene: &mut Scene, index: Option<usize>, layer: &str, col: u32, row: u32, sprite: Option<String>) {
+        if let (Some(index), Some(sprite)) = (index, sprite) {
+            let value = self.value_for_index(index, layer, sprite, 0);
+            if value != 0 {
+                scene.set(index, col, row, value);
+            }
+        }
+    }
+
     /// [`Mapper::put`], the layer's indexed sprites through named palette `palette`.
     fn put_in(&self, scene: &mut Scene, layer: &str, col: u32, row: u32, sprite: Option<String>, palette: u32) {
         if let Some((index, value)) = self.value(layer, sprite, palette) {
@@ -104,26 +249,27 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// The layer's index and the value drawing `sprite` on it (through
-    /// named palette `palette`), unless it draws nothing.
-    fn value(&self, layer: &str, sprite: Option<String>, palette: u32) -> Option<(usize, u32)> {
-        let (Some(index), Some(sprite)) = (self.compiled.layer_index(layer), sprite) else { return None };
+    fn value_for_index(&self, index: usize, layer: &str, sprite: String, palette: u32) -> u32 {
         let mut cache = self.cache.borrow_mut();
-        let value = *cache.entry((index, sprite, palette)).or_insert_with_key(|(_, s, p)| {
+        *cache.entry((index, sprite, palette)).or_insert_with_key(|(_, s, p)| {
             self.compiled.value_in(layer, s, *p).unwrap_or_else(|| {
                 log::warn!("layer {layer} has no sprite {s}");
                 render_errors::report(render_errors::Kind::MissingSprite, &format!("map layer {layer}; {}", render_errors::class_of(s)), format_args!("{s}"));
                 0
             })
-        });
+        })
+    }
+
+    /// The layer's index and the value drawing `sprite` on it (through
+    /// named palette `palette`), unless it draws nothing.
+    fn value(&self, layer: &str, sprite: Option<String>, palette: u32) -> Option<(usize, u32)> {
+        let (Some(index), Some(sprite)) = (self.compiled.layer_index(layer), sprite) else { return None };
+        let value = self.value_for_index(index, layer, sprite, palette);
         (value != 0).then_some((index, value))
     }
 
-    /// Builds the scene for `world` with the game's view (`view`, in a
-    /// viewport of `viewport` pixels; (0, 0): the whole window) as view
-    /// [`GAME_VIEW`].
-    pub fn scene(&self, world: &Civ3World, view: &Civ3View, viewport: (u32, u32), tick: u32) -> Scene {
-        let shape = WorldShape {
+    fn map_shape(world: &Civ3World) -> WorldShape {
+        WorldShape {
             cols: (world.width / 2).max(1) as u32,
             // Vertex layers live in the tile below the vertex: one more row
             // for the vertices along the bottom edge, and one for the fog of
@@ -131,9 +277,10 @@ impl<'a> Mapper<'a> {
             rows: (world.height + 2 * i32::from(!world.wrap_y)).max(1) as u32,
             wrap_x: world.wrap_x,
             wrap_y: world.wrap_y,
-        };
-        let mut scene = Scene::empty_with(shape, self.compiled.layers.iter().map(|l| (l.per_cell_phase, l.per_cell_offset)));
-        scene.tick = tick;
+        }
+    }
+
+    fn game_view_of(world: &Civ3World, view: &Civ3View, viewport: (u32, u32)) -> View {
         // The game draws lattice cells TileX_Min..=TileX_Max ×
         // TileY_Min..=TileY_Max only (§3), even where a tall sprite from
         // outside that range would reach into the screen.
@@ -142,92 +289,189 @@ impl<'a> Mapper<'a> {
         // The game's view (id 0), at the window's top-left; zoomed out the
         // same art at half size (§3), drawn so by the renderer.
         let downscale = if view.zoomed_out { 2 } else { 1 };
-        scene.view_mut(GAME_VIEW).view =
-            View { camera_x: view.camera_x, camera_y: view.camera_y, zoom: (1, 1), viewport, cull: Some(cull), downscale, hidden_categories: world.clean_map, ..Default::default() };
+        View {
+            camera_x: view.camera_x,
+            camera_y: view.camera_y,
+            zoom: (1, 1),
+            viewport,
+            cull: Some(cull),
+            downscale,
+            hidden_categories: world.clean_map,
+            ..Default::default()
+        }
+    }
+
+    /// Recomputes every map cell layer (excluding `unit_*` and `fog_edge`) for
+    /// one lattice cell `(col, row)`. When `clear_first` is true, existing map
+    /// layer entries at `(col, row)` are cleared to 0 before rewriting.
+    pub fn update_cell(&self, scene: &mut Scene, world: &Civ3World, view: &Civ3View, col: u32, row: u32, clear_first: bool) {
+        let lk = &self.lookup;
+        if clear_first {
+            for &li in &lk.map_cell_layers {
+                scene.set(li, col, row, 0);
+                scene.set_phase(li, col, row, 0);
+                scene.set_offset(li, col, row, (0, 0));
+            }
+        }
+        let (x, y) = (2 * col as i32 + (row as i32 & 1), row as i32);
+        let tile = world.tile(x, y);
+        // Vertex layers: the vertex above this tile, (x, y - 1). Above
+        // the top row of a map that does not wrap vertically there is
+        // none: the game skips cells outside the map (§5.2; polar
+        // caps fill the gap).
+        let off_map = y == 0 && !world.wrap_y;
+        let terrain = if off_map { None } else { rules::terrain_vertex(world, x, y - 1) };
+        if let (Some(t_layer), Some(ti)) = (lk.terrain, terrain) {
+            let landmark = rules::landmark_vertex(world, x, y - 1);
+            let fast_val = usize::try_from(ti)
+                .ok()
+                .and_then(|idx| if landmark { lk.lm_terrain.get(idx) } else { lk.std_terrain.get(idx) })
+                .copied()
+                .unwrap_or(0);
+            if fast_val != 0 {
+                scene.set(t_layer, col, row, fast_val);
+            } else {
+                let array = if landmark { "LM_Terrain_Images" } else { "Std_Terrain_Images" };
+                self.put_idx(scene, Some(t_layer), "terrain", col, row, Some(format!("{array}/{ti}")));
+            }
+        }
+        self.put_idx(scene, lk.polar_cap, "polar_cap", col, row, rules::polar_cap(world, x, y - 1));
+        let river = if off_map { rules::VertexRiver::default() } else { rules::vertex_river(world, x, y - 1) };
+        self.put_idx(scene, lk.flood_plain, "flood_plain", col, row, river.flood_plain);
+        if river.under_objects {
+            self.put_idx(scene, lk.rivers_under, "rivers_under", col, row, river.river);
+        } else {
+            self.put_idx(scene, lk.rivers_over, "rivers_over", col, row, river.river);
+        }
+        // (The fog of war is drawn there, measured: the player's;
+        // a city screen's in slots of its own, `city_fog`.)
+        self.put_idx(scene, lk.fog, "fog", col, row, rules::fog_with(world, None, x, y - 1));
+        // Tile layers.
+        if tile.is_none() {
+            return;
+        }
+        // C3X's districts (drawn instead of the tile's buildings, and in
+        // its resources' place), as slices of their art.
+        if !world.districts.is_empty() {
+            let stages = crate::districts::stages(world, x, y, view.zoomed_out);
+            let slice = |d: Option<&crate::districts::DistrictDraw>| d.map(|d| crate::district_art::Slice::of(d).sprite());
+            // A district drawn over a resource must not merge its
+            // resource/shadow into the building category. Preserve
+            // their original order in separate resource layers.
+            let separate = lk.district_under.first().copied().flatten().is_some();
+            let before = if separate { stages.building_resources } else { 0 };
+            for (i, layer) in crate::district_art::UNDER_RESOURCE_LAYERS.iter().enumerate().filter(|(i, _)| *i < before) {
+                self.put_idx(scene, lk.district_under[i], layer, col, row, slice(stages.buildings.get(i)));
+            }
+            for (i, layer) in crate::district_art::LAYERS.iter().enumerate() {
+                self.put_idx(scene, lk.district_layers[i], layer, col, row, slice(stages.buildings.get(before + i)));
+            }
+            for (i, layer) in crate::district_art::RESOURCE_LAYERS.iter().enumerate() {
+                self.put_idx(scene, lk.district_res[i], layer, col, row, slice(stages.resources.get(i)));
+            }
+        }
+        if tile.is_some_and(|t| t.terrain() == rules::terrain::HILLS) && lk.hills.is_some() {
+            self.put_idx(scene, lk.hills, "hills", col, row, rules::mountain(world, x, y));
+        } else {
+            self.put_idx(scene, lk.mountain, "mountain", col, row, rules::mountain(world, x, y));
+        }
+        self.put_idx(scene, lk.irrigation, "irrigation", col, row, rules::irrigation(world, x, y));
+        self.put_idx(scene, lk.tnt, "tnt", col, row, rules::tnt(world, x, y));
+        // C3X's draw_forests_over_roads_and_railroads: a forest with a road
+        // is drawn after the road instead, and again after the railroad.
+        let (road, rail) = rules::roads(world, x, y);
+        let forest = rules::forest(world, x, y);
+        let over_roads = world.district_configs.flags.forests_over_roads
+            && tile.is_some_and(|t| t.terrain() == rules::terrain::FOREST)
+            && road.is_some();
+        self.put_idx(scene, lk.forest, "forest", col, row, forest.clone().filter(|_| !over_roads));
+        // A border's darkening and coloured texels are drawn as two
+        // layers (they do not overlap, so the order between them
+        // does not matter).
+        const DIRS: [&str; 4] = ["nw", "ne", "sw", "se"];
+        for (d, border) in rules::borders(world, x, y).into_iter().enumerate() {
+            let Some((colors, index)) = border else { continue };
+            if let Some(shade_layer) = lk.border_shade[d] {
+                let fast = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| lk.border_shade_vals[d].get(i))
+                    .copied()
+                    .unwrap_or(0);
+                if fast != 0 {
+                    scene.set(shade_layer, col, row, fast);
+                } else {
+                    self.put(scene, &format!("border_{}_shade", DIRS[d]), col, row, Some(format!("Territory_Shade/{index}")));
+                }
+            }
+            if let Some(b_layer) = lk.border[d] {
+                let fast = usize::try_from(colors)
+                    .ok()
+                    .zip(usize::try_from(index).ok())
+                    .and_then(|(c, i)| lk.border_vals.get(c)?.get(d)?.get(i))
+                    .copied()
+                    .unwrap_or(0);
+                if fast != 0 {
+                    scene.set(b_layer, col, row, fast);
+                } else {
+                    let palette = self.compiled.palette(&format!("ntp@{colors}")).unwrap_or(0);
+                    self.put_in(scene, &format!("border_{}", DIRS[d]), col, row, Some(format!("Territory_Images/{index}")), palette);
+                }
+            }
+        }
+        self.put_idx(scene, lk.road, "road", col, row, road);
+        self.put_idx(scene, lk.forest_over_road, "forest_over_road", col, row, forest.clone().filter(|_| over_roads));
+        self.put_idx(scene, lk.railroad, "railroad", col, row, rail.clone());
+        self.put_idx(scene, lk.forest_over_railroad, "forest_over_railroad", col, row, forest.filter(|_| over_roads && rail.is_some()));
+        self.put_idx(scene, lk.city, "city", col, row, rules::city(world, x, y));
+        // The map grid (Ctrl+G), when it is on.
+        self.put_idx(scene, lk.grid, "grid", col, row, crate::targeting::grid_cell(world, (x, y), view.zoomed_out));
+        self.put_idx(scene, lk.victory_location, "victory_location", col, row, rules::victory_location(world, x, y));
+        for (layer, sprite) in rules::terrain_buildings(world, x, y).into_iter().chain(rules::pollution(world, x, y)) {
+            self.put(scene, layer, col, row, Some(sprite));
+        }
+        if let Some((shadow, icon)) = rules::resource(world, x, y) {
+            self.put_idx(scene, lk.resource_shadow, "resource_shadow", col, row, Some(shadow));
+            self.put_idx(scene, lk.resource, "resource", col, row, Some(icon));
+        }
+    }
+
+    /// Builds the scene for `world` with the game's view (`view`, in a
+    /// viewport of `viewport` pixels; (0, 0): the whole window) as view
+    /// [`GAME_VIEW`].
+    pub fn scene(&self, world: &Civ3World, view: &Civ3View, viewport: (u32, u32), tick: u32) -> Scene {
+        let shape = Self::map_shape(world);
+        let mut scene = Scene::empty_with(shape, self.compiled.layers.iter().map(|l| (l.per_cell_phase, l.per_cell_offset)));
+        scene.tick = tick;
+        scene.view_mut(GAME_VIEW).view = Self::game_view_of(world, view, viewport);
 
         for row in 0..shape.rows {
             for col in 0..shape.cols {
-                let (x, y) = (2 * col as i32 + (row as i32 & 1), row as i32);
-                let tile = world.tile(x, y);
-                // Vertex layers: the vertex above this tile, (x, y - 1). Above
-                // the top row of a map that does not wrap vertically there is
-                // none: the game skips cells outside the map (§5.2; polar
-                // caps fill the gap).
-                let off_map = y == 0 && !world.wrap_y;
-                let terrain = if off_map { None } else { rules::terrain_vertex(world, x, y - 1) };
-                let array = if rules::landmark_vertex(world, x, y - 1) { "LM_Terrain_Images" } else { "Std_Terrain_Images" };
-                self.put(&mut scene, "terrain", col, row, terrain.map(|i| format!("{array}/{i}")));
-                self.put(&mut scene, "polar_cap", col, row, rules::polar_cap(world, x, y - 1));
-                let river = if off_map { rules::VertexRiver::default() } else { rules::vertex_river(world, x, y - 1) };
-                self.put(&mut scene, "flood_plain", col, row, river.flood_plain);
-                let layer = if river.under_objects { "rivers_under" } else { "rivers_over" };
-                self.put(&mut scene, layer, col, row, river.river);
-                // (The fog of war is drawn there, measured: the player's;
-                // a city screen's in slots of its own, `city_fog`.)
-                self.put(&mut scene, "fog", col, row, rules::fog_with(world, None, x, y - 1));
-                // Tile layers.
-                if tile.is_none() {
-                    continue;
-                }
-                // C3X's districts (drawn instead of the tile's buildings, and in
-                // its resources' place), as slices of their art.
-                if !world.districts.is_empty() {
-                    let stages = crate::districts::stages(world, x, y, view.zoomed_out);
-                    let slice = |d: Option<&crate::districts::DistrictDraw>| d.map(|d| crate::district_art::Slice::of(d).sprite());
-                    // A district drawn over a resource must not merge its
-                    // resource/shadow into the building category. Preserve
-                    // their original order in separate resource layers.
-                    let separate = self.compiled.layer_index(crate::district_art::UNDER_RESOURCE_LAYERS[0]).is_some();
-                    let before = if separate { stages.building_resources } else { 0 };
-                    for (i, layer) in crate::district_art::UNDER_RESOURCE_LAYERS.iter().enumerate().filter(|(i, _)| *i < before) {
-                        self.put(&mut scene, layer, col, row, slice(stages.buildings.get(i)));
-                    }
-                    for (i, layer) in crate::district_art::LAYERS.iter().enumerate() {
-                        self.put(&mut scene, layer, col, row, slice(stages.buildings.get(before + i)));
-                    }
-                    for (i, layer) in crate::district_art::RESOURCE_LAYERS.iter().enumerate() {
-                        self.put(&mut scene, layer, col, row, slice(stages.resources.get(i)));
-                    }
-                }
-                let mountain_layer = if tile.is_some_and(|t| t.terrain() == rules::terrain::HILLS) && self.compiled.layer_index("hills").is_some() { "hills" } else { "mountain" };
-                self.put(&mut scene, mountain_layer, col, row, rules::mountain(world, x, y));
-                self.put(&mut scene, "irrigation", col, row, rules::irrigation(world, x, y));
-                self.put(&mut scene, "tnt", col, row, rules::tnt(world, x, y));
-                // C3X's draw_forests_over_roads_and_railroads: a forest with a road
-                // is drawn after the road instead, and again after the railroad.
-                let (road, rail) = rules::roads(world, x, y);
-                let forest = rules::forest(world, x, y);
-                let over_roads = world.district_configs.flags.forests_over_roads && tile.is_some_and(|t| t.terrain() == rules::terrain::FOREST) && road.is_some();
-                self.put(&mut scene, "forest", col, row, forest.clone().filter(|_| !over_roads));
-                // A border's darkening and coloured texels are drawn as two
-                // layers (they do not overlap, so the order between them
-                // does not matter).
-                for (dir, border) in ["nw", "ne", "sw", "se"].into_iter().zip(rules::borders(world, x, y)) {
-                    let Some((colors, index)) = border else { continue };
-                    self.put(&mut scene, &format!("border_{dir}_shade"), col, row, Some(format!("Territory_Shade/{index}")));
-                    let palette = self.compiled.palette(&format!("ntp@{colors}")).unwrap_or(0);
-                    self.put_in(&mut scene, &format!("border_{dir}"), col, row, Some(format!("Territory_Images/{index}")), palette);
-                }
-                self.put(&mut scene, "road", col, row, road);
-                self.put(&mut scene, "forest_over_road", col, row, forest.clone().filter(|_| over_roads));
-                self.put(&mut scene, "railroad", col, row, rail.clone());
-                self.put(&mut scene, "forest_over_railroad", col, row, forest.filter(|_| over_roads && rail.is_some()));
-                self.put(&mut scene, "city", col, row, rules::city(world, x, y));
-                // The map grid (Ctrl+G), when it is on.
-                self.put(&mut scene, "grid", col, row, crate::targeting::grid_cell(world, (x, y), view.zoomed_out));
-                self.put(&mut scene, "victory_location", col, row, rules::victory_location(world, x, y));
-                for (layer, sprite) in rules::terrain_buildings(world, x, y).into_iter().chain(rules::pollution(world, x, y)) {
-                    self.put(&mut scene, layer, col, row, Some(sprite));
-                }
-                if let Some((shadow, icon)) = rules::resource(world, x, y) {
-                    self.put(&mut scene, "resource_shadow", col, row, Some(shadow));
-                    self.put(&mut scene, "resource", col, row, Some(icon));
-                }
+                self.update_cell(&mut scene, world, view, col, row, false);
             }
         }
         self.edge_fog(&mut scene, world, None);
         self.city_fog(&mut scene, world);
         scene
+    }
+
+    /// Updates one row's `fog_edge` cell and returns its `(col, row)` if
+    /// `fog_edge` is active on this non-wrapping map.
+    fn update_edge_fog_row(&self, scene: &mut Scene, world: &Civ3World, focus: Option<i32>, row: u32, clear_first: bool) -> Option<(u32, u32)> {
+        if scene.shape.cols == 0 || row >= scene.shape.rows {
+            return None;
+        }
+        let layer = self.lookup.fog_edge.filter(|_| !world.wrap_x)?;
+        let (col, vx, dx) = if row & 1 != 0 {
+            (0, -1, -128)
+        } else {
+            (scene.shape.cols - 1, world.width, 128)
+        };
+        if clear_first {
+            scene.set(layer, col, row, 0);
+        }
+        self.put_idx(scene, Some(layer), "fog_edge", col, row, rules::fog_with(world, focus, vx, row as i32 - 1));
+        scene.set_offset(layer, col, row, (dx, 0));
+        Some((col, row))
     }
 
     /// The fog sweep visits odd vertices outside the map too, unlike the
@@ -237,17 +481,20 @@ impl<'a> Mapper<'a> {
     /// on maps that wrap vertically without changing the map's dimensions.
     /// As the city screen of city `focus` shows it (`None`: the player's).
     fn edge_fog(&self, scene: &mut Scene, world: &Civ3World, focus: Option<i32>) {
-        if scene.shape.cols == 0 { return; }
-        let Some(layer) = self.compiled.layer_index("fog_edge").filter(|_| !world.wrap_x) else { return };
-        for row in 0..scene.shape.rows {
-            let (col, vx, dx) = if row & 1 != 0 {
-                (0, -1, -128)
-            } else {
-                (scene.shape.cols - 1, world.width, 128)
-            };
-            self.put(scene, "fog_edge", col, row, rules::fog_with(world, focus, vx, row as i32 - 1));
-            scene.set_offset(layer, col, row, (dx, 0));
+        if scene.shape.cols == 0 || self.lookup.fog_edge.filter(|_| !world.wrap_x).is_none() {
+            return;
         }
+        for row in 0..scene.shape.rows {
+            self.update_edge_fog_row(scene, world, focus, row, false);
+        }
+    }
+
+    /// Refreshes `scene.slots` and `scene.bindings` for the open city screen's
+    /// fog of war (`None` clears them).
+    fn refresh_city_fog(&self, scene: &mut Scene, world: &Civ3World) {
+        scene.slots.clear();
+        scene.bindings.clear();
+        self.city_fog(scene, world);
     }
 
     /// The open city screen's fog of war (its city's own tiles lit, the
@@ -284,6 +531,419 @@ impl<'a> Mapper<'a> {
         if !binding.slots.is_empty() {
             scene.bindings.push(binding);
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MapGlobalKey {
+    width: i32,
+    height: i32,
+    wrap_x: bool,
+    wrap_y: bool,
+    seed: u32,
+    flags: u32,
+    player: i32,
+    debug_mode_bits: u32,
+    preferences: u32,
+    grid: bool,
+    zoomed_out: bool,
+    map_art_generation: u64,
+    layer_count: usize,
+    resource_icons: Vec<i32>,
+    resource_visible: Vec<bool>,
+    eras: Vec<i32>,
+    color_tables: Vec<i32>,
+    capitals: Vec<i32>,
+    races: Vec<i32>,
+    culture_groups: Vec<i32>,
+    max_town: i32,
+    max_city: i32,
+    governments: Vec<i32>,
+    wall_buildings: Vec<WallBuilding>,
+    icon_buildings: Vec<IconBuilding>,
+    free_improvements: Vec<Vec<i32>>,
+    improvements: Vec<Civ3Improvement>,
+    relations: Vec<civ3_sys::world::Relation>,
+    outposts: Vec<(i32, i32)>,
+    district_configs: Arc<civ3_sys::c3x::DistrictConfigs>,
+    districts: Vec<civ3_sys::c3x::District>,
+}
+
+impl MapGlobalKey {
+    fn of(world: &Civ3World, view: &Civ3View, map_art_generation: u64, layer_count: usize) -> Self {
+        Self {
+            width: world.width,
+            height: world.height,
+            wrap_x: world.wrap_x,
+            wrap_y: world.wrap_y,
+            seed: world.seed,
+            flags: world.flags,
+            player: world.player,
+            debug_mode_bits: world.debug_mode_bits,
+            preferences: world.preferences,
+            grid: world.targeting.grid,
+            zoomed_out: view.zoomed_out,
+            map_art_generation,
+            layer_count,
+            resource_icons: world.resource_icons.clone(),
+            resource_visible: world.resource_visible.clone(),
+            eras: world.eras.clone(),
+            color_tables: world.color_tables.clone(),
+            capitals: world.capitals.clone(),
+            races: world.races.clone(),
+            culture_groups: world.culture_groups.clone(),
+            max_town: world.max_town,
+            max_city: world.max_city,
+            governments: world.governments.clone(),
+            wall_buildings: world.wall_buildings.clone(),
+            icon_buildings: world.icon_buildings.clone(),
+            free_improvements: world.free_improvements.clone(),
+            improvements: world.improvements.clone(),
+            relations: world.relations.clone(),
+            outposts: world.outposts.clone(),
+            district_configs: Arc::clone(&world.district_configs),
+            districts: world.districts.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CityVisual {
+    id: i32,
+    x: i32,
+    y: i32,
+    civ: i32,
+    size: i32,
+    improvements: [u8; 32],
+    wonder_in_production: Option<i32>,
+}
+
+impl CityVisual {
+    fn of(c: &Civ3City) -> Self {
+        Self {
+            id: c.id,
+            x: c.x,
+            y: c.y,
+            civ: c.civ,
+            size: c.size,
+            improvements: c.improvements,
+            wonder_in_production: c.wonder_in_production,
+        }
+    }
+}
+
+/// Appends every lattice cell `(col, row)` whose tile-centered or
+/// vertex-centered map layers can be affected by a mutation at tile `(tx, ty)`.
+pub fn affected_cells_for_tile(
+    tx: i32,
+    ty: i32,
+    width: i32,
+    height: i32,
+    wrap_x: bool,
+    wrap_y: bool,
+    shape: WorldShape,
+    out: &mut Vec<(u32, u32)>,
+) {
+    if width <= 0 || height <= 0 || shape.cols == 0 || shape.rows == 0 {
+        return;
+    }
+    const OFFSETS: [(i32, i32); 9] = [
+        (0, 0),
+        (0, -2),
+        (1, -1),
+        (2, 0),
+        (1, 1),
+        (0, 2),
+        (-1, 1),
+        (-2, 0),
+        (-1, -1),
+    ];
+    for (dx, dy) in OFFSETS {
+        let mut x = tx + dx;
+        let mut y = ty + dy;
+        if wrap_x {
+            x = x.rem_euclid(width);
+        } else if !(0..width).contains(&x) {
+            continue;
+        }
+        if wrap_y {
+            y = y.rem_euclid(height);
+        } else if !(0..shape.rows as i32).contains(&y) {
+            continue;
+        }
+        if (x + y) & 1 != 0 {
+            continue;
+        }
+        let col = (x / 2) as u32;
+        let row = y as u32;
+        if col < shape.cols && row < shape.rows {
+            out.push((col, row));
+        }
+    }
+}
+
+/// Persistent map scene maintained incrementally across publish rounds.
+///
+/// Eliminates per-round 3.2 MiB `still_world` clones, 5–8 MiB `Scene` clones,
+/// 32,768-tile rebuilds on single-tile changes, and 1.15M-cell `updates_since`
+/// scans by tracking dirty tiles and unit layer cells in place.
+#[derive(Default)]
+pub struct IncrementalMap {
+    global_key: Option<MapGlobalKey>,
+    prev_tiles: Vec<Civ3Tile>,
+    prev_city_visuals: Vec<CityVisual>,
+    prev_cities: Vec<Civ3City>,
+    prev_civ_adjectives: Vec<String>,
+    prev_focus_city: Option<i32>,
+    working_scene: Scene,
+    prev_unit_cells: Vec<(u32, u32, u32)>,
+    pending_dirty_cells: Vec<(u32, u32)>,
+    pending_full_diff: bool,
+    map_revision: u64,
+    label_revision: u64,
+}
+
+impl IncrementalMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Synchronizes map layers, `fog_edge`, and `city_fog` with `(world, view)`
+    /// without cloning `world.tiles` or rebuilding untouched cells. Returns
+    /// `(map_revision, label_revision)` for downstream minimap/label memos.
+    pub fn sync(
+        &mut self,
+        world: &Civ3World,
+        view: &Civ3View,
+        map_art_generation: u64,
+        mapper: &Mapper<'_>,
+    ) -> (u64, u64) {
+        let key = MapGlobalKey::of(world, view, map_art_generation, mapper.compiled.layers.len());
+        let needs_full = self.global_key.as_ref() != Some(&key) || self.prev_tiles.len() != world.tiles.len();
+        if needs_full {
+            self.working_scene = mapper.scene(world, view, (0, 0), 0);
+            self.global_key = Some(key);
+            self.prev_tiles.clone_from(&world.tiles);
+            self.prev_city_visuals = world.cities.iter().map(CityVisual::of).collect();
+            self.prev_cities.clone_from(&world.cities);
+            self.prev_civ_adjectives.clone_from(&world.civ_adjectives);
+            self.prev_focus_city = world.focus_city;
+            self.prev_unit_cells.clear();
+            self.pending_dirty_cells.clear();
+            self.pending_full_diff = true;
+            self.map_revision = self.map_revision.wrapping_add(1).max(1);
+            self.label_revision = self.label_revision.wrapping_add(1).max(1);
+            return (self.map_revision, self.label_revision);
+        }
+
+        // Incremental path: compare tiles in one tight linear scan.
+        let per_row = (world.width / 2).max(1);
+        let mut changed_coords: Vec<(i32, i32)> = Vec::new();
+        for (idx, (old, new)) in self.prev_tiles.iter_mut().zip(&world.tiles).enumerate() {
+            if *old != *new {
+                *old = *new;
+                let row = idx as i32 / per_row;
+                let col = idx as i32 % per_row;
+                changed_coords.push((col * 2 + (row & 1), row));
+            }
+        }
+
+        // Compare city visual tuples (typically ~10–150 cities).
+        let new_visuals: Vec<CityVisual> = world.cities.iter().map(CityVisual::of).collect();
+        if new_visuals != self.prev_city_visuals {
+            let old_by_id: HashMap<i32, &CityVisual> = self.prev_city_visuals.iter().map(|c| (c.id, c)).collect();
+            let new_by_id: HashMap<i32, &CityVisual> = new_visuals.iter().map(|c| (c.id, c)).collect();
+            let mut changed_city_areas: Vec<i16> = Vec::new();
+            for c in &new_visuals {
+                match old_by_id.get(&c.id) {
+                    Some(prev) if *prev == c => {}
+                    Some(prev) => {
+                        changed_coords.push((prev.x, prev.y));
+                        changed_coords.push((c.x, c.y));
+                        if prev.improvements != c.improvements && let Ok(id) = i16::try_from(c.id) {
+                            changed_city_areas.push(id);
+                        }
+                    }
+                    None => {
+                        changed_coords.push((c.x, c.y));
+                        if let Ok(id) = i16::try_from(c.id) {
+                            changed_city_areas.push(id);
+                        }
+                    }
+                }
+            }
+            for prev in &self.prev_city_visuals {
+                if !new_by_id.contains_key(&prev.id) {
+                    changed_coords.push((prev.x, prev.y));
+                    if let Ok(id) = i16::try_from(prev.id) {
+                        changed_city_areas.push(id);
+                    }
+                }
+            }
+            if !changed_city_areas.is_empty() && !world.districts.is_empty() {
+                for (idx, tile) in world.tiles.iter().enumerate() {
+                    if changed_city_areas.contains(&tile.city_area) {
+                        let row = idx as i32 / per_row;
+                        let col = idx as i32 % per_row;
+                        changed_coords.push((col * 2 + (row & 1), row));
+                    }
+                }
+            }
+            self.prev_city_visuals = new_visuals;
+        }
+
+        let mut label_changed = false;
+        if self.prev_cities != world.cities {
+            self.prev_cities.clone_from(&world.cities);
+            label_changed = true;
+        }
+        if self.prev_civ_adjectives != world.civ_adjectives {
+            self.prev_civ_adjectives.clone_from(&world.civ_adjectives);
+            label_changed = true;
+        }
+
+        if !changed_coords.is_empty() {
+            let shape = self.working_scene.shape;
+            let mut dirty_cells: Vec<(u32, u32)> = Vec::with_capacity(changed_coords.len() * 9);
+            let mut edge_rows: Vec<u32> = Vec::new();
+            for &(tx, ty) in &changed_coords {
+                affected_cells_for_tile(tx, ty, world.width, world.height, world.wrap_x, world.wrap_y, shape, &mut dirty_cells);
+                if !world.wrap_x && (tx <= 1 || tx >= world.width - 2) {
+                    for dr in -1..=2 {
+                        let r = if world.wrap_y && world.height > 0 {
+                            (ty + dr).rem_euclid(world.height) as u32
+                        } else if (0..shape.rows as i32).contains(&(ty + dr)) {
+                            (ty + dr) as u32
+                        } else {
+                            continue;
+                        };
+                        edge_rows.push(r);
+                    }
+                }
+            }
+            dirty_cells.sort_unstable();
+            dirty_cells.dedup();
+            for &(col, row) in &dirty_cells {
+                mapper.update_cell(&mut self.working_scene, world, view, col, row, true);
+            }
+            if !edge_rows.is_empty() {
+                edge_rows.sort_unstable();
+                edge_rows.dedup();
+                for row in edge_rows {
+                    if let Some(cell) = mapper.update_edge_fog_row(&mut self.working_scene, world, None, row, true) {
+                        dirty_cells.push(cell);
+                    }
+                }
+            }
+            if !self.pending_full_diff {
+                self.pending_dirty_cells.extend(dirty_cells);
+            }
+            self.map_revision = self.map_revision.wrapping_add(1).max(1);
+            label_changed = true;
+            self.prev_focus_city = world.focus_city;
+            if world.focus_city.is_some() || !self.working_scene.slots.is_empty() {
+                mapper.refresh_city_fog(&mut self.working_scene, world);
+            }
+        } else if self.prev_focus_city != world.focus_city {
+            self.prev_focus_city = world.focus_city;
+            mapper.refresh_city_fog(&mut self.working_scene, world);
+            self.map_revision = self.map_revision.wrapping_add(1).max(1);
+        }
+
+        if label_changed {
+            self.label_revision = self.label_revision.wrapping_add(1).max(1);
+        }
+        (self.map_revision, self.label_revision)
+    }
+
+    /// Clears only the previous frame's unit layer cells and transient
+    /// per-frame fields (keeping map layers, slots, and bindings intact),
+    /// refreshes `GAME_VIEW`, and returns a mutable reference to the persistent
+    /// working [`Scene`].
+    pub fn begin_frame(&mut self, world: &Civ3World, view: &Civ3View, viewport: (u32, u32), tick: u32) -> &mut Scene {
+        for (layer, col, row) in self.prev_unit_cells.drain(..) {
+            let li = layer as usize;
+            if li < self.working_scene.layers.len() {
+                self.working_scene.set(li, col, row, 0);
+                self.working_scene.set_phase(li, col, row, 0);
+                self.working_scene.set_offset(li, col, row, (0, 0));
+            }
+            if !self.pending_full_diff {
+                self.pending_dirty_cells.push((col, row));
+            }
+        }
+        self.working_scene.sprites.clear();
+        self.working_scene.sprite_lifetimes.clear();
+        self.working_scene.motions.clear();
+        self.working_scene.views.clear();
+        self.working_scene.zooms.clear();
+        self.working_scene.focus = None;
+        self.working_scene.focus_motion = None;
+        self.working_scene.camera_focus = None;
+        self.working_scene.camera_arrival = None;
+        self.working_scene.map_wheel_step = (0, 0);
+        self.working_scene.minimap = None;
+        self.working_scene.patches.clear();
+        self.working_scene.settings = None;
+        self.working_scene.settings_preview = None;
+        self.working_scene.interface = Default::default();
+        self.working_scene.interactables.clear();
+        self.working_scene.cursor = Default::default();
+        self.working_scene.cursor_at = None;
+        self.working_scene.screen_size = (0, 0);
+        self.working_scene.looks.clear();
+        self.working_scene.tick = tick;
+        self.working_scene.view_mut(GAME_VIEW).view = Mapper::game_view_of(world, view, viewport);
+        &mut self.working_scene
+    }
+
+    /// Records every unit layer cell written by `units::place_sliding` (read
+    /// directly from `working_scene.motions`) so the next frame can clear only
+    /// those cells and the incremental publisher diffs only those coordinates.
+    pub fn record_unit_cells(&mut self) {
+        self.prev_unit_cells.clear();
+        for m in &self.working_scene.motions {
+            for &(layer, col, row) in &m.cells {
+                self.prev_unit_cells.push((layer, col, row));
+                if !self.pending_full_diff {
+                    self.pending_dirty_cells.push((col, row));
+                }
+            }
+        }
+    }
+
+    pub fn scene_mut(&mut self) -> &mut Scene {
+        &mut self.working_scene
+    }
+
+    pub fn scene(&self) -> &Scene {
+        &self.working_scene
+    }
+
+    /// Returns `(&mut working_scene, dirty_cells)` for `Presenter::publish_incremental`.
+    /// `None` requests a full layout/layer diff (first map frame, global rebuild,
+    /// or returning from Title/Preview).
+    pub fn publish_parts(&mut self) -> (&mut Scene, Option<&[(u32, u32)]>) {
+        if self.pending_full_diff {
+            (&mut self.working_scene, None)
+        } else {
+            self.pending_dirty_cells.sort_unstable();
+            self.pending_dirty_cells.dedup();
+            (&mut self.working_scene, Some(&self.pending_dirty_cells))
+        }
+    }
+
+    /// Marks the accumulated dirty cells as accepted by the renderer.
+    pub fn mark_published(&mut self) {
+        self.pending_dirty_cells.clear();
+        self.pending_full_diff = false;
+    }
+
+    /// Forces the next map publication to perform a full diff against `sent`
+    /// (called after a non-map Title or Preview scene replaces the sent scene).
+    pub fn mark_unsent(&mut self) {
+        self.pending_full_diff = true;
+        self.pending_dirty_cells.clear();
     }
 }
 
@@ -736,6 +1396,297 @@ mod edge_fog_tests {
         overlay_screen_sprites(&mut with_under);
         overlay_menus(&mut with_under, vec![under(4)]);
         assert_eq!(with_under.view(GAME_VIEW).expect("GAME_VIEW created for under-pass sprites").overlay.len(), 2);
+    }
+
+    #[test]
+    fn incremental_map_and_dirty_diff_match_full_rebuild_across_mutations_and_busy_retries() {
+        use crate::rules::overlay;
+        use crate::world::Civ3City;
+
+        struct SolidOnly;
+        impl render_desc::ImageLoader for SolidOnly {
+            fn load(&self, _: &str, _: &toml::Table) -> Result<Vec<RgbaImage>, String> {
+                panic!("synthetic solid fixture")
+            }
+            fn palette(&self, _: &str, _: &toml::Table) -> Result<Vec<[u8; 4]>, String> {
+                Ok(vec![[200, 40, 40, 255]; 256])
+            }
+        }
+        // Build a compact multi-layer compiled description exercising vertex
+        // layers (terrain, fog, fog_edge, rivers), tile layers (hills, mountain,
+        // road, railroad, irrigation, borders, city, grid), and unit layers.
+        let desc = r#"
+            [grid]
+            layout = "staggered"
+            step = [64, 32]
+            [palettes."ntp@0"]
+            source = "solid:200,40,40,255:16x16"
+            [palettes."ntp@1"]
+            source = "solid:40,40,200,255:16x16"
+            [images.t]
+            source = "solid:80,160,60,255:81x9"
+            [sheets.t]
+            image = "t"
+            cell = [1, 1]
+            grid = [81, 9]
+            group = "Std_Terrain_Images"
+            [images.f]
+            source = "solid:10,10,10,255:81x1"
+            [sheets.f]
+            image = "f"
+            cell = [1, 1]
+            grid = [81, 1]
+            group = "Fog_Of_War_Images"
+            [images.r]
+            source = "solid:150,120,80,255:256x1"
+            [sheets.r]
+            image = "r"
+            cell = [1, 1]
+            grid = [256, 1]
+            group = "Roads_Images"
+            [images.rr]
+            source = "solid:60,60,60,255:272x1"
+            [sheets.rr]
+            image = "rr"
+            cell = [1, 1]
+            grid = [272, 1]
+            group = "Railroads_Images"
+            [images.irr]
+            source = "solid:40,180,90,255:16x1"
+            [sheets.irr]
+            image = "irr"
+            cell = [1, 1]
+            grid = [16, 1]
+            group = "Irrigation_Images"
+            [images.m]
+            source = "solid:120,120,120,255:16x1"
+            [sheets.m]
+            image = "m"
+            cell = [1, 1]
+            grid = [16, 1]
+            group = "Mountains_Images"
+            [images.h]
+            source = "solid:120,160,80,255:16x1"
+            [sheets.h]
+            image = "h"
+            cell = [1, 1]
+            grid = [16, 1]
+            group = "Hills_Images"
+            [images.b]
+            source = "solid:255,255,255,255:8x1"
+            [sheets.b]
+            image = "b"
+            cell = [1, 1]
+            grid = [8, 1]
+            group = "Territory_Images"
+            [images.bs]
+            source = "solid:20,20,20,255:8x1"
+            [sheets.bs]
+            image = "bs"
+            cell = [1, 1]
+            grid = [8, 1]
+            group = "Territory_Shade"
+            [images.c]
+            source = "solid:220,200,140,255:12x1"
+            [sheets.c]
+            image = "c"
+            cell = [1, 1]
+            grid = [12, 1]
+            group = "Cities@rAMER"
+            [images.u]
+            source = "solid:255,0,255,255:4x1"
+            [sheets.u]
+            image = "u"
+            cell = [1, 1]
+            grid = [4, 1]
+            group = "UnitArt@test"
+            [[layers]]
+            name = "terrain"
+            sets = ["Std_Terrain_Images/*"]
+            [[layers]]
+            name = "hills"
+            sets = ["Hills_Images/*"]
+            [[layers]]
+            name = "mountain"
+            sets = ["Mountains_Images/*"]
+            [[layers]]
+            name = "irrigation"
+            sets = ["Irrigation_Images/*"]
+            [[layers]]
+            name = "border_nw_shade"
+            sets = ["Territory_Shade/*"]
+            [[layers]]
+            name = "border_ne_shade"
+            sets = ["Territory_Shade/*"]
+            [[layers]]
+            name = "border_sw_shade"
+            sets = ["Territory_Shade/*"]
+            [[layers]]
+            name = "border_se_shade"
+            sets = ["Territory_Shade/*"]
+            [[layers]]
+            name = "border_nw"
+            sets = ["Territory_Images/*"]
+            [[layers]]
+            name = "border_ne"
+            sets = ["Territory_Images/*"]
+            [[layers]]
+            name = "border_sw"
+            sets = ["Territory_Images/*"]
+            [[layers]]
+            name = "border_se"
+            sets = ["Territory_Images/*"]
+            [[layers]]
+            name = "road"
+            sets = ["Roads_Images/*"]
+            [[layers]]
+            name = "railroad"
+            sets = ["Railroads_Images/*"]
+            [[layers]]
+            name = "city"
+            sets = ["Cities@rAMER/*"]
+            [[layers]]
+            name = "unit_body"
+            per_cell_phase = true
+            per_cell_offset = true
+            sets = ["UnitArt@test/*"]
+            [[layers]]
+            name = "fog"
+            sets = ["Fog_Of_War_Images/*"]
+            [[layers]]
+            name = "fog_edge"
+            per_cell_offset = true
+            sets = ["Fog_Of_War_Images/*"]
+        "#;
+        let compiled = render_desc::Description::parse(desc).unwrap().compile(&SolidOnly, 512).unwrap();
+        let mapper = Mapper::new(&compiled);
+        let unit_layer = compiled.layer_index("unit_body").unwrap();
+        let unit_val = compiled.value("unit_body", "UnitArt@test/0").unwrap();
+        let view = Civ3View::default();
+
+        for (wrap_x, wrap_y) in [(false, false), (true, false), (true, true)] {
+            let mut world = Civ3World {
+                player: 1,
+                width: 8,
+                height: 8,
+                wrap_x,
+                wrap_y,
+                eras: vec![0; 4],
+                color_tables: vec![0, 1, 0, 1],
+                capitals: vec![-1; 4],
+                races: vec![0; 4],
+                culture_groups: vec![0; 4],
+                max_town: 6,
+                max_city: 12,
+                governments: vec![0; 4],
+                tiles: vec![
+                    Civ3Tile {
+                        square_type: (rules::terrain::GRASSLAND << 12) | (rules::terrain::GRASSLAND << 8),
+                        square_parts: (2 << 8) | 40,
+                        explored: 2,
+                        visibility: 2,
+                        owner: -1,
+                        city: -1,
+                        ..Default::default()
+                    };
+                    32
+                ],
+                ..Default::default()
+            };
+
+            let mut inc = IncrementalMap::new();
+            let mut viewer_scene = Scene::default();
+            let mut sent_scene = Scene::default();
+
+            let apply_and_verify = |inc: &mut IncrementalMap,
+                                    world: &Civ3World,
+                                    unit_pos: Option<(u32, u32)>,
+                                    busy: bool,
+                                    viewer_scene: &mut Scene,
+                                    sent_scene: &mut Scene| {
+                inc.sync(world, &view, 1, &mapper);
+                let s = inc.begin_frame(world, &view, (0, 0), 0);
+                if let Some((uc, ur)) = unit_pos {
+                    s.set(unit_layer, uc, ur, unit_val);
+                    s.set_phase(unit_layer, uc, ur, 3);
+                    s.set_offset(unit_layer, uc, ur, (4, -2));
+                    s.motions.push(scene::Motion {
+                        key: 1,
+                        sprites: (0, 0),
+                        cells: vec![(unit_layer as u32, uc, ur)],
+                        anchor: (64, 32),
+                    });
+                }
+                inc.record_unit_cells();
+
+                // Reference full rebuild.
+                let mut expected = mapper.scene(world, &view, (0, 0), 0);
+                if let Some((uc, ur)) = unit_pos {
+                    expected.set(unit_layer, uc, ur, unit_val);
+                    expected.set_phase(unit_layer, uc, ur, 3);
+                    expected.set_offset(unit_layer, uc, ur, (4, -2));
+                    expected.motions.push(scene::Motion {
+                        key: 1,
+                        sprites: (0, 0),
+                        cells: vec![(unit_layer as u32, uc, ur)],
+                        anchor: (64, 32),
+                    });
+                }
+                assert_eq!(inc.scene().layers, expected.layers, "layers mismatch (wrap {wrap_x},{wrap_y})");
+                assert_eq!(inc.scene().slots, expected.slots, "slots mismatch (wrap {wrap_x},{wrap_y})");
+                assert_eq!(inc.scene().bindings, expected.bindings, "bindings mismatch (wrap {wrap_x},{wrap_y})");
+
+                if !busy {
+                    let (work, dirty) = inc.publish_parts();
+                    let updates = match dirty {
+                        Some(cells) => crate::presenter::updates_since_dirty(work, sent_scene, cells),
+                        None => work.updates_since(sent_scene),
+                    };
+                    for u in updates {
+                        viewer_scene.apply(u);
+                    }
+                    *sent_scene = work.clone();
+                    inc.mark_published();
+                    assert_eq!(viewer_scene.layers, expected.layers, "viewer incremental apply mismatch (wrap {wrap_x},{wrap_y})");
+                    assert_eq!(viewer_scene.slots, expected.slots);
+                    assert_eq!(viewer_scene.bindings, expected.bindings);
+                }
+            };
+
+            // Round 1: initial publish with a unit at (1, 2).
+            apply_and_verify(&mut inc, &world, Some((1, 2)), false, &mut viewer_scene, &mut sent_scene);
+
+            // Round 2: mutate interior tile (2, 2) terrain + road + irrigation + border + move unit to (2, 2).
+            let i22 = world.index(2, 2);
+            world.tiles[i22].square_type = (rules::terrain::HILLS << 12) | (rules::terrain::GRASSLAND << 8);
+            world.tiles[i22].overlays |= overlay::ROAD | overlay::IRRIGATION;
+            world.tiles[i22].visible_overlays[1] |= (overlay::ROAD | overlay::IRRIGATION) as u8;
+            world.tiles[i22].owner = 1;
+            apply_and_verify(&mut inc, &world, Some((2, 2)), false, &mut viewer_scene, &mut sent_scene);
+
+            // Round 3 (BUSY — renderer rejects publish): mutate edge tile (0, 0) fog + bottom edge tile (7, 7) railroad + move unit to (0, 0).
+            let i00 = world.index(0, 0);
+            world.tiles[i00].visibility = 0;
+            let i77 = world.index(7, 7);
+            world.tiles[i77].overlays |= overlay::ROAD | overlay::RAILROAD;
+            world.tiles[i77].visible_overlays[1] |= (overlay::ROAD | overlay::RAILROAD) as u8;
+            apply_and_verify(&mut inc, &world, Some((0, 0)), true, &mut viewer_scene, &mut sent_scene);
+
+            // Round 4 (succeeds after busy): found city at (4, 4), open focus_city, remove unit -> must ship Round 3 + Round 4 deltas cleanly!
+            let i44 = world.index(4, 4);
+            world.tiles[i44].city = 0;
+            world.tiles[i44].owner = 1;
+            world.cities.push(Civ3City { id: 0, x: 4, y: 4, civ: 1, size: 3, ..Default::default() });
+            world.focus_city = Some(0);
+            apply_and_verify(&mut inc, &world, None, false, &mut viewer_scene, &mut sent_scene);
+
+            // Round 5: close focus_city, change tile to unexplored mountain.
+            world.focus_city = None;
+            world.tiles[i22].square_type = (rules::terrain::MOUNTAINS << 12) | (rules::terrain::GRASSLAND << 8);
+            world.tiles[i22].explored = 0;
+            world.tiles[i22].visibility = 0;
+            apply_and_verify(&mut inc, &world, Some((3, 5)), false, &mut viewer_scene, &mut sent_scene);
+        }
     }
 }
 

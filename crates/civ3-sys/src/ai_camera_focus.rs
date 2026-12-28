@@ -115,16 +115,13 @@ pub fn tile_visible_to_player(game: Civ3, tile: (i32, i32), player: i32) -> Resu
     let y = wrap(tile.1, map.height, map.wrap_y).ok_or(Civ3Error::NoGame)?;
     // Civ3 stores only real (even-parity) tiles in the packed Tile array.
     if ((x + y) & 1) != 0 { return Ok(false); }
-    let index = ((y as i64 * i64::from(map.width) + i64::from(x)) / 2) as usize;
-    let tiles: Ptr32<Ptr32<u8>> = Ptr32::new(game.addrs.bic_data + L::BIC_MAP + L::MAP_TILES).read()?;
-    let tile = tiles.index(index as u32)?.read()?;
-    if tile.is_null() { return Ok(false); }
     if game.debug_mode_bits()? & 8 != 0 { return Ok(true); }
-    let base = tile.raw().checked_add(L::TILE_BODY).ok_or(Civ3Error::NoGame)?;
-    let bits = Ptr32::<u32>::new(base + L::TILE_BODY_FOWSTATUS).read()?
-        | Ptr32::<u32>::new(base + L::TILE_BODY_V3).read()?
-        | Ptr32::<u32>::new(base + L::TILE_BODY_VISIBILITY).read()?
-        | Ptr32::<u32>::new(base + L::TILE_BODY_FIELD_D0_VISIBILITY).read()?;
+    let record = match game.tile_record_in(&map, x, y) {
+        Ok(r) => r,
+        Err(Civ3Error::NoGame | Civ3Error::Mem(inproc::mem::MemError::Null)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let bits = record.fow_status() | record.v3() | record.visibility() | record.visibility_d0();
     Ok(bits & (1u32 << player) != 0)
 }
 
@@ -139,7 +136,8 @@ fn unit_owner(unit: u32) -> Option<i32> {
 
 fn unit_tile(unit: u32) -> Option<(i32, i32)> {
     let body = unit.checked_add(L::UNIT_BODY)?;
-    Some((Ptr32::<i32>::new(body + L::UNIT_BODY_X).read().ok()?, Ptr32::<i32>::new(body + L::UNIT_BODY_Y).read().ok()?))
+    let xy: [i32; 2] = Ptr32::<[i32; 2]>::new(body + L::UNIT_BODY_X).read().ok()?;
+    Some((xy[0], xy[1]))
 }
 
 fn unit_detected(game: Civ3, visible: crate::unit_views::visible_to::Function, unit: u32, player: i32) -> bool {

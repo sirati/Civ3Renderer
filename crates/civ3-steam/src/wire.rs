@@ -29,6 +29,7 @@ pub enum Op {
     Init = 1,
     Shutdown = 2,
     PollCallback = 3,
+    PollCallbacksBatch = 4,
 
     // ISteamUser018
     UserBLoggedOn = 10,
@@ -75,6 +76,7 @@ impl Op {
             1 => Self::Init,
             2 => Self::Shutdown,
             3 => Self::PollCallback,
+            4 => Self::PollCallbacksBatch,
             10 => Self::UserBLoggedOn,
             11 => Self::UserGetSteamId,
             12 => Self::UserStartVoiceRecording,
@@ -116,6 +118,7 @@ pub enum Request {
     Init { app_id: u32 },
     Shutdown,
     PollCallback,
+    PollCallbacksBatch { max_count: u32 },
 
     UserBLoggedOn,
     UserGetSteamId,
@@ -174,6 +177,7 @@ pub enum Response {
     U64(u64),
     Text(String),
     Callback(Option<DispatchedCallback>),
+    Callbacks(Vec<DispatchedCallback>),
     AvailableVoice { result: u32, compressed_bytes: u32, uncompressed_bytes: u32 },
     VoiceData { result: u32, bytes: Vec<u8> },
     ChatEntry { len: i32, user_id: u64, entry_type: i32, data: Vec<u8> },
@@ -264,6 +268,10 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
         }
         Request::Shutdown => w.u32(Op::Shutdown as u32),
         Request::PollCallback => w.u32(Op::PollCallback as u32),
+        Request::PollCallbacksBatch { max_count } => {
+            w.u32(Op::PollCallbacksBatch as u32);
+            w.u32(*max_count);
+        }
 
         Request::UserBLoggedOn => w.u32(Op::UserBLoggedOn as u32),
         Request::UserGetSteamId => w.u32(Op::UserGetSteamId as u32),
@@ -401,6 +409,7 @@ pub fn decode_request(buf: &[u8]) -> Option<Request> {
         Op::Init => Request::Init { app_id: r.u32()? },
         Op::Shutdown => Request::Shutdown,
         Op::PollCallback => Request::PollCallback,
+        Op::PollCallbacksBatch => Request::PollCallbacksBatch { max_count: r.u32()? },
 
         Op::UserBLoggedOn => Request::UserBLoggedOn,
         Op::UserGetSteamId => Request::UserGetSteamId,
@@ -483,6 +492,16 @@ pub fn encode_response(resp: &Response) -> Vec<u8> {
             w.bool(cb.io_failure);
             w.bytes(&cb.payload_win32);
         }
+        Response::Callbacks(cbs) => {
+            w.u8(12);
+            w.u32(cbs.len() as u32);
+            for cb in cbs {
+                w.i32(cb.callback_id);
+                w.u64(cb.async_call);
+                w.bool(cb.io_failure);
+                w.bytes(&cb.payload_win32);
+            }
+        }
         Response::AvailableVoice { result, compressed_bytes, uncompressed_bytes } => {
             w.u8(7);
             w.u32(*result);
@@ -551,6 +570,19 @@ pub fn decode_response(buf: &[u8]) -> Option<Response> {
         },
         10 => Response::P2pAvailable { available: r.bool()?, msg_size: r.u32()? },
         11 => Response::P2pPacket { ok: r.bool()?, remote_id: r.u64()?, data: r.bytes()? },
+        12 => {
+            let count = (r.u32()? as usize).min(256);
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push(DispatchedCallback {
+                    callback_id: r.i32()?,
+                    async_call: r.u64()?,
+                    io_failure: r.bool()?,
+                    payload_win32: r.bytes()?,
+                });
+            }
+            Response::Callbacks(out)
+        }
         _ => return None,
     })
 }
@@ -733,6 +765,7 @@ mod tests {
             Request::Init { app_id: 3910 },
             Request::Shutdown,
             Request::PollCallback,
+            Request::PollCallbacksBatch { max_count: 32 },
             Request::UserGetSteamId,
             Request::FriendsGetFriendPersonaName { steam_id: 76561198000000001 },
             Request::MmCreateLobby { lobby_type: 2, max_members: 8 },
@@ -756,6 +789,21 @@ mod tests {
                 io_failure: false,
                 payload_win32: win32_payload::lobby_created(1, 0x186000000000001),
             })),
+            Response::Callbacks(Vec::new()),
+            Response::Callbacks(vec![
+                DispatchedCallback {
+                    callback_id: callback_id::LOBBY_CREATED,
+                    async_call: 42,
+                    io_failure: false,
+                    payload_win32: win32_payload::lobby_created(1, 0x186000000000001),
+                },
+                DispatchedCallback {
+                    callback_id: callback_id::P2P_SESSION_REQUEST,
+                    async_call: 0,
+                    io_failure: true,
+                    payload_win32: win32_payload::p2p_session_request(99),
+                },
+            ]),
             Response::P2pPacket { ok: true, remote_id: 99, data: vec![0xDE, 0xAD] },
         ];
         for r in resps {

@@ -59,11 +59,17 @@ pub(crate) fn arm(serial: u64) { BARRIER.arm(serial); }
 /// May run on the publisher while the game's own thread is parked.
 pub fn receipt(serial: u64, arrived: bool) { BARRIER.receipt(serial, arrived); }
 pub fn viewer_gone() { let serial = BARRIER.pending.load(Ordering::Acquire); BARRIER.receipt(serial, false); }
+/// Maximum time the game thread waits for the viewer to accept an off-screen
+/// combat/bombard camera focus. Healthy receipts wake via `civ3r-input` in a
+/// few milliseconds; this tight cap keeps a busy viewer from ever stalling the
+/// game thread near the 500 ms `host appears busy` threshold.
+pub const ARRIVAL_WATCHDOG: Duration = Duration::from_millis(150);
+
 /// The deadline recovers from a missing viewer/device failure notification.
 /// Healthy arrival releases immediately; this is never an animation delay.
 pub(crate) fn wait(serial: u64) -> bool {
     if !crate::native_camera::active() { BARRIER.retire(serial); return false; }
-    BARRIER.wait(serial, Duration::from_secs(2))
+    BARRIER.wait(serial, ARRIVAL_WATCHDOG)
 }
 
 #[cfg(test)]
@@ -112,5 +118,11 @@ mod tests {
         assert!(first_visible_event(1, 2)); assert!(!first_visible_event(1, 2));
         { let _inner = combat_scope(); assert!(first_visible_event(1, 2)); assert!(!first_visible_event(1, 2)); }
         assert!(!first_visible_event(1, 2)); assert!(first_visible_event(1, 3));
+    }
+
+    #[test]
+    fn arrival_watchdog_stays_well_below_host_busy_threshold() {
+        assert!(ARRIVAL_WATCHDOG <= Duration::from_millis(200));
+        assert!(ARRIVAL_WATCHDOG >= Duration::from_millis(50));
     }
 }

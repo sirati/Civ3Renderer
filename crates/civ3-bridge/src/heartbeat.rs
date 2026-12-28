@@ -111,7 +111,8 @@ pub fn install() -> Result<(), String> {
     let (peek, wait) = (slot("PeekMessageA")?, slot("WaitMessage")?);
     beat();
     let peek = hooks::peek_message_a::install_slot(peek, |c| {
-        // jgl pumps on the game's thread only: whose hook time to count.
+        // jgl pumps on the game's thread only: pin shard 0 and count hook time.
+        crate::pin_game_thread();
         inproc::hook_time::watch_current_thread();
         beat();
         // (Which pointer move the game has handled: `crate::cursor::handled`.)
@@ -154,6 +155,7 @@ impl jgl::WindowHooks for WindowHooks {
 
     fn peeking(&self) {
         BEATING.store(true, SeqCst);
+        crate::pin_game_thread();
         inproc::hook_time::watch_current_thread();
         beat();
         crate::cursor::handled::peeking();

@@ -12,6 +12,16 @@ pub trait SteamBackend: Send {
     fn init(&mut self, app_id: u32) -> bool;
     fn shutdown(&mut self);
     fn poll_callback(&mut self) -> Option<DispatchedCallback>;
+    /// Drains up to `max_count` ready callbacks in a single RPC round-trip.
+    fn poll_callbacks_batch(&mut self, max_count: u32) -> Vec<DispatchedCallback> {
+        let cap = (max_count as usize).min(128);
+        let mut out = Vec::new();
+        for _ in 0..cap {
+            let Some(cb) = self.poll_callback() else { break };
+            out.push(cb);
+        }
+        out
+    }
 
     fn b_logged_on(&mut self) -> bool;
     fn get_steam_id(&mut self) -> u64;
@@ -66,6 +76,9 @@ impl<B: SteamBackend> SteamRuntime<B> {
                 Response::Unit
             }
             Request::PollCallback => Response::Callback(self.backend.poll_callback()),
+            Request::PollCallbacksBatch { max_count } => {
+                Response::Callbacks(self.backend.poll_callbacks_batch(max_count))
+            }
 
             Request::UserBLoggedOn => Response::Bool(self.backend.b_logged_on()),
             Request::UserGetSteamId => Response::U64(self.backend.get_steam_id()),
@@ -635,5 +648,19 @@ mod tests {
             rpc(&mut host, Request::NetReadP2pPacket { max_bytes: 64, channel: 0 }),
             Response::P2pPacket { ok: true, remote_id: guest_id, data: vec![0x76, 0x38, 1, 2] }
         );
+
+        // Batch callback drain: enqueue 3 lobby chat messages and drain all 3 in ONE RPC.
+        for msg in [b"m1".as_slice(), b"m2".as_slice(), b"m3".as_slice()] {
+            assert_eq!(
+                rpc(&mut guest, Request::MmSendLobbyChatMsg { lobby_id, body: msg.to_vec() }),
+                Response::Bool(true)
+            );
+        }
+        let Response::Callbacks(batch) = rpc(&mut host, Request::PollCallbacksBatch { max_count: 32 }) else {
+            panic!("expected Callbacks batch");
+        };
+        assert_eq!(batch.len(), 3);
+        assert!(batch.iter().all(|c| c.callback_id == callback_id::LOBBY_CHAT_MSG));
+        assert_eq!(rpc(&mut host, Request::PollCallbacksBatch { max_count: 32 }), Response::Callbacks(Vec::new()));
     }
 }

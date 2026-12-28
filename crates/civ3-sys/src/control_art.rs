@@ -8,8 +8,36 @@
 //! Reads go through [`Mem`] so they can be tested without the game. Only
 //! the PCGames build is decoded.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use inproc::mem::{BulkReader, MemSlice};
+
 use crate::controls::{Control, ControlKind, Mem, Sites, TAG_CHECK, TAG_CHOICE, TAG_MENU, TAG_TAB, TAG_STATUS, STATUS_ORB};
 use crate::layout;
+
+const BUTTON_READ_LEN: usize = layout::BUTTON_SIZE as usize;
+
+thread_local! {
+    static BUTTON_DRAW_VTABLE_CACHE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
+    static BUTTON_BUF: RefCell<[u8; BUTTON_READ_LEN]> = const { RefCell::new([0u8; BUTTON_READ_LEN]) };
+    static BUTTON_BULK: RefCell<BulkReader> = RefCell::new(BulkReader::with_limits(512, 128 * 1024));
+}
+
+fn is_button_draw_vtable(mem: &dyn Mem, vtable: u32) -> bool {
+    if mem.cache_immutable_code()
+        && let Some(cached) = BUTTON_DRAW_VTABLE_CACHE.with_borrow(|c| c.get(&vtable).copied())
+    {
+        return cached;
+    }
+    let is_draw = mem.u32(vtable + 0x58).is_some_and(|d| BUTTON_DRAWS.contains(&d));
+    if mem.cache_immutable_code() {
+        BUTTON_DRAW_VTABLE_CACHE.with_borrow_mut(|c| {
+            c.insert(vtable, is_draw);
+        });
+    }
+    is_draw
+}
 
 /// The draw (vtable +0x58) of every `Button` that picks its art by its
 /// state (0x60A010; the city screen's production button 0x423470 calls it
@@ -168,11 +196,123 @@ fn status_orb(mem: &dyn Mem, gui: u32) -> Option<StateArt> {
     })
 }
 
+/// Evaluates [`of`] for every control in `controls`, batching live `Button`
+/// reads through a single coalesced [`BulkReader`] pass when `mem` supports
+/// live bulk reads (`mem.cache_immutable_code()`).
+pub fn of_many(mem: &dyn Mem, sites: &Sites, controls: &[Control]) -> Vec<(usize, StateArt)> {
+    if !mem.cache_immutable_code() || controls.len() <= 1 {
+        return controls
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| of(mem, sites, c).map(|a| (idx, a)))
+            .collect();
+    }
+    let mut button_slots: Vec<(usize, u32)> = Vec::new();
+    let mut out: Vec<(usize, StateArt)> = Vec::new();
+    for (idx, control) in controls.iter().enumerate() {
+        if control.kind != ControlKind::Button {
+            continue;
+        }
+        let object = (control.id >> 32) as u32;
+        if object == 0 {
+            button_slots.push((idx, control.id as u32));
+        } else if let Some(art) = of(mem, sites, control) {
+            out.push((idx, art));
+        }
+    }
+    if !button_slots.is_empty() {
+        BUTTON_BULK.with_borrow_mut(|bulk| {
+            bulk.clear();
+            for &(_, addr) in &button_slots {
+                bulk.push(addr, BUTTON_READ_LEN);
+            }
+            bulk.execute_each(|slot, res| {
+                let (idx, addr) = button_slots[slot];
+                let art = match res {
+                    Ok(slice) => button_from_slice(mem, addr, slice),
+                    Err(_) => button(mem, addr),
+                };
+                if let Some(art) = art {
+                    out.push((idx, art));
+                }
+            });
+        });
+        out.sort_unstable_by_key(|(idx, _)| *idx);
+    }
+    out
+}
+
+fn button_from_slice(mem: &dyn Mem, addr: u32, slice: MemSlice<'_>) -> Option<StateArt> {
+    if slice.len() < BUTTON_READ_LEN {
+        return None;
+    }
+    let vtable = slice.read_u32(0).ok()?;
+    if !is_button_draw_vtable(mem, vtable) {
+        return None;
+    }
+    let forced = slice.read_i32(FORCED as usize).ok()?;
+    let latched = slice.read_u32(LATCHED as usize).ok()? != 0;
+    let (state, forced) = if (0..3).contains(&forced) {
+        (forced as usize, true)
+    } else if latched || slice.read_u32(PRESSED as usize).ok()? != 0 {
+        (2, latched)
+    } else {
+        (usize::from(slice.read_u32(HOVERED as usize).ok()? != 0), false)
+    };
+    const LOOKS: [Look; 3] = [look(Pointer::Normal, false), look(Pointer::Hover, false), look(Pointer::Pressed, false)];
+    let images = [
+        slice.read_u32(IMAGES as usize).ok()?,
+        slice.read_u32((IMAGES + 4) as usize).ok()?,
+        slice.read_u32((IMAGES + 8) as usize).ok()?,
+    ];
+    let sprites: Vec<[u32; 3]> = if images[state] != 0 {
+        vec![images]
+    } else {
+        (0..9u32)
+            .map(|p| {
+                [0, 1, 2].map(|s| slice.read_u32((PIECES + 0xC * p + 4 * s) as usize).unwrap_or(0))
+            })
+            .collect()
+    };
+    let pieces: Vec<Vec<(Look, u32)>> = sprites
+        .into_iter()
+        .filter(|p| p[state] != 0)
+        .map(|p| (0..3).filter(|&s| p[s] != 0).map(|s| (LOOKS[s], p[s])).collect())
+        .collect();
+    if pieces.is_empty() {
+        return None;
+    }
+    let text = (
+        slice.read_i32(PRESSED_TEXT as usize).ok()?,
+        slice.read_i32((PRESSED_TEXT + 4) as usize).ok()?,
+    );
+    Some(StateArt {
+        canvas: addr + layout::BASE_FORM_DATA_CANVAS + 4,
+        part: Part::Whole,
+        state: LOOKS[state],
+        forced,
+        pieces,
+        text_offsets: vec![(LOOKS[2], text)],
+        colors: Vec::new(),
+        select: Select::None,
+    })
+}
+
 /// The state art of the `Button` at `addr`, if it is one that draws by its
 /// state (its draw is one of [`BUTTON_DRAWS`]) with images or frame pieces.
 pub fn button(mem: &dyn Mem, addr: u32) -> Option<StateArt> {
+    let bulk = BUTTON_BUF.with_borrow_mut(|buf| {
+        let n = mem.read_struct(addr, buf)?;
+        if n < BUTTON_READ_LEN {
+            return None;
+        }
+        Some(button_from_slice(mem, addr, MemSlice::new(addr, &buf[..n])))
+    });
+    if let Some(result) = bulk {
+        return result;
+    }
     let vtable = mem.u32(addr)?;
-    if !BUTTON_DRAWS.contains(&mem.u32(vtable + 0x58)?) {
+    if !is_button_draw_vtable(mem, vtable) {
         return None;
     }
     // The state, as the draw picks it.

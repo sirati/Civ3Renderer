@@ -82,6 +82,21 @@ mod pe_client {
     }
 
     pub fn call(req: &Request) -> Option<Response> {
+        if matches!(
+            req,
+            Request::MmRequestLobbyList
+                | Request::MmCreateLobby { .. }
+                | Request::MmJoinLobby { .. }
+                | Request::MmLeaveLobby { .. }
+                | Request::MmSendLobbyChatMsg { .. }
+                | Request::NetSendP2pPacket { .. }
+                | Request::NetIsP2pPacketAvailable { .. }
+                | Request::NetReadP2pPacket { .. }
+                | Request::NetAcceptP2pSessionWithUser { .. }
+                | Request::NetCloseP2pSessionWithUser { .. }
+        ) {
+            crate::callbacks::mark_steam_activity();
+        }
         let lib = unixlib()?;
         let req_bytes = encode_request(req);
         RESP_BUF.with(|cell| match cell.try_borrow_mut() {

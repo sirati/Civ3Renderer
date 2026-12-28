@@ -134,11 +134,30 @@ fn ending() {
 #[cfg(windows)]
 fn early() {
     if !pass_through::active_here() { return; }
+    // Dedicate PrivateHeap shard 0 to the process startup thread immediately
+    // (lock-free, zero allocations); re-confirmed on first game-thread hook
+    // entry via `pin_game_thread` in case of late injection.
+    inproc::alloc::pin_current_thread();
     civ3_sys::audio_init::early();
     // Set the explicit map-only override before any load callback can
     // activate full capture and drawing suppression.
     ui_trace::configure_map_policy();
     game_window::early();
+}
+
+/// Pins the calling Civ3 main game thread to exclusive `PrivateHeap` shard 0
+/// once, guaranteeing game-thread hooks never contend on background bridge
+/// allocator locks (even when injected late from a loader thread).
+#[cfg(windows)]
+pub(crate) fn pin_game_thread() {
+    static PINNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !PINNED.load(std::sync::atomic::Ordering::Relaxed)
+        && !PINNED.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        let prev = inproc::alloc::pin_current_thread();
+        let tid = inproc::alloc::priority_thread_id();
+        log::info!("allocator: pinned game thread {tid:#x} to exclusive shard 0 (prev {prev:#x})");
+    }
 }
 
 #[cfg(windows)]

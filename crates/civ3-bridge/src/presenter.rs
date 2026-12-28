@@ -136,6 +136,273 @@ pub fn enqueue_push(update: Update) {
     PUSH_WAKE.ring();
 }
 
+/// Queues a related group of updates onto the lock-free push mailbox before
+/// ringing `PUSH_WAKE` once so coupled updates (such as `CameraFocus` +
+/// `CameraArrival`) ship together in one batch.
+pub fn enqueue_push_batch(updates: impl IntoIterator<Item = Update>) {
+    let mut any = false;
+    for update in updates {
+        PUSH_QUEUE.send(update);
+        any = true;
+    }
+    if any {
+        PUSH_WAKE.ring();
+    }
+}
+
+/// Dispatches latency-critical viewer receipts (`CameraArrived` and
+/// `CameraUnavailable`) directly on the calling thread (the `civ3r-input`
+/// reader thread for native viewers) instead of queuing them behind the
+/// publisher loop, and returns all remaining input events unchanged.
+pub(crate) fn intercept_immediate_input(input: Vec<Input>) -> Vec<Input> {
+    let mut remaining = Vec::with_capacity(input.len());
+    for event in input {
+        match event {
+            Input::CameraArrived { serial } => civ3_sys::camera_arrival::receipt(serial, true),
+            Input::CameraUnavailable { serial } => civ3_sys::camera_arrival::receipt(serial, false),
+            other => remaining.push(other),
+        }
+    }
+    remaining
+}
+
+/// Computes the exact delta `Vec<Update>` turning `old` into `new` by scanning
+/// ONLY `dirty_cells` across all layers instead of scanning all ~1.15M cells
+/// in `Scene::updates_since`. Falls back to full `new.updates_since(old)` when
+/// shape or layer layout differs.
+pub(crate) fn updates_since_dirty(new: &Scene, old: &Scene, dirty_cells: &[(u32, u32)]) -> Vec<Update> {
+    let same_layout = new.shape == old.shape
+        && new.layers.len() == old.layers.len()
+        && new.layers.iter().zip(&old.layers).all(|(a, b)| {
+            let len = |v: &Option<Vec<_>>| v.as_ref().map(Vec::len);
+            a.values.len() == b.values.len()
+                && len(&a.phases) == len(&b.phases)
+                && a.offsets.as_ref().map(Vec::len) == b.offsets.as_ref().map(Vec::len)
+        });
+    if !same_layout {
+        return new.updates_since(old);
+    }
+
+    let mut out = Vec::new();
+    if !dirty_cells.is_empty() {
+        let cols = new.shape.cols;
+        let rows = new.shape.rows;
+        let (mut cells, mut phases, mut offsets) = (Vec::new(), Vec::new(), Vec::new());
+        for (l, (nl, ol)) in new.layers.iter().zip(&old.layers).enumerate() {
+            for &(col, row) in dirty_cells {
+                if col >= cols || row >= rows {
+                    continue;
+                }
+                let i = (row * cols + col) as usize;
+                let a = nl.values[i];
+                if a != ol.values[i] {
+                    cells.push((l as u32, i as u32, a));
+                }
+                if let (Some(np), Some(op)) = (&nl.phases, &ol.phases) {
+                    let pa = np[i];
+                    if pa != op[i] {
+                        phases.push((l as u32, i as u32, pa));
+                    }
+                }
+                if let (Some(no), Some(oo)) = (&nl.offsets, &ol.offsets) {
+                    let oa = no[i];
+                    if oa != oo[i] {
+                        offsets.push((l as u32, i as u32, oa));
+                    }
+                }
+            }
+        }
+        if !cells.is_empty() {
+            out.push(Update::Cells(cells));
+        }
+        if !phases.is_empty() {
+            out.push(Update::Phases(phases));
+        }
+        if !offsets.is_empty() {
+            out.push(Update::Offsets(offsets));
+        }
+    }
+
+    // Slots, bindings, and non-layer scene fields (exact match with Scene::updates_since).
+    let mut slot_cells = Vec::new();
+    for s in &old.slots {
+        if new.slots.binary_search_by_key(&s.id, |n| n.id).is_err() {
+            out.push(Update::Slot { id: s.id, slot: None });
+        }
+    }
+    for s in &new.slots {
+        let before = old.slots.binary_search_by_key(&s.id, |o| o.id).ok().map(|i| &old.slots[i]);
+        match before {
+            Some(b) if b == s => {}
+            Some(b)
+                if b.layer == s.layer
+                    && b.cells.values.len() == s.cells.values.len()
+                    && b.cells.phases == s.cells.phases
+                    && b.cells.offsets == s.cells.offsets =>
+            {
+                slot_cells.extend(
+                    s.cells
+                        .values
+                        .iter()
+                        .zip(&b.cells.values)
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .map(|(i, (a, _))| (s.id, i as u32, *a)),
+                );
+            }
+            _ => out.push(Update::Slot { id: s.id, slot: Some((s.layer, s.cells.clone())) }),
+        }
+    }
+    if !slot_cells.is_empty() {
+        out.push(Update::SlotCells(slot_cells));
+    }
+    if new.bindings != old.bindings {
+        out.push(Update::Bindings(new.bindings.clone()));
+    }
+    if new.sprites != old.sprites {
+        out.push(Update::Sprites(new.sprites.clone()));
+    }
+    if new.sprite_lifetimes != old.sprite_lifetimes {
+        out.push(Update::SpriteLifetimes(new.sprite_lifetimes.clone()));
+    }
+    if new.motions != old.motions {
+        out.push(Update::Motions(new.motions.clone()));
+    }
+    for v in &old.views {
+        if new.view(v.id).is_none() {
+            out.push(Update::View { id: v.id, view: None });
+        }
+    }
+    for v in &new.views {
+        let before = old.view(v.id);
+        if before.map(|b| b.view) != Some(v.view) {
+            out.push(Update::View { id: v.id, view: Some(v.view) });
+        }
+        let overlay_before = before.map_or(&[][..], |b| &b.overlay[..]);
+        if overlay_before != &v.overlay[..] {
+            out.push(Update::Overlay { view: v.id, sprites: v.overlay.clone() });
+        }
+    }
+    if !new.patches.is_empty() {
+        out.push(Update::Patches(new.patches.clone()));
+    }
+    if new.tick != old.tick {
+        out.push(Update::Tick(new.tick));
+    }
+    if new.camera_focus != old.camera_focus {
+        out.push(Update::CameraFocus(new.camera_focus));
+    }
+    if new.camera_arrival != old.camera_arrival {
+        out.push(Update::CameraArrival(new.camera_arrival));
+    }
+    if new.map_wheel_step != old.map_wheel_step {
+        out.push(Update::MapWheelStep(new.map_wheel_step));
+    }
+    if new.minimap != old.minimap {
+        out.push(Update::Minimap(new.minimap));
+    }
+    if new.focus_motion != old.focus_motion {
+        out.push(Update::FocusMotion(new.focus_motion));
+    }
+    if new.focus != old.focus {
+        out.push(Update::Focus(new.focus));
+    }
+    if new.assets != old.assets {
+        out.push(Update::Assets(new.assets));
+    }
+    if new.zooms != old.zooms {
+        out.push(Update::Zooms(new.zooms.clone()));
+    }
+    if let Some(s) = new.settings.as_ref().filter(|s| old.settings.as_ref() != Some(s)) {
+        out.push(Update::Settings(s.clone()));
+    }
+    if new.settings_preview != old.settings_preview {
+        out.push(Update::SettingsPreview(new.settings_preview));
+    }
+    if new.interface != old.interface {
+        out.push(Update::Interface(new.interface.clone()));
+    }
+    if new.interactables != old.interactables {
+        out.push(Update::Interactables(new.interactables.clone()));
+    }
+    if new.cursor != old.cursor {
+        out.push(Update::Cursor(new.cursor));
+    }
+    if new.cursor_at != old.cursor_at {
+        out.push(Update::CursorAt(new.cursor_at));
+    }
+    if new.screen_size != old.screen_size {
+        out.push(Update::ScreenSize(new.screen_size));
+    }
+    if new.looks != old.looks {
+        out.push(Update::Looks(new.looks.clone()));
+    }
+    out
+}
+
+/// Applies the accepted incremental `scene` state into `sent` in place without
+/// cloning `sent.layers` (updating only `dirty_cells` on layers).
+fn sync_sent_incremental(sent: &mut Scene, scene: &Scene, dirty_cells: &[(u32, u32)]) {
+    let same_layout = scene.shape == sent.shape
+        && scene.layers.len() == sent.layers.len()
+        && scene.layers.iter().zip(&sent.layers).all(|(a, b)| {
+            let len = |v: &Option<Vec<_>>| v.as_ref().map(Vec::len);
+            a.values.len() == b.values.len()
+                && len(&a.phases) == len(&b.phases)
+                && a.offsets.as_ref().map(Vec::len) == b.offsets.as_ref().map(Vec::len)
+        });
+    if !same_layout {
+        *sent = scene.clone();
+        return;
+    }
+    let cols = scene.shape.cols;
+    let rows = scene.shape.rows;
+    for (nl, ol) in scene.layers.iter().zip(&mut sent.layers) {
+        for &(col, row) in dirty_cells {
+            if col >= cols || row >= rows {
+                continue;
+            }
+            let i = (row * cols + col) as usize;
+            ol.values[i] = nl.values[i];
+            if let (Some(np), Some(op)) = (&nl.phases, &mut ol.phases) {
+                op[i] = np[i];
+            }
+            if let (Some(no), Some(oo)) = (&nl.offsets, &mut ol.offsets) {
+                oo[i] = no[i];
+            }
+        }
+    }
+    if sent.slots != scene.slots {
+        sent.slots.clone_from(&scene.slots);
+    }
+    if sent.bindings != scene.bindings {
+        sent.bindings.clone_from(&scene.bindings);
+    }
+    sent.sprites.clone_from(&scene.sprites);
+    sent.sprite_lifetimes.clone_from(&scene.sprite_lifetimes);
+    sent.motions.clone_from(&scene.motions);
+    sent.views.clone_from(&scene.views);
+    sent.zooms.clone_from(&scene.zooms);
+    sent.assets = scene.assets;
+    sent.focus = scene.focus;
+    sent.focus_motion = scene.focus_motion;
+    sent.camera_focus = scene.camera_focus;
+    sent.camera_arrival = scene.camera_arrival;
+    sent.map_wheel_step = scene.map_wheel_step;
+    sent.minimap = scene.minimap;
+    sent.patches.clear();
+    sent.settings.clone_from(&scene.settings);
+    sent.settings_preview = scene.settings_preview;
+    sent.interface.clone_from(&scene.interface);
+    sent.interactables.clone_from(&scene.interactables);
+    sent.cursor = scene.cursor;
+    sent.cursor_at = scene.cursor_at;
+    sent.screen_size = scene.screen_size;
+    sent.looks.clone_from(&scene.looks);
+    sent.tick = scene.tick;
+    sent.seq = scene.seq;
+}
+
 /// Drains every queued push update, keeping only the newest `Update::Walk` per
 /// unit key while preserving order across distinct keys and other updates.
 pub(crate) fn coalesce_pushed(updates: impl IntoIterator<Item = Update>) -> Vec<Update> {
@@ -513,18 +780,33 @@ impl Presenter {
         self.announced.max(self.generation).saturating_sub(uploaded) <= max_in_flight
     }
 
+    /// Whether the renderer is currently at its in-flight batch cap
+    /// (`Driver::MAX_IN_FLIGHT = 4`) and would reject a publish. Checked
+    /// BEFORE diffing or wire-encoding so no CPU work is wasted on busy rounds.
+    fn is_busy(&mut self) -> bool {
+        match &mut self.sink {
+            Sink::InProcess { driver, .. } => driver.busy(),
+            Sink::External(client) => client.busy(),
+            Sink::Native(n) => n.is_busy(),
+        }
+    }
+
+    /// Whether the native viewer wakes `presenter::WAKE` directly when
+    /// compiled tables arrive (eliminating 2 ms `CALL_TAKE_TABLES` polling).
+    pub fn has_table_wakeup(&self) -> bool {
+        match &self.sink {
+            Sink::Native(n) => n.has_table_wakeup(),
+            Sink::InProcess { .. } | Sink::External(_) => false,
+        }
+    }
+
     /// Makes the renderer's scene `scene`, sending only what changed.
     /// While the renderer has not taken the last batch, nothing is sent: what
     /// changed goes with a later one (a slow renderer does not queue up
     /// batches). Whether the renderer has everything (else publish again).
     pub fn publish(&mut self, mut scene: Scene) -> bool {
         self.stats = PublishStats::default();
-        let busy = match &self.sink {
-            Sink::InProcess { driver, .. } => driver.busy(),
-            Sink::External(client) => client.busy(),
-            Sink::Native(_) => false,
-        };
-        if busy { return false; }
+        if self.is_busy() { return false; }
         let t = std::time::Instant::now();
         scene.assets = self.generation;
         scene.patches.retain(|p| self.sent_patches.get(&p.sprite) != Some(&p.rgba));
@@ -566,6 +848,64 @@ impl Presenter {
                 self.sent_patches.insert(p.sprite, p.rgba);
             }
             self.sent = scene;
+        }
+        self.stats.keep = t.elapsed();
+        taken
+    }
+
+    /// Publishes an incrementally maintained `scene` without cloning its
+    /// multi-MiB layer buffers. When `dirty_cells` is `Some(cells)`, only
+    /// those `(col, row)` coordinates are diffed and copied into `self.sent`;
+    /// when `None`, performs a full diff once (e.g. map load or Title -> Map).
+    pub fn publish_incremental(&mut self, scene: &mut Scene, dirty_cells: Option<&[(u32, u32)]>) -> bool {
+        self.stats = PublishStats::default();
+        if self.is_busy() { return false; }
+        let t = std::time::Instant::now();
+        scene.assets = self.generation;
+        scene.patches.retain(|p| self.sent_patches.get(&p.sprite) != Some(&p.rgba));
+        let mut updates = match dirty_cells {
+            Some(cells) => updates_since_dirty(scene, &self.sent, cells),
+            None => scene.updates_since(&self.sent),
+        };
+        self.stats.diff = t.elapsed();
+        if updates.is_empty() {
+            return true;
+        }
+        updates.push(Update::Host(self.host_status()));
+        self.stats.updates = updates.len();
+        self.stats.cells = updates
+            .iter()
+            .map(|u| match u {
+                Update::Cells(c) => c.len(),
+                Update::Phases(c) => c.len(),
+                Update::Offsets(c) => c.len(),
+                _ => 0,
+            })
+            .sum();
+        let t = std::time::Instant::now();
+        let taken = match &mut self.sink {
+            Sink::InProcess { driver, .. } => driver.send(updates),
+            Sink::Native(n) => {
+                let (taken, bytes) = n.publish(&updates);
+                self.stats.bytes = bytes;
+                taken
+            }
+            Sink::External(client) => {
+                let (taken, bytes) = client.publish(&updates);
+                self.stats.bytes = bytes;
+                taken
+            }
+        };
+        self.stats.send = t.elapsed();
+        let t = std::time::Instant::now();
+        if taken {
+            for p in scene.patches.drain(..) {
+                self.sent_patches.insert(p.sprite, p.rgba);
+            }
+            match dirty_cells {
+                Some(cells) => sync_sent_incremental(&mut self.sent, scene, cells),
+                None => self.sent = scene.clone(),
+            }
         }
         self.stats.keep = t.elapsed();
         taken
@@ -614,11 +954,12 @@ impl Presenter {
     }
 
     pub fn take_input(&mut self) -> Vec<Input> {
-        match &mut self.sink {
+        let input = match &mut self.sink {
             Sink::InProcess { driver, .. } => driver.take_input(),
             Sink::Native(n) => n.take_input(),
             Sink::External(client) => client.take_input(),
-        }
+        };
+        intercept_immediate_input(input)
     }
 
     /// Writes what the renderer logged into this log (the native viewer's
@@ -793,6 +1134,14 @@ pub struct Native {
     #[cfg(all(windows, target_arch = "x86"))]
     take_tables_supported: Option<bool>,
     #[cfg(all(windows, target_arch = "x86"))]
+    publish_status_supported: bool,
+    #[cfg(all(windows, target_arch = "x86"))]
+    last_in_flight: u32,
+    #[cfg(all(windows, target_arch = "x86"))]
+    tables_ready: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(windows, target_arch = "x86"))]
+    input_thread_active: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(windows, target_arch = "x86"))]
     tables_buf: Vec<u8>,
     fullscreen: bool,
     input: Vec<u8>,
@@ -820,10 +1169,15 @@ impl Native {
             let _ = PUSH.set(Push::Native(lib));
         }
         let take_tables_supported = limits_ok.then_some(limits._pad & civ3r_native::LIMIT_TAKE_TABLES != 0);
+        let publish_status_supported = limits_ok && limits._pad & civ3r_native::LIMIT_PUBLISH_STATUS != 0;
         Ok(Native {
             lib,
             upload_status: None,
             take_tables_supported,
+            publish_status_supported,
+            last_in_flight: 0,
+            tables_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            input_thread_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tables_buf: vec![0; 256 * 1024],
             fullscreen,
             input: vec![0; 64 * 1024],
@@ -831,6 +1185,49 @@ impl Native {
             quit_reported: false,
             arriving: None,
         })
+    }
+
+    fn has_table_wakeup(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86"))]
+        {
+            self.publish_status_supported && self.input_thread_active.load(std::sync::atomic::Ordering::Acquire)
+        }
+        #[cfg(not(all(windows, target_arch = "x86")))]
+        false
+    }
+
+    /// Checks whether the native viewer's in-flight scene queue is full
+    /// (`Driver::MAX_IN_FLIGHT = 4`) before the publisher diffs and encodes.
+    /// Zero syscalls when the last publish reported queue headroom; runs a
+    /// zero-byte `CALL_PUBLISH_STATUS` probe only when at capacity.
+    fn is_busy(&mut self) -> bool {
+        #[cfg(all(windows, target_arch = "x86"))]
+        {
+            if !self.publish_status_supported {
+                return false;
+            }
+            if self.last_in_flight < scene::Driver::MAX_IN_FLIGHT as u32 {
+                return false;
+            }
+            let mut args = civ3r_native::PublishStatus::default();
+            if self.lib.call(civ3r_native::CALL_PUBLISH_STATUS, &mut args) == 0 {
+                self.absorb_status(&args);
+                args.flags & civ3r_native::PIGGYBACK_BUSY != 0
+            } else {
+                false
+            }
+        }
+        #[cfg(not(all(windows, target_arch = "x86")))]
+        false
+    }
+
+    #[cfg(all(windows, target_arch = "x86"))]
+    fn absorb_status(&mut self, args: &civ3r_native::PublishStatus) {
+        self.last_in_flight = args.in_flight;
+        if args.flags & civ3r_native::PIGGYBACK_TABLES_READY != 0 {
+            self.tables_ready.store(true, std::sync::atomic::Ordering::Release);
+            WAKE.ring();
+        }
     }
 
     /// Whether the loaded native library advertises `LIMIT_TAKE_TABLES`.
@@ -854,6 +1251,14 @@ impl Native {
             if !self.provides_tables() {
                 return None;
             }
+            // Once `civ3r-input` is active and piggybacking `PIGGYBACK_TABLES_READY`,
+            // avoid polling `CALL_TAKE_TABLES` when no table is queued. Before
+            // `civ3r-input` starts (during initial startup), poll directly.
+            if self.has_table_wakeup()
+                && !self.tables_ready.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return None;
+            }
             loop {
                 let mut args = civ3r_native::TakeTables {
                     out: wine_unixlib::pe::buffer_mut(&mut self.tables_buf),
@@ -862,6 +1267,7 @@ impl Native {
                 match self.lib.call(civ3r_native::CALL_TAKE_TABLES, &mut args) {
                     0 => {
                         if args.kind == civ3r_native::TAKE_TABLES_NONE {
+                            self.tables_ready.store(false, std::sync::atomic::Ordering::Release);
                             return None;
                         }
                         let generation = args.generation_lo as u64 | (args.generation_hi as u64) << 32;
@@ -891,6 +1297,9 @@ impl Native {
     #[cfg(all(windows, target_arch = "x86"))]
     fn arriving(&mut self) -> Option<Arc<handoff::Mailbox<Input>>> {
         let lib = self.lib;
+        let publish_status_supported = self.publish_status_supported;
+        let tables_ready = Arc::clone(&self.tables_ready);
+        let input_thread_active = Arc::clone(&self.input_thread_active);
         self.arriving.get_or_insert_with(|| {
             let mut limits = civ3r_native::Limits::default();
             let known = lib.call(civ3r_native::CALL_LIMITS, &mut limits) == 0;
@@ -904,26 +1313,41 @@ impl Native {
             let mailbox = Arc::new(handoff::Mailbox::new());
             let to = mailbox.clone();
             let spawned = std::thread::Builder::new().name("civ3r-input".into()).spawn(move || {
+                input_thread_active.store(true, std::sync::atomic::Ordering::Release);
                 let mut buffer = vec![0u8; 64 * 1024];
                 let quit = |to: &handoff::Mailbox<Input>| {
+                    input_thread_active.store(false, std::sync::atomic::Ordering::Release);
                     to.send(Input::Quit);
                     WAKE.ring();
                 };
                 loop {
                     let mut args = civ3r_native::TakeInput { out: wine_unixlib::pe::buffer_mut(&mut buffer), len: 0, _pad: INPUT_WAIT_MS };
                     match lib.call(civ3r_native::CALL_INPUT, &mut args) {
-                        0 => match scene::wire::decode_input(&buffer[..args.len as usize]) {
-                            Ok(input) if input.is_empty() => {}
-                            Ok(input) => {
-                                input.into_iter().for_each(|i| to.send(i));
-                                WAKE.ring();
+                        0 => {
+                            let piggyback_tables = publish_status_supported
+                                && args._pad & civ3r_native::PIGGYBACK_TABLES_READY != 0;
+                            if piggyback_tables {
+                                tables_ready.store(true, std::sync::atomic::Ordering::Release);
                             }
-                            Err(error) => {
-                                log::error!("native viewer input: {error}");
-                                render_errors::report(render_errors::Kind::SceneTransfer, "input from the native viewer", format_args!("{error}"));
-                                return quit(&to);
+                            match scene::wire::decode_input(&buffer[..args.len as usize]) {
+                                Ok(input) => {
+                                    // Dispatch camera arrival receipts immediately on `civ3r-input`
+                                    // so the game thread wakes without waiting for a publisher round.
+                                    let remaining = intercept_immediate_input(input);
+                                    if !remaining.is_empty() {
+                                        remaining.into_iter().for_each(|i| to.send(i));
+                                        WAKE.ring();
+                                    } else if piggyback_tables {
+                                        WAKE.ring();
+                                    }
+                                }
+                                Err(error) => {
+                                    log::error!("native viewer input: {error}");
+                                    render_errors::report(render_errors::Kind::SceneTransfer, "input from the native viewer", format_args!("{error}"));
+                                    return quit(&to);
+                                }
                             }
-                        },
+                        }
                         wine_unixlib::STATUS_BUFFER_TOO_SMALL => buffer.resize(args.len as usize, 0),
                         status => {
                             log::error!("native viewer input: status {status:#x}");
@@ -1021,8 +1445,20 @@ impl Native {
         #[cfg(all(windows, target_arch = "x86"))]
         {
             let bytes = scene::wire::encode_updates(updates);
-            let mut args = civ3r_native::Publish { scene: wine_unixlib::pe::buffer(&bytes) };
-            let status = self.lib.call(civ3r_native::CALL_PUBLISH, &mut args);
+            let status = if self.publish_status_supported {
+                let mut args = civ3r_native::PublishStatus {
+                    scene: wine_unixlib::pe::buffer(&bytes),
+                    ..Default::default()
+                };
+                let status = self.lib.call(civ3r_native::CALL_PUBLISH_STATUS, &mut args);
+                if status == 0 || status == wine_unixlib::STATUS_DEVICE_BUSY {
+                    self.absorb_status(&args);
+                }
+                status
+            } else {
+                let mut args = civ3r_native::Publish { scene: wine_unixlib::pe::buffer(&bytes) };
+                self.lib.call(civ3r_native::CALL_PUBLISH, &mut args)
+            };
             if status != 0 && status != wine_unixlib::STATUS_DEVICE_BUSY {
                 log::debug!("native viewer: publish: status {status:#x}");
             }
@@ -1411,5 +1847,56 @@ mod table_tests {
         assert_eq!(super::reserve_index_pages(0, 8 << 20, 1536 << 20, page_2048), 3);
         // Larger actual page_size produces proportionally fewer pages for the same byte room.
         assert!(super::reserve_index_pages(0, 20 << 20, 1536 << 20, page_3328) < super::reserve_index_pages(0, 20 << 20, 1536 << 20, page_2048));
+    }
+
+    #[test]
+    fn intercept_immediate_input_filters_camera_receipts_and_preserves_other_events() {
+        let input = vec![
+            scene::Input::Quit,
+            scene::Input::CameraArrived { serial: 42 },
+            scene::Input::CameraUnavailable { serial: 43 },
+            scene::Input::DismissPopup,
+        ];
+        let remaining = super::intercept_immediate_input(input);
+        assert_eq!(remaining.len(), 2);
+        assert!(matches!(remaining[0], scene::Input::Quit));
+        assert!(matches!(remaining[1], scene::Input::DismissPopup));
+    }
+
+    #[test]
+    fn publish_incremental_matches_full_publish_across_dirty_updates() {
+        let (driver, mut display) = scene::connect();
+        let mut presenter = super::Presenter {
+            sink: super::Sink::InProcess { assets: tile_viewer::Assets::pending(), driver },
+            sent: scene::Scene::default(),
+            generation: 1,
+            prepared: 1,
+            announced: 1,
+            tables: Tables::adopted(1),
+            sent_patches: Default::default(),
+            reserve: 0,
+            stats: super::PublishStats::default(),
+        };
+        let shape = scene::WorldShape { cols: 4, rows: 4, wrap_x: false, wrap_y: false };
+        let mut s = scene::Scene::empty_with(shape, [(true, true), (false, false)]);
+        s.set(0, 1, 2, 10);
+        s.set_phase(0, 1, 2, 5);
+        s.set_offset(0, 1, 2, (-3, 7));
+        s.set(1, 3, 1, 22);
+
+        // Initial publish with None sends full world.
+        assert!(presenter.publish_incremental(&mut s, None));
+        assert!(display.receive(std::time::Duration::ZERO));
+        assert_eq!(display.scene().layers, s.layers);
+
+        // Incremental publish updates only dirty cells (1, 2) and (0, 0).
+        s.set(0, 1, 2, 0);
+        s.set_phase(0, 1, 2, 0);
+        s.set_offset(0, 1, 2, (0, 0));
+        s.set(0, 0, 0, 99);
+        assert!(presenter.publish_incremental(&mut s, Some(&[(0, 0), (1, 2)])));
+        assert!(display.receive(std::time::Duration::ZERO));
+        assert_eq!(display.scene().layers, s.layers);
+        assert_eq!(presenter.sent.layers, s.layers);
     }
 }

@@ -22,8 +22,97 @@ static ALLOCATOR: inproc::alloc::PrivateHeap = inproc::alloc::PrivateHeap::new()
 #[cfg_attr(not(all(windows, target_arch = "x86")), allow(dead_code))]
 pub(crate) mod callbacks {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::time::Instant;
 
     use civ3_steam::wire::DispatchedCallback;
+
+    /// Idle callback polling interval when Steam is initialized but no async
+    /// `CCallResult` is pending and no lobby/P2P activity occurred recently.
+    pub const IDLE_POLL_INTERVAL_MS: u64 = 250;
+    /// Window after any matchmaking/P2P call or delivered callback during
+    /// which `SteamAPI_RunCallbacks` polls on every tick without throttling.
+    pub const ACTIVE_POLL_WINDOW_MS: u64 = 2000;
+    /// Maximum callbacks drained in a single `PollCallbacksBatch` unixlib call.
+    pub const POLL_BATCH_SIZE: u32 = 32;
+
+    /// Lock-free gate that suppresses empty `CALL_STEAM` round-trips when
+    /// Steam is uninitialized or idle while keeping multiplayer lobbies, P2P
+    /// sessions, and pending `CCallResult`s at full immediate poll rate.
+    pub struct CallbackPollGate {
+        initialized: AtomicBool,
+        pending_call_results: AtomicU32,
+        active_until_ms: AtomicU64,
+        last_poll_ms: AtomicU64,
+    }
+
+    impl CallbackPollGate {
+        pub const fn new() -> Self {
+            Self {
+                initialized: AtomicBool::new(false),
+                pending_call_results: AtomicU32::new(0),
+                active_until_ms: AtomicU64::new(0),
+                last_poll_ms: AtomicU64::new(0),
+            }
+        }
+
+        pub fn set_initialized(&self, on: bool, now_ms: u64) {
+            self.initialized.store(on, Ordering::Release);
+            if on {
+                self.mark_active(now_ms);
+            } else {
+                self.pending_call_results.store(0, Ordering::Release);
+                self.active_until_ms.store(0, Ordering::Release);
+                self.last_poll_ms.store(0, Ordering::Release);
+            }
+        }
+
+        pub fn mark_active(&self, now_ms: u64) {
+            let until = now_ms.saturating_add(ACTIVE_POLL_WINDOW_MS);
+            self.active_until_ms.fetch_max(until, Ordering::AcqRel);
+        }
+
+        pub fn set_pending_call_results(&self, count: u32, now_ms: u64) {
+            self.pending_call_results.store(count, Ordering::Release);
+            if count > 0 {
+                self.mark_active(now_ms);
+            }
+        }
+
+        /// Returns `true` when `SteamAPI_RunCallbacks` should perform a
+        /// batched `CALL_STEAM` poll at `now_ms`, updating `last_poll_ms`.
+        pub fn should_poll(&self, now_ms: u64) -> bool {
+            if !self.initialized.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.pending_call_results.load(Ordering::Acquire) > 0
+                || now_ms <= self.active_until_ms.load(Ordering::Acquire)
+            {
+                self.last_poll_ms.store(now_ms, Ordering::Release);
+                return true;
+            }
+            let last = self.last_poll_ms.load(Ordering::Acquire);
+            if last != 0 && now_ms.saturating_sub(last) < IDLE_POLL_INTERVAL_MS {
+                return false;
+            }
+            self.last_poll_ms.store(now_ms, Ordering::Release);
+            true
+        }
+    }
+
+    static POLL_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    pub static POLL_GATE: CallbackPollGate = CallbackPollGate::new();
+
+    #[inline]
+    pub fn now_ms() -> u64 {
+        (POLL_EPOCH.elapsed().as_millis() as u64).max(1)
+    }
+
+    #[inline]
+    pub fn mark_steam_activity() {
+        POLL_GATE.mark_active(now_ms());
+    }
 
     #[inline]
     pub fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
@@ -90,6 +179,10 @@ pub(crate) mod callbacks {
         pub fn clear(&mut self) {
             self.callbacks.clear();
             self.call_results.clear();
+        }
+
+        pub fn pending_call_results_count(&self) -> u32 {
+            self.call_results.len() as u32
         }
 
         pub fn snapshot_callbacks(&self, callback_id: i32) -> Vec<(usize, u64)> {
@@ -210,7 +303,9 @@ mod exports {
     use civ3_steam::CIV3_APP_ID;
     use civ3_steam::wire::{Request, Response};
 
-    use crate::callbacks::{CallbackRegistry, dispatch_message, guard};
+    use crate::callbacks::{
+        CallbackRegistry, POLL_BATCH_SIZE, POLL_GATE, dispatch_message, guard, now_ms,
+    };
     use crate::client;
     use crate::vtables;
 
@@ -292,8 +387,14 @@ mod exports {
                 return 0;
             }
             match client::call(&Request::Init { app_id: CIV3_APP_ID }) {
-                Some(Response::Bool(ok)) => u8::from(ok),
-                _ => 0,
+                Some(Response::Bool(ok)) => {
+                    POLL_GATE.set_initialized(ok, now_ms());
+                    u8::from(ok)
+                }
+                _ => {
+                    POLL_GATE.set_initialized(false, now_ms());
+                    0
+                }
             }
         })
     }
@@ -308,6 +409,7 @@ mod exports {
                 }
                 return;
             }
+            POLL_GATE.set_initialized(false, now_ms());
             let _ = client::call(&Request::Shutdown);
             if let Ok(mut reg) = REGISTRY.lock() {
                 reg.clear();
@@ -374,6 +476,7 @@ mod exports {
             }
             let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
             reg.register_call_result(cb as usize, async_call);
+            POLL_GATE.set_pending_call_results(reg.pending_call_results_count(), now_ms());
         });
     }
 
@@ -393,7 +496,60 @@ mod exports {
             }
             let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
             reg.unregister_call_result(cb as usize, async_call);
+            POLL_GATE.set_pending_call_results(reg.pending_call_results_count(), now_ms());
         });
+    }
+
+    fn dispatch_one(msg: &mut civ3_steam::wire::DispatchedCallback) {
+        dispatch_message(
+            |f| {
+                let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                f(&mut reg);
+            },
+            msg,
+            |addr| {
+                let base = addr as *mut CCallbackBase;
+                unsafe {
+                    let vt = (*base).vtable;
+                    if vt.is_null() {
+                        return None;
+                    }
+                    Some(((*vt).get_callback_size_bytes)(base))
+                }
+            },
+            |addr, payload, io_failure, async_call| {
+                let base = addr as *mut CCallbackBase;
+                let mut dummy = [0u8; 8];
+                let ptr = if payload.is_empty() {
+                    dummy.as_mut_ptr()
+                } else {
+                    payload.as_mut_ptr()
+                };
+                let lo = async_call as u32;
+                let hi = (async_call >> 32) as u32;
+                unsafe {
+                    let vt = (*base).vtable;
+                    if !vt.is_null() {
+                        ((*vt).run_call_result)(base, ptr.cast(), u8::from(io_failure), lo, hi);
+                    }
+                }
+            },
+            |addr, payload| {
+                let base = addr as *mut CCallbackBase;
+                let mut dummy = [0u8; 8];
+                let ptr = if payload.is_empty() {
+                    dummy.as_mut_ptr()
+                } else {
+                    payload.as_mut_ptr()
+                };
+                unsafe {
+                    let vt = (*base).vtable;
+                    if !vt.is_null() {
+                        ((*vt).run_callback)(base, ptr.cast());
+                    }
+                }
+            },
+        );
     }
 
     #[unsafe(no_mangle)]
@@ -406,59 +562,49 @@ mod exports {
                 }
                 return;
             }
-            for _ in 0..128 {
-                let Some(Response::Callback(Some(mut msg))) = client::call(&Request::PollCallback) else {
-                    break;
-                };
-                dispatch_message(
-                    |f| {
-                        let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-                        f(&mut reg);
-                    },
-                    &mut msg,
-                    |addr| {
-                        let base = addr as *mut CCallbackBase;
-                        unsafe {
-                            let vt = (*base).vtable;
-                            if vt.is_null() {
-                                return None;
-                            }
-                            Some(((*vt).get_callback_size_bytes)(base))
+            let now = now_ms();
+            if !POLL_GATE.should_poll(now) {
+                return;
+            }
+            let mut dispatched_any = false;
+            // Drain up to 4 batches of 32 callbacks (128 total), stopping as
+            // soon as a batch returns fewer than `POLL_BATCH_SIZE` items so
+            // normal frames issue at most 1 `CALL_STEAM` unixlib round-trip.
+            for _ in 0..4 {
+                match client::call(&Request::PollCallbacksBatch { max_count: POLL_BATCH_SIZE }) {
+                    Some(Response::Callbacks(mut batch)) => {
+                        let full = batch.len() >= POLL_BATCH_SIZE as usize;
+                        for msg in &mut batch {
+                            dispatched_any = true;
+                            dispatch_one(msg);
                         }
-                    },
-                    |addr, payload, io_failure, async_call| {
-                        let base = addr as *mut CCallbackBase;
-                        let mut dummy = [0u8; 8];
-                        let ptr = if payload.is_empty() {
-                            dummy.as_mut_ptr()
-                        } else {
-                            payload.as_mut_ptr()
-                        };
-                        let lo = async_call as u32;
-                        let hi = (async_call >> 32) as u32;
-                        unsafe {
-                            let vt = (*base).vtable;
-                            if !vt.is_null() {
-                                ((*vt).run_call_result)(base, ptr.cast(), u8::from(io_failure), lo, hi);
-                            }
+                        if !full {
+                            break;
                         }
-                    },
-                    |addr, payload| {
-                        let base = addr as *mut CCallbackBase;
-                        let mut dummy = [0u8; 8];
-                        let ptr = if payload.is_empty() {
-                            dummy.as_mut_ptr()
-                        } else {
-                            payload.as_mut_ptr()
-                        };
-                        unsafe {
-                            let vt = (*base).vtable;
-                            if !vt.is_null() {
-                                ((*vt).run_callback)(base, ptr.cast());
-                            }
+                    }
+                    // Compatibility fallback if running against an older
+                    // `civ3r-native` that predates `Op::PollCallbacksBatch`.
+                    None => {
+                        for _ in 0..128 {
+                            let Some(Response::Callback(Some(mut msg))) = client::call(&Request::PollCallback) else {
+                                break;
+                            };
+                            dispatched_any = true;
+                            dispatch_one(&mut msg);
                         }
-                    },
-                );
+                        break;
+                    }
+                    Some(_) => break,
+                }
+            }
+            if dispatched_any {
+                let pending = REGISTRY
+                    .lock()
+                    .map(|r| r.pending_call_results_count())
+                    .unwrap_or(0);
+                let ts = now_ms();
+                POLL_GATE.set_pending_call_results(pending, ts);
+                POLL_GATE.mark_active(ts);
             }
         });
     }
@@ -705,5 +851,38 @@ mod tests {
             |addr, _| invoked.push(addr),
         );
         assert_eq!(invoked, vec![0x7000]);
+    }
+
+    #[test]
+    fn callback_poll_gate_skips_uninitialized_and_throttles_idle_polls() {
+        use crate::callbacks::{ACTIVE_POLL_WINDOW_MS, CallbackPollGate, IDLE_POLL_INTERVAL_MS};
+
+        let gate = CallbackPollGate::new();
+        // Before SteamAPI_Init: never polls (0 unixlib calls).
+        assert!(!gate.should_poll(1));
+        assert!(!gate.should_poll(1000));
+
+        // After init: active for ACTIVE_POLL_WINDOW_MS (polls immediately).
+        gate.set_initialized(true, 100);
+        assert!(gate.should_poll(100));
+        assert!(gate.should_poll(105));
+        assert!(gate.should_poll(100 + ACTIVE_POLL_WINDOW_MS));
+
+        // Past active window with 0 pending call results: throttled to IDLE_POLL_INTERVAL_MS.
+        let idle_start = 100 + ACTIVE_POLL_WINDOW_MS + 10;
+        assert!(!gate.should_poll(idle_start));
+        assert!(gate.should_poll(100 + ACTIVE_POLL_WINDOW_MS + IDLE_POLL_INTERVAL_MS));
+        assert!(!gate.should_poll(100 + ACTIVE_POLL_WINDOW_MS + IDLE_POLL_INTERVAL_MS + 16));
+
+        // Registering an async call result wakes immediate polling on every tick.
+        let t_call = 5000;
+        gate.set_pending_call_results(1, t_call);
+        assert!(gate.should_poll(t_call + 1));
+        assert!(gate.should_poll(t_call + 2));
+
+        // After shutdown: completely suppressed again.
+        gate.set_initialized(false, 6000);
+        assert!(!gate.should_poll(6000));
+        assert!(!gate.should_poll(9000));
     }
 }

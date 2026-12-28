@@ -50,7 +50,7 @@ pub mod world;
 pub mod world_input;
 
 pub use build::{Addresses, Build};
-pub use world::{Civ3, CityInfo, DrawnEffect, DrawnUnit, EffectSource, IconBuilding, ImprovementInfo, MapInfo, Players, TileRecord, ViewState, WallBuilding};
+pub use world::{Civ3, CityInfo, DisplayFlags, DrawnEffect, DrawnUnit, EffectSource, IconBuilding, ImprovementInfo, MapInfo, Players, TileRecord, UnitTable, ViewState, WallBuilding};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Civ3Error {

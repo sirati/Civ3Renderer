@@ -150,6 +150,76 @@ static COMMANDS: LazyLock<handoff::Mailbox<Command>> = LazyLock::new(handoff::Ma
 struct Published { map: Option<MapKey>, initialized: bool, focus: Focus, arrival: Option<Arrival> }
 static PUBLISHED: handoff::Latest<Published> = handoff::Latest::new();
 
+/// Callback invoked on the game thread (outside `STATE` borrow) whenever a
+/// semantic camera focus or combat arrival request is issued, so the bridge
+/// can push `[CameraFocus, CameraArrival]` out-of-band without waiting for a
+/// full publisher round.
+pub static ON_FOCUS: OnceLock<Box<dyn Fn(Focus, Option<Arrival>) + Send + Sync>> = OnceLock::new();
+
+/// Latest viewer viewport rectangles in full-size world pixels `[x0, y0, x1, y1]`,
+/// published lock-free by the bridge so combat/bombard focus can skip waiting
+/// when the combat bounds are already completely visible on screen.
+static VISIBLE_RECTS: handoff::Latest<Vec<[i32; 4]>> = handoff::Latest::new();
+
+/// Updates the viewer's visible world-pixel rectangles `[x0, y0, x1, y1]` (in
+/// full-size world coordinates).
+pub fn set_visible_rects(rects: Vec<[i32; 4]>) {
+    VISIBLE_RECTS.publish(rects);
+}
+
+fn axis_covers(lo: i32, hi: i32, r_lo: i32, r_hi: i32, period: i32, wrap: bool) -> bool {
+    if r_lo >= r_hi || lo > hi {
+        return false;
+    }
+    if lo >= r_lo && hi <= r_hi {
+        return true;
+    }
+    if wrap && period > 0 {
+        let r_span = r_hi.saturating_sub(r_lo);
+        let b_span = hi.saturating_sub(lo);
+        if r_span >= period {
+            return true;
+        }
+        if b_span > r_span {
+            return false;
+        }
+        let start = (lo - r_lo).rem_euclid(period);
+        return start.saturating_add(b_span) <= r_span;
+    }
+    false
+}
+
+/// Returns whether `bounds` (`[x0, y0, x1, y1]` in full-size world pixels) are
+/// already completely contained inside at least one reported viewer rectangle.
+pub fn bounds_in_visible_rects(bounds: [i32; 4], rects: &[[i32; 4]], period: (i32, i32), wrap: (bool, bool)) -> bool {
+    rects.iter().any(|&[rx0, ry0, rx1, ry1]| {
+        axis_covers(bounds[0], bounds[2], rx0, rx1, period.0, wrap.0)
+            && axis_covers(bounds[1], bounds[3], ry0, ry1, period.1, wrap.1)
+    })
+}
+
+fn scale_focus_for_zoom(focus: Focus, arrival: Option<Arrival>, zoomed_out: bool) -> (Focus, Option<Arrival>) {
+    let n = if zoomed_out { 2 } else { 1 };
+    let focus = Focus { serial: focus.serial, center: (focus.center.0 / n, focus.center.1 / n) };
+    let arrival = arrival.map(|mut request| {
+        request.bounds = [
+            request.bounds[0].div_euclid(n),
+            request.bounds[1].div_euclid(n),
+            request.bounds[2].div_euclid(n) + i32::from(request.bounds[2].rem_euclid(n) != 0),
+            request.bounds[3].div_euclid(n) + i32::from(request.bounds[3].rem_euclid(n) != 0),
+        ];
+        request
+    });
+    (focus, arrival)
+}
+
+fn notify_focus(game: Civ3, focus: Focus, arrival: Option<Arrival>) {
+    let Some(cb) = ON_FOCUS.get() else { return };
+    let zoomed_out = game.zoomed_out().unwrap_or(false);
+    let (focus, arrival) = scale_focus_for_zoom(focus, arrival, zoomed_out);
+    cb(focus, arrival);
+}
+
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     static LAST_PUBLISHED: Cell<Option<Published>> = const { Cell::new(None) };
@@ -379,22 +449,41 @@ fn combat_bounds(center: (i32, i32), other: Option<(i32, i32)>, period: (i32, i3
 
 /// Both endpoints have already passed native visibility/detection policy.
 /// The barrier is armed before with_state publishes its immutable request.
+/// When the combat bounds are already completely inside a reported viewer
+/// viewport, publishes the focus immediately out-of-band without arming a
+/// blocking arrival wait.
 pub fn request_combat(game: Civ3, first: (i32, i32), other: Option<(i32, i32)>) -> Option<u64> {
     if !active() || city_active() { return None; }
     let key = map_key(game)?;
     let map = game.map().ok()?;
-    with_state(|state| {
+    let period = (key.width * 64, key.height * 32);
+    let wrap = (map.wrap_x, map.wrap_y);
+    let rects = VISIBLE_RECTS.load();
+    let outcome = with_state(|state| {
         if !state.request_tile(key, first) { return None; }
         let center = state.focus.center;
         let other = other.filter(|t| (0..key.width).contains(&t.0) && (0..key.height).contains(&t.1)).map(tile_center);
-        let bounds = combat_bounds(center, other, (key.width * 64, key.height * 32), (map.wrap_x, map.wrap_y));
+        let bounds = combat_bounds(center, other, period, wrap);
         state.focus.center = (bounds[0] + (bounds[2] - bounds[0]) / 2, bounds[1] + (bounds[3] - bounds[1]) / 2);
-        let serial = state.focus.serial;
-        state.arrival = Some(Arrival { serial, bounds });
-        log::debug!("native combat camera {serial}: full-size bounds {bounds:?}");
-        crate::camera_arrival::arm(serial);
-        Some(serial)
-    })
+        let focus = state.focus;
+        let already_visible = rects
+            .as_deref()
+            .is_some_and(|r| bounds_in_visible_rects(bounds, r, period, wrap));
+        if already_visible {
+            state.arrival = None;
+            log::debug!("native combat camera {}: bounds {bounds:?} already in view (no wait)", focus.serial);
+            Some((focus, None))
+        } else {
+            let arrival = Arrival { serial: focus.serial, bounds };
+            state.arrival = Some(arrival);
+            log::debug!("native combat camera {}: full-size bounds {bounds:?}", focus.serial);
+            crate::camera_arrival::arm(focus.serial);
+            Some((focus, Some(arrival)))
+        }
+    });
+    let (focus, arrival) = outcome?;
+    notify_focus(game, focus, arrival);
+    arrival.map(|a| a.serial)
 }
 
 pub fn finish_combat(serial: u64) {
@@ -421,7 +510,13 @@ fn wheel_step(speed: i32, zoomed_out: bool) -> (i32, i32) {
 pub fn request_tile(game: Civ3, tile: (i32, i32)) -> bool {
     if !ENABLED.load(Ordering::Acquire) || city_active() { return false; }
     let Some(key) = map_key(game) else { return false };
-    with_state(|state| state.request_tile(key, tile))
+    let emitted = with_state(|state| state.request_tile(key, tile).then_some(state.focus));
+    if let Some(focus) = emitted {
+        notify_focus(game, focus, None);
+        true
+    } else {
+        false
+    }
 }
 
 /// The bring-tile function may reject a request before reaching its setter.
@@ -506,15 +601,20 @@ pub fn install(game: Civ3) -> Result<(), inproc::hook::HookError> {
         let Some(key) = map_key(game) else { return call.original() };
         let city = city_active();
         let zoom = game.zoomed_out().unwrap_or(false);
-        let comparison = with_state(|state| {
+        let (comparison, emitted) = with_state(|state| {
             // Preserve pending bring requests across the initial map identity.
             let pending = state.pending_tile;
+            let prev_serial = state.focus.serial;
             state.map(key);
             state.pending_tile = pending;
             let rect = Ptr32::<[i32; 4]>::new(0x9C_B3FC).read().unwrap_or([0, 0, 1024, 768]);
             state.setter((call.x as i32, call.y as i32), rect, zoom, city);
-            state.comparison
+            let emitted = (state.focus.serial != prev_serial).then_some(state.focus);
+            (state.comparison, emitted)
         });
+        if let Some(focus) = emitted {
+            notify_focus(game, focus, None);
+        }
         if city || comparison { return call.original(); }
         // Preserve the setter's invalidation and bookkeeping, then constrain
         // the native map range without changing any UI/client dimensions.
@@ -751,5 +851,18 @@ mod tests {
         s.setter((1200, 600), [0, 0, 1024, 768], true, false);
         assert_eq!(s.focus.center, (3424, 1968));
         assert_eq!(full_size((1712, 984), true), s.focus.center);
+    }
+
+    #[test]
+    fn bounds_in_visible_rects_detects_in_view_and_wrapped_combat_without_waiting() {
+        let rects = [[500, 200, 1500, 1000]];
+        assert!(bounds_in_visible_rects([600, 300, 728, 364], &rects, (8000, 4000), (false, false)));
+        // Partially clipped combat must still wait/focus.
+        assert!(!bounds_in_visible_rects([450, 300, 600, 364], &rects, (8000, 4000), (false, false)));
+        // Wrapping X: combat near seam [-64..64] inside viewer rect spanning [7800..8200].
+        assert!(bounds_in_visible_rects([-64, 300, 64, 364], &[[7800, 200, 8200, 1000]], (8000, 4000), (true, false)));
+        assert!(!bounds_in_visible_rects([-64, 300, 64, 364], &[[7800, 200, 8200, 1000]], (8000, 4000), (false, false)));
+        // Empty rects (before viewer reports viewport) never falsely skip waiting.
+        assert!(!bounds_in_visible_rects([600, 300, 728, 364], &[], (8000, 4000), (true, false)));
     }
 }

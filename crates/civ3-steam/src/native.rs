@@ -635,30 +635,8 @@ impl NativeSteamBackend {
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl SteamBackend for NativeSteamBackend {
-    fn init(&mut self, app_id: u32) -> bool {
-        if self.conn.is_some() {
-            return true;
-        }
-        self.conn = ConnectedClient::connect(app_id);
-        self.conn.is_some()
-    }
-
-    fn shutdown(&mut self) {
-        self.conn = None;
-    }
-
-    fn poll_callback(&mut self) -> Option<DispatchedCallback> {
-        let conn = self.conn.as_mut()?;
-        if !conn.utils.is_null() {
-            // ISteamUtils007 slot 14 (+0x38 on 32-bit): RunFrame().
-            unsafe {
-                let f: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(vtable_slot(conn.utils, 14));
-                f(conn.utils);
-            }
-        }
+    fn poll_one_after_run_frame(conn: &mut ConnectedClient) -> Option<DispatchedCallback> {
         let unix_pack4 = cfg!(unix);
         // Drain unknown/internal Steam callbacks until we hit one Civ3 handles
         // or the queue is empty.
@@ -728,6 +706,57 @@ impl SteamBackend for NativeSteamBackend {
             }
         }
         None
+    }
+}
+
+impl SteamBackend for NativeSteamBackend {
+    fn init(&mut self, app_id: u32) -> bool {
+        if self.conn.is_some() {
+            return true;
+        }
+        self.conn = ConnectedClient::connect(app_id);
+        self.conn.is_some()
+    }
+
+    fn shutdown(&mut self) {
+        self.conn = None;
+    }
+
+    fn poll_callback(&mut self) -> Option<DispatchedCallback> {
+        let conn = self.conn.as_mut()?;
+        if !conn.utils.is_null() {
+            // ISteamUtils007 slot 14 (+0x38 on 32-bit): RunFrame().
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(vtable_slot(conn.utils, 14));
+                f(conn.utils);
+            }
+        }
+        Self::poll_one_after_run_frame(conn)
+    }
+
+    fn poll_callbacks_batch(&mut self, max_count: u32) -> Vec<DispatchedCallback> {
+        let Some(conn) = self.conn.as_mut() else {
+            return Vec::new();
+        };
+        let cap = (max_count as usize).min(128);
+        if cap == 0 {
+            return Vec::new();
+        }
+        if !conn.utils.is_null() {
+            // RunFrame() once per batch instead of once per callback.
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(vtable_slot(conn.utils, 14));
+                f(conn.utils);
+            }
+        }
+        let mut out = Vec::new();
+        for _ in 0..cap {
+            let Some(cb) = Self::poll_one_after_run_frame(conn) else {
+                break;
+            };
+            out.push(cb);
+        }
+        out
     }
 
     fn b_logged_on(&mut self) -> bool {

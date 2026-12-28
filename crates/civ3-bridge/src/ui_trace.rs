@@ -611,12 +611,16 @@ impl NativeUi {
         let Some(sites) = civ3_sys::controls::sites(build) else { return Self::default() };
         let mem = crate::ui_selection::Memory::new();
         let controls = civ3_sys::controls::controls(&mem, &sites);
+        let arts = civ3_sys::control_art::of_many(&civ3_sys::controls::Live, &sites, &controls)
+            .into_iter()
+            .filter_map(|(idx, art)| control_art_from(model, &controls[idx], art))
+            .collect();
         Self {
             modal_stack: civ3_sys::modal::modal_stack(&mem, build).unwrap_or_default(),
             title: civ3_sys::controls::title_layout(&mem, build),
             military: civ3_sys::controls::screens::military_unit_strips(&mem, &controls),
             status_row: civ3_sys::controls::status_unit_row(&mem, &sites, &controls),
-            arts: controls.iter().filter_map(|control| control_art(model, &sites, control)).collect(),
+            arts,
             selection: mem.finish(sites),
             controls,
         }
@@ -627,9 +631,20 @@ impl NativeUi {
 /// state and that state is the pointer's (not forced): the sprites of its
 /// pieces as the mirror knows them.
 fn control_art(model: &UiModel, sites: &civ3_sys::controls::Sites, control: &civ3_sys::controls::Control) -> Option<crate::looks::ControlArt> {
+    let art = civ3_sys::control_art::of(&civ3_sys::controls::Live, sites, control)?;
+    control_art_from(model, control, art)
+}
+
+fn control_art_from(
+    model: &UiModel,
+    control: &civ3_sys::controls::Control,
+    art: civ3_sys::control_art::StateArt,
+) -> Option<crate::looks::ControlArt> {
     use crate::looks::look_state;
     use civ3_sys::control_art::Select;
-    let art = civ3_sys::control_art::of(&civ3_sys::controls::Live, sites, control).filter(|a| !a.forced)?;
+    if art.forced {
+        return None;
+    }
     let sprites: Vec<u32> = art.pieces.iter().flatten().map(|(_, s)| *s).collect();
     let mut sources = sprites.iter().map(|&sprite| model.sprite_source(sprite).cloned());
     let pieces = art
@@ -782,7 +797,11 @@ fn with_model<R>(present: bool, f: impl FnOnce(&mut UiModel) -> R) -> Option<R> 
             *slot = CAPTURE.take_model();
             if slot.is_some() {
                 let _ = OWNER.set(std::thread::current().id());
+                crate::pin_game_thread();
             }
+        }
+        if present {
+            crate::pin_game_thread();
         }
         let model = slot.as_mut()?;
         if let Some(on) = requested_skipping() {

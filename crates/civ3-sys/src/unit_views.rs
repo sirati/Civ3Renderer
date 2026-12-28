@@ -4,10 +4,18 @@
 //! or overwriting the animator's drawing lists. All calls and live pointers
 //! remain on the game's thread.
 
+use std::cell::RefCell;
+
 use inproc::Ptr32;
+use inproc::mem::{BulkReader, MemReader};
 
 use crate::modal::FunctionSite;
-use crate::{Build, Civ3, Civ3Error, TileRecord, layout as L};
+use crate::{Build, Civ3, Civ3Error, MapInfo, TileRecord, layout as L};
+
+thread_local! {
+    static ANIM_MEM: RefCell<MemReader> = RefCell::new(MemReader::with_capacity(2064));
+    static ANIM_BULK: RefCell<BulkReader> = RefCell::new(BulkReader::with_limits(512, 64 * 1024));
+}
 
 inproc::fastcall_hook! {
     /// `void Animator::build_unit_list(this)`.
@@ -80,28 +88,100 @@ pub fn display_flags(unit: u32) -> Result<(bool, bool), Civ3Error> {
 /// to decide whether to play an animation or finish/seek it immediately.
 /// `reset` mirrors the original list builder's loaded-animation reset.
 pub fn set_animation_member(unit: u32, member: bool, reset: bool) -> Result<(), Civ3Error> {
+    set_animation_member_with_loaded(unit, member, reset, None)
+}
+
+/// Like [`set_animation_member`], skipping the `Unit+0x38D` read when the
+/// caller already knows `anim_loaded` from a bulk [`crate::DisplayFlags`] read.
+pub fn set_animation_member_with_loaded(
+    unit: u32,
+    member: bool,
+    reset: bool,
+    anim_loaded: Option<bool>,
+) -> Result<(), Civ3Error> {
     let p = Ptr32::<u8>::new(unit);
     p.offset::<u8>(0x24D)?.write(&u8::from(member))?;
-    if reset && p.offset::<u8>(0x38D)?.read()? != 0 {
-        p.offset::<u32>(0x3A8)?.write(&0)?;
+    if reset {
+        let loaded = match anim_loaded {
+            Some(v) => v,
+            None => p.offset::<u8>(0x38D)?.read()? != 0,
+        };
+        if loaded {
+            p.offset::<u32>(0x3A8)?.write(&0)?;
+        }
     }
     Ok(())
 }
 
+/// Snapshot of Civ3's pending one-shot unit animation queue
+/// (`Animator+0x100C..0x1810`), read in 1 syscall when idle and 2 syscalls
+/// when units are queued.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingQueue {
+    /// Tiles `(x, y)` of all queued pending-animation units.
+    pub tiles: Vec<(i32, i32)>,
+    /// Whether any of the first 16 queued units has its moving byte (`+0x5D`)
+    /// set (for frame-time instrumentation).
+    pub any_moving: bool,
+}
+
+/// Reads both pending unit tiles and the `any_moving` flag from
+/// `Animator+0x100C..0x1810` in at most 2 syscalls.
+pub fn pending_unit_queue(game: Civ3) -> Result<PendingQueue, Civ3Error> {
+    const QUEUE_OFFSET: u32 = 0x100C;
+    const COUNT_OFFSET: u32 = 0x180C;
+    const QUEUE_SPAN: usize = (COUNT_OFFSET + 4 - QUEUE_OFFSET) as usize;
+    const UNIT_SPAN_START: u32 = 0x24;
+    const UNIT_MOVING_REL: usize = (0x5D - UNIT_SPAN_START) as usize;
+    const UNIT_SPAN_LEN: usize = UNIT_MOVING_REL + 1;
+
+    let animator = game.addrs.main_screen_form + L::MAIN_SCREEN_FORM_ANIMATOR;
+    let mut ptrs: Vec<u32> = Vec::new();
+    ANIM_MEM.with_borrow_mut(|r| -> Result<(), Civ3Error> {
+        let slice = r.read_exact(animator + QUEUE_OFFSET, QUEUE_SPAN)?;
+        let count = slice.read_i32((COUNT_OFFSET - QUEUE_OFFSET) as usize)?.clamp(0, 512) as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        ptrs.reserve(count);
+        for i in 0..count {
+            let ptr = slice.read_u32(i * 4)?;
+            if ptr != 0 {
+                ptrs.push(ptr);
+            }
+        }
+        Ok(())
+    })?;
+    if ptrs.is_empty() {
+        return Ok(PendingQueue::default());
+    }
+    let mut tiles = Vec::with_capacity(ptrs.len());
+    let mut any_moving = false;
+    ANIM_BULK.with_borrow_mut(|bulk| -> Result<(), Civ3Error> {
+        bulk.clear();
+        for &ptr in &ptrs {
+            bulk.push(ptr.wrapping_add(UNIT_SPAN_START), UNIT_SPAN_LEN);
+        }
+        bulk.execute();
+        for i in 0..ptrs.len() {
+            let s = bulk.get(i)?;
+            let x = s.read_i32(0)?;
+            let y = s.read_i32(4)?;
+            tiles.push((x, y));
+            if i < 16 && s.read_u8(UNIT_MOVING_REL)? != 0 {
+                any_moving = true;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(PendingQueue { tiles, any_moving })
+}
+
 /// Tiles of the explicitly pending native unit animations. Refreshing
-/// their defender choices avoids waiting for the 33-ms full-map selector
+/// their defender choices avoids waiting for the full-map selector
 /// cache when movement or combat starts on a newly selected stack.
 pub fn pending_unit_tiles(game: Civ3) -> Result<Vec<(i32, i32)>, Civ3Error> {
-    let animator = Ptr32::<u8>::new(game.addrs.main_screen_form + L::MAIN_SCREEN_FORM_ANIMATOR);
-    let count = animator.offset::<i32>(0x180C)?.read()?.clamp(0, 512) as usize;
-    let pointers = animator.offset::<u32>(0x100C)?.read_array(count)?;
-    let mut out = Vec::new();
-    for ptr in pointers {
-        if ptr == 0 { continue; }
-        let xy: [i32; 2] = Ptr32::<u8>::new(ptr).offset(0x24)?.read()?;
-        out.push((xy[0], xy[1]));
-    }
-    Ok(out)
+    Ok(pending_unit_queue(game)?.tiles)
 }
 
 /// A live city or tile effect. These addresses are consumed synchronously
@@ -117,35 +197,82 @@ pub struct EffectAnimation {
 /// The original effect builder must have run first: it owns expired tile
 /// effects and removes them from the linked list.
 pub fn effect_animations(game: Civ3) -> Result<Vec<EffectAnimation>, Civ3Error> {
+    const CITY_SPAN_START: u32 = L::CITY_BODY_X;
+    const CITY_SPAN_LEN: usize = (L::CITY_BODY_FIELD_A4 + 4 - CITY_SPAN_START) as usize;
     let mut out = Vec::new();
-    let list = Ptr32::<u8>::new(game.addrs.cities);
-    let items: Ptr32<[u32; 2]> = list.offset::<Ptr32<[u32; 2]>>(L::CITIES_CITIES)?.read()?;
-    let last: i32 = list.offset::<i32>(L::CITIES_LASTINDEX)?.read()?;
-    if !items.is_null() {
-        for [_, body] in items.read_array(last.clamp(-1, 0xFFFF).saturating_add(1) as usize)? {
-            if body == 0 { continue; }
-            let body = Ptr32::<u8>::new(body);
-            if body.offset::<i32>(L::CITY_BODY_FIELD_A4)?.read()? > 0 {
-                out.push(EffectAnimation {
-                    animation: body.offset::<u8>(L::CITY_BODY_STRUCT_198)?.raw(),
-                    tile: (i32::from(body.offset::<i16>(L::CITY_BODY_X)?.read()?),
-                           i32::from(body.offset::<i16>(L::CITY_BODY_Y)?.read()?)),
-                });
-            }
+    let (items, last) = ANIM_MEM.with_borrow_mut(|r| -> Result<(Ptr32<[u32; 2]>, i32), Civ3Error> {
+        let hdr = r.read_exact(game.addrs.cities, (L::CITIES_LASTINDEX + 4) as usize)?;
+        Ok((hdr.read_ptr(L::CITIES_CITIES as usize)?, hdr.read_i32(L::CITIES_LASTINDEX as usize)?))
+    })?;
+    if !items.is_null() && last >= 0 {
+        let bodies: Vec<u32> = items
+            .read_array(last.clamp(-1, 0xFFFF).saturating_add(1) as usize)?
+            .into_iter()
+            .filter_map(|[_, body]| (body != 0).then_some(body))
+            .collect();
+        if !bodies.is_empty() {
+            ANIM_BULK.with_borrow_mut(|bulk| -> Result<(), Civ3Error> {
+                bulk.clear();
+                for &body in &bodies {
+                    bulk.push(body.wrapping_add(CITY_SPAN_START), CITY_SPAN_LEN);
+                }
+                bulk.execute();
+                for (i, &body) in bodies.iter().enumerate() {
+                    let s = bulk.get(i)?;
+                    if s.read_i32((L::CITY_BODY_FIELD_A4 - CITY_SPAN_START) as usize)? > 0 {
+                        let x = i32::from(s.read_i16(0)?);
+                        let y = i32::from(s.read_i16((L::CITY_BODY_Y - CITY_SPAN_START) as usize)?);
+                        out.push(EffectAnimation {
+                            animation: body.wrapping_add(L::CITY_BODY_STRUCT_198),
+                            tile: (x, y),
+                        });
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
     let mut seen = std::collections::HashSet::new();
     let mut effect: Ptr32<u8> = Ptr32::<Ptr32<u8>>::new(game.addrs.tile_effects).read()?;
     for _ in 0..4096 {
         if effect.is_null() || !seen.insert(effect.raw()) { break; }
+        let (x, y, next) = ANIM_MEM.with_borrow_mut(|r| -> Result<(i32, i32, Ptr32<u8>), Civ3Error> {
+            let node = r.read_exact(effect.raw(), L::TILE_ANIMATED_EFFECT_SIZE as usize)?;
+            Ok((
+                node.read_i32(L::TILE_ANIMATED_EFFECT_V as usize)?,
+                node.read_i32((L::TILE_ANIMATED_EFFECT_V + 4) as usize)?,
+                node.read_ptr((L::TILE_ANIMATED_EFFECT_FIELD_194 + 4) as usize)?,
+            ))
+        })?;
         out.push(EffectAnimation {
-            animation: effect.offset::<u8>(L::TILE_ANIMATED_EFFECT_FLC_ANIMATION)?.raw(),
-            tile: (effect.offset::<i32>(L::TILE_ANIMATED_EFFECT_V)?.read()?,
-                   effect.offset::<i32>(L::TILE_ANIMATED_EFFECT_V + 4)?.read()?),
+            animation: effect.raw().wrapping_add(L::TILE_ANIMATED_EFFECT_FLC_ANIMATION),
+            tile: (x, y),
         });
-        effect = effect.offset::<Ptr32<u8>>(L::TILE_ANIMATED_EFFECT_FIELD_194 + 4)?.read()?;
+        effect = next;
     }
     Ok(out)
+}
+
+/// Filters `effects` to those on valid tiles currently visible to `viewer`,
+/// using a single coalesced bulk tile lookup instead of per-effect syscalls.
+pub fn filter_visible_effects(
+    game: Civ3,
+    map: &MapInfo,
+    viewer: i32,
+    effects: &[EffectAnimation],
+) -> Result<Vec<u32>, Civ3Error> {
+    if effects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let coords: Vec<(i32, i32)> = effects.iter().map(|e| e.tile).collect();
+    let tiles = game.tile_records_bulk(map, &coords)?;
+    Ok(effects
+        .iter()
+        .zip(tiles)
+        .filter_map(|(e, tile)| {
+            tile.filter(|t| effect_tile_visible(t, viewer)).map(|_| e.animation)
+        })
+        .collect())
 }
 
 /// The four visibility words used by 0x4EFC30, including shared vision.
@@ -202,7 +329,7 @@ pub fn install_action_view(game: Civ3) -> Result<fortify_tile_in_view::Installed
             let on_map = (0..map.width).contains(&x) && (0..map.height).contains(&y) && (x ^ y) & 1 == 0;
             if !on_map { return Ok((false, false)); }
             let viewer = effect_viewer(game, game.view()?.player_civ)?;
-            Ok((true, effect_tile_visible(&game.tile_record(x, y)?, viewer)))
+            Ok((true, effect_tile_visible(&game.tile_record_in(&map, x, y)?, viewer)))
         };
         let (on_map, player_sees) = seen().unwrap_or((false, false));
         let shown = action_tile_in_view(false, true, on_map, player_sees);

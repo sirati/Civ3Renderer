@@ -858,3 +858,66 @@ fn every_form_a_click_acts_on_is_a_control_whatever_its_class() {
     let got: Vec<(u64, ControlKind)> = controls(&m, &sites()).iter().map(|c| (c.id, c.kind)).collect();
     assert_eq!(got, [(cb as u64, ControlKind::Button), (own as u64, ControlKind::Button)]);
 }
+
+#[test]
+fn bulk_read_struct_and_immutable_thunk_cache_match_per_field_walk() {
+    use std::cell::Cell;
+
+    /// Wraps `Fake` to provide `read_struct` and optional `cache_immutable_code`,
+    /// counting reads against the `.text` code region (`0x71_0000..0x71_5000`).
+    struct BulkFake {
+        inner: Fake,
+        cache_code: bool,
+        code_reads: Cell<usize>,
+    }
+
+    impl Mem for BulkFake {
+        fn u32(&self, addr: u32) -> Option<u32> {
+            if (0x71_0000..0x71_5000).contains(&addr) {
+                self.code_reads.set(self.code_reads.get() + 1);
+            }
+            self.inner.u32(addr)
+        }
+        fn u8(&self, addr: u32) -> Option<u8> {
+            if (0x71_0000..0x71_5000).contains(&addr) {
+                self.code_reads.set(self.code_reads.get() + 1);
+            }
+            self.inner.u8(addr)
+        }
+        fn read_struct(&self, addr: u32, buf: &mut [u8]) -> Option<usize> {
+            if (0x71_0000..0x71_5000).contains(&addr) {
+                self.code_reads.set(self.code_reads.get() + 1);
+            }
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = self.inner.u8(addr.wrapping_add(i as u32)).unwrap_or(0);
+            }
+            Some(buf.len())
+        }
+        fn cache_immutable_code(&self) -> bool {
+            self.cache_code
+        }
+    }
+
+    // Use a unique synthetic vtable address (0x79_0000) so the thread-local
+    // cache entry cannot collide with any other unit test in this process.
+    let mut m = Fake::default();
+    let f = 0x50_0000;
+    let layout = ItemLayout { x0: 0, y0: 0, gap: 4, variable: false, rows: 2, width: 100, height: 20 };
+    typed(&mut m, f, (204, 48), layout, 3, 8, 8, CHOICE_DRAW, 0x20, 0xE0, &[]);
+    // Relocate vtable from 0x70_0000 to unique 0x79_0000 for cache isolation.
+    m.put(f, 0x79_0000);
+    m.put(0x79_0000 + 0x58, 0x71_0000);
+    let expected = controls(&m, &sites());
+    assert_eq!(expected.len(), 3);
+
+    let bulk = BulkFake { inner: m, cache_code: true, code_reads: Cell::new(0) };
+    let first = controls(&bulk, &sites());
+    assert_eq!(first, expected);
+    let reads_after_first = bulk.code_reads.get();
+    assert!(reads_after_first > 0);
+
+    // Second walk hits the immutable `.text` vtable + dispatch caches: zero code reads!
+    let second = controls(&bulk, &sites());
+    assert_eq!(second, expected);
+    assert_eq!(bulk.code_reads.get(), reads_after_first, "cached vtable/dispatch must not re-read .text bytes");
+}

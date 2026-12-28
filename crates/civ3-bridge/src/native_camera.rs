@@ -22,7 +22,27 @@ pub fn focus(game: civ3_sys::Civ3) -> Option<scene::CameraFocus> {
 #[cfg(windows)]
 pub fn install(game: civ3_sys::Civ3) -> Result<(), String> {
     civ3_sys::native_camera::set_comparison(comparison());
+    let _ = civ3_sys::native_camera::ON_FOCUS.set(Box::new(|focus, arrival| {
+        let mut batch = Vec::with_capacity(if arrival.is_some() { 2 } else { 1 });
+        batch.push(scene::Update::CameraFocus(Some(scene::CameraFocus {
+            serial: focus.serial,
+            center: focus.center,
+        })));
+        if let Some(a) = arrival {
+            batch.push(scene::Update::CameraArrival(Some(scene::CameraArrival {
+                serial: a.serial,
+                bounds: a.bounds,
+            })));
+        }
+        crate::presenter::enqueue_push_batch(batch);
+        crate::presenter::WAKE.ring();
+    }));
     civ3_sys::native_camera::install(game).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub fn set_visible_rects(rects: Vec<[i32; 4]>) {
+    civ3_sys::native_camera::set_visible_rects(rects);
 }
 
 #[cfg(windows)]

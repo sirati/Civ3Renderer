@@ -116,34 +116,41 @@ fn relations(game: &Civ3, player: i32) -> Vec<civ3_sys::world::Relation> {
 }
 
 pub fn snapshot(game: &Civ3) -> Result<(Civ3World, Civ3View), Civ3Error> {
+    thread_local! {
+        static RAW_TILES: std::cell::RefCell<Vec<civ3_sys::TileRecord>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     let view = game.view()?;
     let map = game.map()?;
-    let tiles = game
-        .tiles(&map)?
-        .iter()
-        .map(|t| Civ3Tile {
-            square_type: t.square_type(),
-            square_parts: t.square_parts() as u16,
-            overlays: t.overlays(),
-            terrain_overlays: t.terrain_overlays(),
-            river: t.river_code(),
-            resource: t.resource_type(),
-            owner: t.territory_owner(),
-            city: t.city_id(),
-            fow_status: t.fow_status(),
-            visibility: t.visibility(),
-            explored: t.explored(),
-            v3: t.v3(),
-            visibility_d0: t.visibility_d0(),
-            visible_overlays: t.visible_overlays(),
-            victory_location: t.victory_location(),
-            building: Some(t.building_id()).filter(|&b| b >= 0),
-            ruins: t.ruins(),
-            city_area: t.city_area(),
-            continent: t.continent(),
-            district: None,
-        })
-        .collect();
+    let (tiles, raw_cities) = RAW_TILES.with_borrow_mut(|raw_tiles| -> Result<_, Civ3Error> {
+        game.tiles_into(&map, raw_tiles)?;
+        let tiles = raw_tiles
+            .iter()
+            .map(|t| Civ3Tile {
+                square_type: t.square_type(),
+                square_parts: t.square_parts() as u16,
+                overlays: t.overlays(),
+                terrain_overlays: t.terrain_overlays(),
+                river: t.river_code(),
+                resource: t.resource_type(),
+                owner: t.territory_owner(),
+                city: t.city_id(),
+                fow_status: t.fow_status(),
+                visibility: t.visibility(),
+                explored: t.explored(),
+                v3: t.v3(),
+                visibility_d0: t.visibility_d0(),
+                visible_overlays: t.visible_overlays(),
+                victory_location: t.victory_location(),
+                building: Some(t.building_id()).filter(|&b| b >= 0),
+                ruins: t.ruins(),
+                city_area: t.city_area(),
+                continent: t.continent(),
+                district: None,
+            })
+            .collect();
+        let raw_cities = optional("cities", game.cities_with_tiles(&map, raw_tiles));
+        Ok((tiles, raw_cities))
+    })?;
     let district_state = districts::read(game, &map);
     let players = optional("players", game.players());
     let drawn = optional("units", crate::unit_views::drawn_units(game));
@@ -156,7 +163,7 @@ pub fn snapshot(game: &Civ3) -> Result<(Civ3World, Civ3View), Civ3Error> {
             army_members.extend(game.unit(u.army_member).ok().flatten().map(|m| unit(&m)));
         }
     }
-    let cities = optional("cities", game.cities())
+    let cities = raw_cities
         .into_iter()
         .map(|c| Civ3City {
             id: c.id,
@@ -895,10 +902,10 @@ fn publish(
     // Image files in none of the art folders, and art asked for again.
     let mut absent_art = ui_screen::AbsentArt::default();
     let mut art_retry = ui_screen::ArtRetry::default();
-    // What the last publish made of the parts of the world and of the
-    // interface that did not change since (`Memo`): the world's cells, the
-    // city labels, the interface's and the labels' sprites, the minimap.
-    let mut cells_memo = Memo::default();
+    // Persistent incremental map scene (avoids cloning 3.2 MiB still_world,
+    // 5–8 MiB Scene layers, and 1.15M-cell diffs on every steady-state round),
+    // plus downstream memos for city labels, UI sprites, and minimap patches.
+    let mut inc_map = crate::scene_map::IncrementalMap::new();
     let mut labels_memo = Memo::default();
     let mut ui_sprites_memo = Memo::default();
     let mut menu_sprites_memo = Memo::default();
@@ -1010,7 +1017,7 @@ fn publish(
         }
         // (Sooner when a stage of the previewed scenario is ready.)
         // (Not longer than the host's status may go unsent.)
-        if !native_jobs.is_empty() {
+        if !native_jobs.is_empty() && !presenter.has_table_wakeup() {
             wait = wait.min(Duration::from_millis(2));
         }
         previews.wait(std::mem::replace(&mut wait, POLL).min(HOST_EVERY));
@@ -1773,10 +1780,11 @@ fn publish(
             continue;
         }
         let (shown, texts, ui, interactables, cursor, native_ui) = &state;
-        // (Once per round: the memos below key on it.)
-        let still = match shown {
-            Shown::Map(world, _) => Arc::new(still_world(world)),
-            _ => Arc::default(),
+        // Update dirty map tiles in place and produce compact revisions for
+        // downstream label/minimap memos without cloning 3.2 MiB of tiles.
+        let (map_rev, label_rev) = match shown {
+            Shown::Map(world, view) => inc_map.sync(world, view, map_art_generation, &mapper),
+            _ => (0, 0),
         };
         let files = compiler.files(&folders);
         let generated = &crate::ui_trace::generated_surfaces(game.build);
@@ -2094,7 +2102,7 @@ fn publish(
             Shown::Map(world, view) if ui.is_some() && world_labels() => {
                 labels_not_in_game_view = civ3_sys::modal::map_labels_hidden(&civ3_sys::controls::Live, game.build).unwrap_or(false);
                 ui_items.retain(|i| !matches!(i, ui_screen::Item::Element(_, true) | ui_screen::Item::Text(_, _, true)));
-                labels_memo.get((still.clone(), view.zoomed_out), || WorldItems::new(view.zoomed_out, |reduced| {
+                labels_memo.get((label_rev, view.zoomed_out), || WorldItems::new(view.zoomed_out, |reduced| {
                     let labels = crate::city_labels::labels(world, reduced, &mut label_env);
                     let everywhere = [-(1 << 24), -(1 << 24), 1 << 24, 1 << 24];
                     crate::city_labels::items(&labels, (0, 0), everywhere, true)
@@ -2559,10 +2567,13 @@ fn publish(
         };
         // Our own title menu (when the game's is not mirrored).
         let mut title_menu = Vec::new();
-        let mut scene = match shown {
+        let mut owned_scene: Option<scene::Scene> = None;
+        let is_map_scene = matches!(shown, Shown::Map(..));
+        let detached_pending;
+        {
+        let mut scene: &mut scene::Scene = match shown {
             Shown::Map(world, view) => {
-                // (Only what units do changes most of the time.)
-                let mut scene = cells_memo.get((still.clone(), *view, map_art_generation), || mapper.scene(world, view, (0, 0), 0));
+                let scene = inc_map.begin_frame(world, view, (0, 0), 0);
                 // World labels replace mirrored underlays, including city-site
                 // lines. Draw those from the current mouse/selection state.
                 if ui.is_none() || world_labels() {
@@ -2573,8 +2584,10 @@ fn publish(
                 // Units the game slides to the next tile: where their slides
                 // have them, the renderer moving them on (`crate::unit_slides`).
                 let sliding = crate::unit_slides::shown(std::time::Instant::now(), world.units.iter().map(|u| (u.id, (u.x, u.y))));
-                units::place_sliding(world, view, &mut art, &compiled, rings.as_ref(), &mut unit_memory, &mut scene, accessibility, &sliding, units::selected(world));
-                crate::effects::place(world, view, &mut art, &compiled, &mut scene);
+                units::place_sliding(world, view, &mut art, &compiled, rings.as_ref(), &mut unit_memory, scene, accessibility, &sliding, units::selected(world));
+                inc_map.record_unit_cells();
+                let scene = inc_map.scene_mut();
+                crate::effects::place(world, view, &mut art, &compiled, scene);
                 // The mirrored interface has the city icons already.
                 if ui.is_none() {
                     scene.sprites.extend(city_hud::sprites(world, &compiled));
@@ -2610,15 +2623,15 @@ fn publish(
                 if p.loading {
                     scene.sprites.extend(crate::preview::loading_indicator(p.area, &compiled));
                 }
-                scene
+                owned_scene.insert(scene)
             }
-            Shown::Preview(..) => scene::Scene::empty(scene::WorldShape::default(), compiled.layers.len()),
+            Shown::Preview(..) => owned_scene.insert(scene::Scene::empty(scene::WorldShape::default(), compiled.layers.len())),
             Shown::Title(state) => {
                 // Our own title menu, unless the game's is mirrored.
                 if let Some(m) = menus.as_ref().and_then(|ms| ms.menu("title").map(|m| (ms, m))).filter(|_| ui.is_none()) {
                     title_menu = m.0.sprites(m.1, state, input.viewport, u32::MAX);
                 }
-                scene::Scene::empty(scene::WorldShape::default(), compiled.layers.len())
+                owned_scene.insert(scene::Scene::empty(scene::WorldShape::default(), compiled.layers.len()))
             }
         };
         if matches!(shown, Shown::Map(..)) {
@@ -2681,7 +2694,7 @@ fn publish(
             // The selected source has its own key: toggling Geography or
             // Territory replaces pixels even when world, UI and art stay put.
             let minimaps: Vec<_> = both.iter().filter(|i| matches!(i, ui_screen::Item::Element(menu::screen::Element::Dynamic { name, .. }, _) if name.starts_with("minimap"))).cloned().collect();
-            scene.patches = minimap_memo.get((minimaps, still.clone(), world.navigator_modes, art_generation), || {
+            scene.patches = minimap_memo.get((minimaps, map_rev, world.navigator_modes, art_generation), || {
                 ui_screen::minimap_patches(&both, world, &compiled, |table| *table_colors.entry(table).or_insert_with(|| art.table_color(table, 66).unwrap_or_default()))
             });
         }
@@ -2782,7 +2795,7 @@ fn publish(
         } else {
             Vec::new()
         };
-        let detached_pending = on_map && detached.len() < kept_count;
+        detached_pending = on_map && detached.len() < kept_count;
         for ((index, kept), memo) in detached.iter().enumerate().zip(detached_memos.iter_mut()) {
             let sprites = memo.get((kept.serial, art_key), || {
                 ui_screen::sprites(&ui_screen::items(&kept.frame, files.roots(), generated, unit_colors), &fonts, &compiled, ui_screen::under_pass(&compiled), outlines)
@@ -2988,8 +3001,22 @@ fn publish(
         if interface_hold.apply(&mut scene, art_complete && !screen_half_open, (art_pending && !hold_suppress_retry) || screen_half_open, std::time::Instant::now()) {
             log::debug!("scene: the last complete interface kept while the new one's art is made");
         }
+        }
         // Held back while the renderer is busy: publish again next time.
-        let published = presenter.publish(scene);
+        let published = if is_map_scene {
+            let (map_scene, dirty) = inc_map.publish_parts();
+            let ok = presenter.publish_incremental(map_scene, dirty);
+            if ok {
+                inc_map.mark_published();
+            }
+            ok
+        } else {
+            let ok = presenter.publish(owned_scene.expect("non-map scene"));
+            if ok {
+                inc_map.mark_unsent();
+            }
+            ok
+        };
         if let Some(p) = &mut profile {
             let s = presenter.stats;
             p.add("publish: diff", s.diff);
@@ -3173,17 +3200,6 @@ impl<K, V: Clone> Memo<K, V> {
     fn rev(&self) -> u64 {
         self.rev
     }
-}
-
-/// `world` without what changes as units move and animate (where they
-/// are, what is selected, the pointer's tile), which the cells, the city
-/// labels and the minimap do not depend on: what their memos key on.
-/// Navigator modes are keyed separately by the minimap alone.
-fn still_world(world: &Civ3World) -> Civ3World {
-    // (Of the targeting state only the map grid's flag: the map's `grid`
-    // layer, `crate::targeting::grid_cell`.)
-    let targeting = civ3_sys::world::Targeting { grid: world.targeting.grid, ..Default::default() };
-    Civ3World { navigator_modes: Default::default(), units: Vec::new(), army_members: Vec::new(), mouse_tile: None, current_unit: None, selection: None, unit_tiles: Vec::new(), effects: Vec::new(), targeting, goto: None, ..world.clone() }
 }
 
 /// Adds the time since `t` to span `name` of the profile, if one is kept,
@@ -3548,10 +3564,12 @@ fn forward_input(game: &Civ3, forwarder: &mut InputForwarder, mut inputs: Vec<sc
             Input::Views { views, downscale } => {
                 forwarder.views = views.iter().copied().filter(|v| v.2 > 0 && v.3 > 0).collect();
                 forwarder.views_downscale = downscale;
+                publish_viewer_rects(forwarder);
             }
             Input::MainView { x, y, w, h, downscale } => {
                 forwarder.main_view = (w > 0 && h > 0).then_some((x, y, w, h));
                 forwarder.main_view_downscale = downscale;
+                publish_viewer_rects(forwarder);
                 if crate::ui_trace::requested_game_draws() {
                     crate::native_camera::renderer_view(*game, forwarder.main_view);
                     window.wake();
@@ -3562,6 +3580,39 @@ fn forward_input(game: &Civ3, forwarder: &mut InputForwarder, mut inputs: Vec<sc
         }
     }
     update_game_pointer(forwarder, window);
+}
+
+/// Publishes the viewer's visible world rectangles (both full-size pixel
+/// bounds for `native_camera` arrival skipping and tile bounds for
+/// `unit_views` animation scoping) lock-free for the game thread.
+fn publish_viewer_rects(forwarder: &InputForwarder) {
+    let mut pixel_rects = Vec::with_capacity(1 + forwarder.views.len());
+    let mut tile_rects = Vec::with_capacity(1 + forwarder.views.len());
+    let mut push_rect = |(x, y, w, h): (i32, i32, i32, i32), downscale: u32| {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let n = downscale.max(1) as i32;
+        let fx0 = x.saturating_mul(n);
+        let fy0 = y.saturating_mul(n);
+        let fx1 = x.saturating_add(w).saturating_mul(n);
+        let fy1 = y.saturating_add(h).saturating_mul(n);
+        pixel_rects.push([fx0, fy0, fx1, fy1]);
+        tile_rects.push([
+            fx0.saturating_sub(64).div_euclid(64) - 1,
+            fx1.saturating_sub(64).div_euclid(64) + 1,
+            fy0.saturating_sub(32).div_euclid(32) - 1,
+            fy1.saturating_sub(32).div_euclid(32) + 1,
+        ]);
+    };
+    if let Some(main) = forwarder.main_view {
+        push_rect(main, forwarder.main_view_downscale);
+    }
+    for &view in &forwarder.views {
+        push_rect(view, forwarder.views_downscale);
+    }
+    crate::native_camera::set_visible_rects(pixel_rects);
+    crate::unit_views::set_view_rects(tile_rects);
 }
 
 /// What the game learns of its pointer when it asks the system

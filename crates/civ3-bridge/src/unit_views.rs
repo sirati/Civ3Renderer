@@ -4,9 +4,170 @@
 //! unit selector and visibility rules. Keep snapshots and argument arrays
 //! separate from the viewport-limited native draw lists.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use civ3_sys::{DrawnUnit, ViewState};
+
+/// Latest visible tile rectangles `[min_x, max_x, min_y, max_y]` reported by
+/// the viewer (`Input::MainView` + `Input::Views`). Empty means "unknown" so
+/// all visible units animate until the viewer reports its viewports.
+static VIEW_RECTS: handoff::Latest<Vec<[i32; 4]>> = handoff::Latest::new();
+
+/// Margin (in tile units) around reported viewer viewports where units are
+/// always stepped at full frame rate.
+#[cfg(any(windows, test))]
+const VIEW_MARGIN_TILES: i32 = 4;
+
+/// Publishes the viewer's current visible tile rectangles `[x0, x1, y0, y1]`
+/// so the game thread can prioritize full-rate animation for on-screen units.
+pub fn set_view_rects(rects: Vec<[i32; 4]>) {
+    VIEW_RECTS.publish(rects);
+}
+
+#[cfg(any(windows, test))]
+fn axis_in_range(v: i32, min: i32, max: i32, size: i32, wraps: bool) -> bool {
+    if min > max {
+        return false;
+    }
+    if v >= min && v <= max {
+        return true;
+    }
+    if wraps && size > 0 {
+        let span = max.saturating_sub(min);
+        if span >= size - 1 {
+            return true;
+        }
+        return (v - min).rem_euclid(size) <= span;
+    }
+    false
+}
+
+/// Returns whether `tile` lies within any reported viewer viewport rectangle
+/// `[min_x, max_x, min_y, max_y]` expanded by `margin` tiles. When `rects` is
+/// empty (no viewport reported yet), returns `true` so nothing freezes.
+#[cfg(any(windows, test))]
+fn tile_in_any_view(
+    tile: (i32, i32),
+    rects: &[[i32; 4]],
+    size: (i32, i32),
+    wrap: (bool, bool),
+    margin: i32,
+) -> bool {
+    if rects.is_empty() {
+        return true;
+    }
+    rects.iter().any(|&[x0, x1, y0, y1]| {
+        x0 <= x1
+            && y0 <= y1
+            && axis_in_range(tile.0, x0.saturating_sub(margin), x1.saturating_add(margin), size.0, wrap.0)
+            && axis_in_range(tile.1, y0.saturating_sub(margin), y1.saturating_add(margin), size.1, wrap.1)
+    })
+}
+
+/// Decides whether a visible unit needs native FLC advancement on this tick.
+/// On-screen units, native parked-camera units, selected/moving/non-default
+/// units, and pending-animation tiles always advance at full rate; stationary
+/// off-screen idle units (`animation == 1`) advance on a 1-in-16 rotating slice.
+#[cfg(any(windows, test))]
+fn should_animate_unit(
+    unit: &DrawnUnit,
+    in_view: bool,
+    is_native: bool,
+    is_current: bool,
+    is_pending_tile: bool,
+    tick: u32,
+) -> bool {
+    is_native
+        || in_view
+        || is_current
+        || unit.moving
+        || unit.always_on_top
+        || unit.animation != 1
+        || is_pending_tile
+        || (unit.id.unsigned_abs() & 15) == (tick & 15)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct MapKey {
+    tiles: u32,
+    width: i32,
+    height: i32,
+    seed: u32,
+    player: i32,
+}
+
+#[cfg(any(windows, test))]
+type MoveIdentity = (u32, i32, i32, i32, i32, i32);
+
+fn move_identity(u: &DrawnUnit) -> (u32, i32, i32, i32, i32, i32) {
+    (u.native_address, u.id, u.unit_type, u.civ, u.army_member, u.army_size)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Copy, Clone, Debug)]
+struct MoveEntry {
+    points: i32,
+    refreshed_at: Instant,
+}
+
+/// Game-thread cache of `Unit::get_max_move_points` keyed by unit identity and
+/// [`MapKey`], with staggered 1.0–1.5 s expiry and immediate refresh for
+/// selected, moving, and active-tile units.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MovePointsCache {
+    key: Option<MapKey>,
+    entries: HashMap<MoveIdentity, MoveEntry>,
+}
+
+#[cfg(any(windows, test))]
+impl MovePointsCache {
+    fn clear(&mut self) {
+        self.key = None;
+        self.entries.clear();
+    }
+
+    fn ttl_for(unit_id: i32) -> Duration {
+        Duration::from_millis(1000 + u64::from(unit_id.unsigned_abs() % 500))
+    }
+
+    fn get_or_compute(
+        &mut self,
+        map_key: MapKey,
+        unit: &DrawnUnit,
+        now: Instant,
+        force_refresh: bool,
+        read: impl FnOnce(u32) -> i32,
+    ) -> Option<i32> {
+        if self.key != Some(map_key) {
+            self.entries.clear();
+            self.key = Some(map_key);
+        }
+        if unit.native_address == 0 {
+            return None;
+        }
+        let id = move_identity(unit);
+        if !force_refresh
+            && let Some(entry) = self.entries.get(&id)
+            && now.saturating_duration_since(entry.refreshed_at) < Self::ttl_for(unit.id)
+        {
+            return Some(entry.points);
+        }
+        let points = read(unit.native_address);
+        self.entries.insert(id, MoveEntry { points, refreshed_at: now });
+        Some(points)
+    }
+
+    fn prune_if_oversized(&mut self, live_units: &[DrawnUnit]) {
+        if self.entries.len() > live_units.len() * 2 + 256 {
+            let live: HashSet<MoveIdentity> = live_units.iter().map(move_identity).collect();
+            self.entries.retain(|k, _| live.contains(k));
+        }
+    }
+}
 
 /// Occupied, unloaded tiles once each. The original viewport is irrelevant
 /// here: B can show any part of the world known to the viewing player.
@@ -66,17 +227,16 @@ pub use live::{copy_captured_movement, drawn_units, install};
 /// thread's capture into a fresh memory-only publisher record. Addresses
 /// are compared as opaque values; they are never dereferenced here.
 fn copy_movement(current: &mut [DrawnUnit], captured: &[DrawnUnit]) {
-    let identity = |u: &DrawnUnit| (u.native_address, u.id, u.unit_type, u.civ, u.army_member, u.army_size);
-    let values: std::collections::HashMap<_, _> = captured.iter().filter(|u| u.native_address != 0)
-        .filter_map(|u| u.max_move_points.map(|points| (identity(u), points))).collect();
+    let values: HashMap<_, _> = captured.iter().filter(|u| u.native_address != 0)
+        .filter_map(|u| u.max_move_points.map(|points| (move_identity(u), points))).collect();
     for unit in current {
-        unit.max_move_points = unit.max_move_points.or_else(|| values.get(&identity(unit)).copied());
+        unit.max_move_points = unit.max_move_points.or_else(|| values.get(&move_identity(unit)).copied());
     }
 }
 
 /// Called only from the game's post-animation capture. Keeping the call
 /// behind the nonzero identity gate also handles an object disappearing.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn sample_movement(unit: &mut DrawnUnit, read: impl FnOnce(u32) -> i32) {
     if unit.native_address != 0 { unit.max_move_points = Some(read(unit.native_address)); }
 }
@@ -92,7 +252,7 @@ fn unit_may_animate(unit: &DrawnUnit, suppressed: bool, bypass_fog: bool, debug:
 
 /// The selected stack and pending animation stacks must reflect a new
 /// command immediately even while the full-map defender cache is fresh.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn refresh_active_units(
     mut units: Vec<DrawnUnit>,
     active: &[(i32, i32)],
@@ -111,6 +271,24 @@ fn refresh_active_units(
 fn retired_members(previous: &[i32], desired: &[i32], native: &HashSet<i32>) -> Vec<i32> {
     let wanted: HashSet<_> = desired.iter().copied().collect();
     previous.iter().copied().filter(|id| !wanted.contains(id) && !native.contains(id)).collect()
+}
+
+/// Computes minimal `Unit+0x24D` writes: retired non-native members to clear
+/// and desired non-native members whose live flag is currently unset.
+#[cfg(any(windows, test))]
+fn membership_diff(
+    previous: &[i32],
+    desired: &[i32],
+    native: &HashSet<i32>,
+    mut is_currently_member: impl FnMut(i32) -> bool,
+) -> (Vec<i32>, Vec<i32>) {
+    let to_clear = retired_members(previous, desired, native);
+    let to_set = desired
+        .iter()
+        .copied()
+        .filter(|&id| !native.contains(&id) && !is_currently_member(id))
+        .collect();
+    (to_clear, to_set)
 }
 
 /// The native tick may contain the same unit through several display
@@ -134,19 +312,16 @@ fn advance_and_capture(seconds: u32, advance: impl FnOnce(u32), capture: impl Fn
 
 #[cfg(windows)]
 mod live {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
 
     use inproc::Ptr32;
-    use civ3_sys::{Civ3, Civ3Error, MapInfo, layout as L};
+    use civ3_sys::{Civ3, Civ3Error, DisplayFlags, MapInfo, UnitTable, layout as L};
     use civ3_sys::modal::find_visible_unit;
     use civ3_sys::targeting::max_move_points;
     use civ3_sys::unit_views::{self as sys, advance_animations, build_unit_list, tile_visible, visible_to};
 
     use super::*;
-
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    struct MapKey { tiles: u32, width: i32, height: i32, seed: u32, player: i32 }
 
     impl MapKey {
         fn of(map: &MapInfo, player: i32) -> Self {
@@ -157,16 +332,28 @@ mod live {
     struct Capture { key: MapKey, units: Vec<DrawnUnit>, main_count: usize }
     /// Published by the game's thread after each tick, read by the publisher.
     static CAPTURE: handoff::Latest<Capture> = handoff::Latest::new();
-    // Cache ids only. Raw pointers can become invalid when a unit dies,
-    // loads into a transport, or a game is replaced between two ticks.
-    struct Selection { key: MapKey, at: Instant, ids: Vec<i32> }
-    thread_local! {
-        // Both only on the game's thread (its animation hooks).
-        static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) };
-        static MEMBERSHIP: RefCell<Option<Membership>> = const { RefCell::new(None) };
+    // Cache ids + last tile only. Raw pointers can become invalid when a unit
+    // dies, loads into a transport, or a game is replaced between two ticks.
+    struct Selection {
+        key: MapKey,
+        at: Instant,
+        table_sig: (usize, u64),
+        entries: Vec<(i32, (i32, i32))>,
     }
     struct Membership { key: MapKey, ids: Vec<i32> }
-    const PERIOD: Duration = Duration::from_millis(33);
+    thread_local! {
+        // All strictly on the game's thread (its animation hooks).
+        static SELECTION: RefCell<Option<Selection>> = const { RefCell::new(None) };
+        static MEMBERSHIP: RefCell<Option<Membership>> = const { RefCell::new(None) };
+        static MOVE_CACHE: RefCell<MovePointsCache> = RefCell::new(MovePointsCache::default());
+        static BULK_UNITS: RefCell<Vec<Option<(DrawnUnit, DisplayFlags)>>> = const { RefCell::new(Vec::new()) };
+        static ANIM_TICK: Cell<u32> = const { Cell::new(0) };
+    }
+    /// Full-map unit-selector scan interval (measured from completion, not
+    /// start, so slow frames never cause back-to-back scans). Unit spawns,
+    /// deaths, moves, pending animations, and the selected unit refresh
+    /// immediately without waiting for this period.
+    const FULL_SCAN_PERIOD: Duration = Duration::from_millis(250);
 
     struct Selector {
         game: Civ3,
@@ -177,92 +364,184 @@ mod live {
     }
 
     impl Selector {
-        fn allowed(&self, ptr: u32, unit: &DrawnUnit, view: &ViewState, map: &MapInfo, debug: bool) -> bool {
+        fn allowed_from_flags(
+            &self,
+            ptr: u32,
+            unit: &DrawnUnit,
+            flags: DisplayFlags,
+            view: &ViewState,
+            map: &MapInfo,
+            debug: bool,
+        ) -> bool {
             let tile = (unit.x, unit.y);
-            if unit.container != -1 || !unit.visible || !(0..map.width).contains(&tile.0)
-                || !(0..map.height).contains(&tile.1) || (tile.0 ^ tile.1) & 1 != 0 { return false; }
-            let Ok((suppressed, bypass_fog)) = sys::display_flags(ptr) else { return false; };
+            if unit.container != -1
+                || !unit.visible
+                || flags.suppressed
+                || !(0..map.width).contains(&tile.0)
+                || !(0..map.height).contains(&tile.1)
+                || (tile.0 ^ tile.1) & 1 != 0
+            {
+                return false;
+            }
             let detected = debug || self.visible.call(ptr, view.player_civ as u32, 1) & 0xFF != 0;
-            let seen = bypass_fog || unit.always_on_top
+            let seen = flags.bypass_fog
+                || unit.always_on_top
                 || self.tile.call(ptr, view.player_civ as u32, tile.0 as u32, tile.1 as u32) & 0xFF != 0;
-            unit_may_animate(unit, suppressed, bypass_fog, debug, detected, seen)
+            unit_may_animate(unit, flags.suppressed, flags.bypass_fog, debug, detected, seen)
         }
 
-        fn selected(&self, map: &MapInfo, view: &ViewState, debug: bool) -> Result<Vec<i32>, Civ3Error> {
-            let key = MapKey::of(map, view.player_civ);
-            let now = Instant::now();
-            let cached = SELECTION.with_borrow(|state| state.as_ref().filter(|s| s.key == key && now.saturating_duration_since(s.at) < PERIOD).map(|s| s.ids.clone()));
-            if let Some(ids) = cached {
-                return Ok(ids);
-            }
-            let occupied = occupied_tiles(&self.game.unit_tiles()?, (map.width, map.height));
-            let units = additional_units(&[], &occupied, |(x, y), excluded| {
-                let excluded = excluded.and_then(|id| self.game.unit_ptr(id).ok().flatten()).unwrap_or(0);
+        fn select_on_tiles(
+            &self,
+            table: &UnitTable,
+            tiles: &[(i32, i32)],
+            view: &ViewState,
+            map: &MapInfo,
+            debug: bool,
+            flags_out: &mut HashMap<i32, DisplayFlags>,
+        ) -> Vec<DrawnUnit> {
+            additional_units(&[], tiles, |(x, y), excluded| {
+                let excluded = excluded.and_then(|id| table.unit_ptr(id)).unwrap_or(0);
                 let ptr = self.find.call(self.game.addrs.main_screen_form, x as u32, y as u32, excluded);
-                if ptr == 0 { return None; }
-                let unit = self.game.drawn_unit_at(ptr).ok()?;
-                self.allowed(ptr, &unit, view, map, debug).then_some(unit)
-            });
-            let ids: Vec<_> = units.into_iter().map(|u| u.id).collect();
-            SELECTION.set(Some(Selection { key, at: now, ids: ids.clone() }));
-            Ok(ids)
+                if ptr == 0 {
+                    return None;
+                }
+                let (unit, flags) = self.game.read_unit_with_flags(ptr).ok()?;
+                if self.allowed_from_flags(ptr, &unit, flags, view, map, debug) {
+                    flags_out.insert(unit.id, flags);
+                    Some(unit)
+                } else {
+                    None
+                }
+            })
         }
 
-        fn records(&self, map: &MapInfo, view: &ViewState, debug: bool) -> Result<Vec<DrawnUnit>, Civ3Error> {
-            let mut units: Vec<_> = self.selected(map, view, debug)?.into_iter().filter_map(|id| {
-                let ptr = self.game.unit_ptr(id).ok().flatten()?;
-                let unit = self.game.drawn_unit_at(ptr).ok()?;
-                self.allowed(ptr, &unit, view, map, debug).then_some(unit)
-            }).collect();
-            let mut active = sys::pending_unit_tiles(self.game)?;
-            if let Some(id) = self.game.current_unit()? && let Some(unit) = self.game.unit(id)? {
-                active.push((unit.x, unit.y));
+        /// Reads visible non-native units in a single bulk pass (when the
+        /// selector cache is fresh) or via a full occupied-tile scan (when the
+        /// map/unit-table changed or [`FULL_SCAN_PERIOD`] elapsed), plus
+        /// immediate refresh of active/moved/pending/selected tiles.
+        fn records_with_flags(
+            &self,
+            table: &UnitTable,
+            map: &MapInfo,
+            view: &ViewState,
+            debug: bool,
+            pending_tiles: &[(i32, i32)],
+            flags_by_id: &mut HashMap<i32, DisplayFlags>,
+        ) -> Result<(Vec<DrawnUnit>, Vec<(i32, i32)>), Civ3Error> {
+            let key = MapKey::of(map, view.player_civ);
+            let table_sig = table.signature();
+            let now = Instant::now();
+            let cached_entries = SELECTION.with_borrow(|state| {
+                state
+                    .as_ref()
+                    .filter(|s| {
+                        s.key == key
+                            && s.table_sig == table_sig
+                            && now.saturating_duration_since(s.at) < FULL_SCAN_PERIOD
+                    })
+                    .map(|s| s.entries.clone())
+            });
+
+            let mut active: Vec<(i32, i32)> = pending_tiles.to_vec();
+            let mut units: Vec<DrawnUnit>;
+            let mut used_cache = false;
+
+            if let Some(entries) = cached_entries {
+                used_cache = true;
+                let ptrs: Vec<u32> = entries.iter().map(|&(id, _)| table.unit_ptr(id).unwrap_or(0)).collect();
+                units = Vec::with_capacity(entries.len());
+                BULK_UNITS.with_borrow_mut(|bulk_out| {
+                    self.game.read_units_bulk(&ptrs, bulk_out);
+                    for (idx, &(id, prev_tile)) in entries.iter().enumerate() {
+                        let ptr = ptrs[idx];
+                        if ptr != 0
+                            && let Some((unit, flags)) = bulk_out[idx]
+                            && unit.id == id
+                            && self.allowed_from_flags(ptr, &unit, flags, view, map, debug)
+                        {
+                            flags_by_id.insert(unit.id, flags);
+                            if (unit.x, unit.y) != prev_tile {
+                                active.push(prev_tile);
+                                active.push((unit.x, unit.y));
+                            }
+                            units.push(unit);
+                        } else {
+                            // Unit disappeared, moved into cargo, or became
+                            // hidden: refresh its former stack immediately.
+                            active.push(prev_tile);
+                        }
+                    }
+                });
+            } else {
+                let occupied = occupied_tiles(&table.unit_tiles()?, (map.width, map.height));
+                units = self.select_on_tiles(table, &occupied, view, map, debug, flags_by_id);
+                let entries: Vec<(i32, (i32, i32))> = units.iter().map(|u| (u.id, (u.x, u.y))).collect();
+                SELECTION.set(Some(Selection { key, at: Instant::now(), table_sig, entries }));
             }
+
+            // Include the currently selected unit's tile with at most 1 small
+            // read (avoiding `current_unit()` + `unit()` multi-syscall chain).
+            if view.current_unit != 0 {
+                let existing = units.iter().find(|u| u.native_address == view.current_unit).map(|u| (u.x, u.y));
+                if let Some(tile) = existing {
+                    active.push(tile);
+                } else if let Ok(xy) = Ptr32::<[i32; 2]>::new(view.current_unit.wrapping_add(L::UNIT_BODY + L::UNIT_BODY_X)).read() {
+                    active.push((xy[0], xy[1]));
+                }
+            }
+
             active.retain(|&(x, y)| (0..map.width).contains(&x) && (0..map.height).contains(&y) && (x ^ y) & 1 == 0);
             active.sort_unstable();
             active.dedup();
             if !active.is_empty() {
-                units = refresh_active_units(units, &active, |(x, y), excluded| {
-                    let excluded = excluded.and_then(|id| self.game.unit_ptr(id).ok().flatten()).unwrap_or(0);
-                    let ptr = self.find.call(self.game.addrs.main_screen_form, x as u32, y as u32, excluded);
-                    if ptr == 0 { return None; }
-                    let unit = self.game.drawn_unit_at(ptr).ok()?;
-                    self.allowed(ptr, &unit, view, map, debug).then_some(unit)
-                });
+                let active_set: HashSet<_> = active.iter().copied().collect();
+                units.retain(|u| !active_set.contains(&(u.x, u.y)));
+                units.extend(self.select_on_tiles(table, &active, view, map, debug, flags_by_id));
+                if used_cache {
+                    let entries: Vec<(i32, (i32, i32))> = units.iter().map(|u| (u.id, (u.x, u.y))).collect();
+                    SELECTION.with_borrow_mut(|state| {
+                        if let Some(sel) = state.as_mut().filter(|s| s.key == key && s.table_sig == table_sig) {
+                            sel.entries = entries;
+                        }
+                    });
+                }
             }
-            Ok(units)
+            Ok((units, active))
         }
 
-        fn clear_membership(&self) {
-            let previous = MEMBERSHIP.take();
-            let current = self.game.map().ok().zip(self.game.view().ok());
-            if let Some(previous) = previous && let Some((map, view)) = current
-                && previous.key == MapKey::of(&map, view.player_civ)
-            {
-                for id in previous.ids {
-                    if let Ok(Some(ptr)) = self.game.unit_ptr(id) {
-                        let _ = sys::set_animation_member(ptr, false, true);
-                    }
+        fn sync_membership(
+            &self,
+            table: &UnitTable,
+            key: MapKey,
+            units: &[DrawnUnit],
+            native: &HashSet<i32>,
+            flags_by_id: &HashMap<i32, DisplayFlags>,
+        ) {
+            let desired: Vec<i32> = units.iter().map(|u| u.id).filter(|id| !native.contains(id)).collect();
+            let previous = MEMBERSHIP.take().filter(|p| p.key == key).map(|p| p.ids).unwrap_or_default();
+            let (to_clear, to_set) = membership_diff(&previous, &desired, native, |id| {
+                flags_by_id.get(&id).is_some_and(|f| f.anim_member)
+            });
+            for id in to_clear {
+                if let Some(ptr) = table.unit_ptr(id) {
+                    let loaded = flags_by_id.get(&id).map(|f| f.anim_loaded);
+                    let _ = sys::set_animation_member_with_loaded(ptr, false, true, loaded);
                 }
             }
-        }
-
-        fn sync_membership(&self, key: MapKey, units: &[DrawnUnit], native: &HashSet<i32>) {
-            let desired: Vec<_> = units.iter().map(|u| u.id).filter(|id| !native.contains(id)).collect();
-            let previous = MEMBERSHIP.take();
-            if let Some(previous) = previous.filter(|p| p.key == key) {
-                for id in retired_members(&previous.ids, &desired, native) {
-                    if let Ok(Some(ptr)) = self.game.unit_ptr(id) {
-                        let _ = sys::set_animation_member(ptr, false, true);
-                    }
+            let mut failed: HashSet<i32> = HashSet::new();
+            for id in to_set {
+                let ok = table
+                    .unit_ptr(id)
+                    .is_some_and(|ptr| sys::set_animation_member_with_loaded(ptr, true, false, None).is_ok());
+                if !ok {
+                    failed.insert(id);
                 }
             }
-            let mut ids = Vec::new();
-            for id in desired {
-                if let Ok(Some(ptr)) = self.game.unit_ptr(id) && sys::set_animation_member(ptr, true, false).is_ok() {
-                    ids.push(id);
-                }
-            }
+            let ids = if failed.is_empty() {
+                desired
+            } else {
+                desired.into_iter().filter(|id| !failed.contains(id)).collect()
+            };
             MEMBERSHIP.set(Some(Membership { key, ids }));
         }
 
@@ -270,90 +549,196 @@ mod live {
             let map = self.game.map()?;
             let view = self.game.view()?;
             let debug = self.game.debug_mode_bits()? & 8 != 0;
+            let table = self.game.unit_table()?;
+            let pending = sys::pending_unit_queue(self.game)?;
             let main = self.game.drawn_units()?;
-            let native = main.iter().map(|u| u.id).collect();
-            let extra = self.records(&map, &view, debug)?;
+            let native: HashSet<i32> = main.iter().map(|u| u.id).collect();
+            let mut flags_by_id = HashMap::new();
+            let (extra, _) = self.records_with_flags(&table, &map, &view, debug, &pending.tiles, &mut flags_by_id)?;
             let units = complete_units(main, extra, &view, (map.width, map.height), (map.wrap_x, map.wrap_y));
-            self.sync_membership(MapKey::of(&map, view.player_civ), &units, &native);
+            self.sync_membership(&table, MapKey::of(&map, view.player_civ), &units, &native, &flags_by_id);
             Ok(())
         }
 
-        fn prepare(&self, call: &advance_animations::Call) -> Result<Prepared, Civ3Error> {
+        fn prepare(&self, call: &advance_animations::Call, pending_tiles: &[(i32, i32)]) -> Result<Prepared, Civ3Error> {
             let game = self.game;
             let map = game.map()?;
             let view = game.view()?;
             let debug = game.debug_mode_bits()? & 8 != 0;
+            let table = game.unit_table()?;
             // These arrays exist only for this native invocation. No list
             // capacity or pointer in Animator is changed.
             if call.count > 0x10000 { return Err(Civ3Error::NoGame); }
             let native = Ptr32::<u32>::new(call.units).read_array(call.count as usize)?;
-            let main: Vec<_> = native.iter().filter_map(|&ptr| game.drawn_unit_at(ptr).ok()).collect();
+            let mut flags_by_id: HashMap<i32, DisplayFlags> = HashMap::new();
+            let mut main = Vec::with_capacity(native.len());
+            BULK_UNITS.with_borrow_mut(|bulk_out| {
+                game.read_units_bulk(&native, bulk_out);
+                for (u, flags) in bulk_out.iter().flatten().copied() {
+                    flags_by_id.insert(u.id, flags);
+                    main.push(u);
+                }
+            });
             let main_count = main.len();
-            let native_ids = main.iter().map(|u| u.id).collect();
-            let extra = self.records(&map, &view, debug)?;
+            let native_ids: HashSet<i32> = main.iter().map(|u| u.id).collect();
+            let (extra, active_tiles) = self.records_with_flags(&table, &map, &view, debug, pending_tiles, &mut flags_by_id)?;
             let units = complete_units(main, extra, &view, (map.width, map.height), (map.wrap_x, map.wrap_y));
-            let ids = units.iter().map(|u| u.id).collect();
-            let unit_ptrs = animation_objects(&native, units.iter().filter_map(|u| game.unit_ptr(u.id).ok().flatten()));
+
+            let rects = VIEW_RECTS.load();
+            let rect_slice: &[[i32; 4]] = rects.as_deref().map(Vec::as_slice).unwrap_or(&[]);
+            let pending_set: HashSet<(i32, i32)> = pending_tiles.iter().copied().collect();
+            let tick = ANIM_TICK.with(|t| {
+                let v = t.get();
+                t.set(v.wrapping_add(1));
+                v
+            });
+
+            let mut animated_indices = Vec::new();
+            let mut animated_ptrs = Vec::new();
+            for (idx, u) in units.iter().enumerate() {
+                let in_view = tile_in_any_view(
+                    (u.x, u.y),
+                    rect_slice,
+                    (map.width, map.height),
+                    (map.wrap_x, map.wrap_y),
+                    VIEW_MARGIN_TILES,
+                );
+                let is_native = native_ids.contains(&u.id);
+                let is_current = view.current_unit != 0 && u.native_address == view.current_unit;
+                let is_pending = pending_set.contains(&(u.x, u.y));
+                if should_animate_unit(u, in_view, is_native, is_current, is_pending, tick)
+                    && let Some(ptr) = table.unit_ptr(u.id).or((u.native_address != 0).then_some(u.native_address))
+                {
+                    animated_indices.push(idx);
+                    animated_ptrs.push(ptr);
+                }
+            }
+            let unit_ptrs = animation_objects(&native, animated_ptrs.iter().copied());
 
             let mut effect_header: [u32; 4] = Ptr32::new(call.effects).read()?;
             let (begin, end) = (effect_header[1], effect_header[2]);
             if end < begin || (end - begin) % 4 != 0 || (end - begin) / 4 > 0x10000 {
                 return Err(Civ3Error::NoGame);
             }
-            let native_effects = if begin == end { Vec::new() } else { Ptr32::<u32>::new(begin).read_array(((end - begin) / 4) as usize)? };
+            let native_effects = if begin == end {
+                Vec::new()
+            } else {
+                Ptr32::<u32>::new(begin).read_array(((end - begin) / 4) as usize)?
+            };
             let viewer = sys::effect_viewer(game, view.player_civ)?;
-            let extra_effects = sys::effect_animations(game)?.into_iter().filter(|e| {
-                let (x, y) = e.tile;
-                (0..map.width).contains(&x) && (0..map.height).contains(&y) && (x ^ y) & 1 == 0
-                    && game.tile_record(x, y).is_ok_and(|tile| sys::effect_tile_visible(&tile, viewer))
-            }).map(|e| e.animation);
+            let raw_effects = sys::effect_animations(game)?;
+            let extra_effects = sys::filter_visible_effects(game, &map, viewer, &raw_effects)?;
             let effect_ptrs = animation_objects(&native_effects, extra_effects);
             effect_header[1] = effect_ptrs.as_ptr() as usize as u32;
             effect_header[2] = effect_header[1] + effect_ptrs.len() as u32 * 4;
             effect_header[3] = effect_header[2];
-            self.sync_membership(MapKey::of(&map, view.player_civ), &units, &native_ids);
-            Ok(Prepared { key: MapKey::of(&map, view.player_civ), ids, unit_ptrs, effect_ptrs, effect_header, main_count })
+            let key = MapKey::of(&map, view.player_civ);
+            self.sync_membership(&table, key, &units, &native_ids, &flags_by_id);
+            let effect_count = effect_ptrs.len();
+            Ok(Prepared {
+                state: CaptureState {
+                    key,
+                    units,
+                    animated_indices,
+                    animated_ptrs,
+                    main_count,
+                    effect_count,
+                    active_tiles,
+                    current_unit_addr: view.current_unit,
+                },
+                unit_ptrs,
+                effect_ptrs,
+                effect_header,
+            })
         }
 
-        fn capture(&self, prepared: &Prepared) {
-            // Read *after* the original elapsed-time update, so the
-            // publisher receives current animation frames, not a frozen
-            // record copied by the viewport's earlier list builder.
+        fn capture(&self, mut state: CaptureState) {
+            // Re-read only the animated subset *after* the original elapsed-time
+            // update, so on-screen/moving units receive current animation frames
+            // while untouched off-screen units keep their microseconds-old bulk
+            // snapshot from `prepare()`.
             let current = self.game.map().ok().zip(self.game.view().ok());
-            let Some((map, view)) = current.filter(|(map, view)| MapKey::of(map, view.player_civ) == prepared.key) else {
+            let Some((map, view)) = current.filter(|(map, view)| MapKey::of(map, view.player_civ) == state.key) else {
                 CAPTURE.clear();
                 SELECTION.set(None);
+                MOVE_CACHE.with_borrow_mut(MovePointsCache::clear);
                 return;
             };
             let debug = self.game.debug_mode_bits().unwrap_or(0) & 8 != 0;
-            let units = prepared.ids.iter().filter_map(|&id| {
-                let ptr = self.game.unit_ptr(id).ok().flatten()?;
-                let mut unit = self.game.drawn_unit_at(ptr).ok()?;
-                if !self.allowed(ptr, &unit, &view, &map, debug) { return None; }
-                // This getter reads native movement rules and army members.
-                // C3X's entry redirection is retained by the checked handle.
-                // It runs after the original tick, on the game thread only.
-                sample_movement(&mut unit, |address| self.max_moves.call(address) as i32);
-                Some(unit)
-            }).collect();
+            let mut keep = vec![true; state.units.len()];
+            BULK_UNITS.with_borrow_mut(|bulk_out| {
+                self.game.read_units_bulk(&state.animated_ptrs, bulk_out);
+                for (i, &unit_idx) in state.animated_indices.iter().enumerate() {
+                    let expected_id = state.units[unit_idx].id;
+                    let ptr = state.animated_ptrs[i];
+                    if let Some((fresh, flags)) = bulk_out[i]
+                        && fresh.id == expected_id
+                        && self.allowed_from_flags(ptr, &fresh, flags, &view, &map, debug)
+                    {
+                        state.units[unit_idx] = fresh;
+                    } else {
+                        keep[unit_idx] = false;
+                    }
+                }
+            });
+            let mut units: Vec<DrawnUnit> = state
+                .units
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(u, ok)| ok.then_some(u))
+                .collect();
+
+            let active_set: HashSet<(i32, i32)> = state.active_tiles.iter().copied().collect();
+            let now = Instant::now();
+            MOVE_CACHE.with_borrow_mut(|cache| {
+                for unit in &mut units {
+                    let force = (state.current_unit_addr != 0 && unit.native_address == state.current_unit_addr)
+                        || unit.moving
+                        || active_set.contains(&(unit.x, unit.y));
+                    unit.max_move_points = cache.get_or_compute(
+                        state.key,
+                        unit,
+                        now,
+                        force,
+                        |address| self.max_moves.call(address) as i32,
+                    );
+                }
+                cache.prune_if_oversized(&units);
+            });
+
             let units = complete_units(Vec::new(), units, &view, (map.width, map.height), (map.wrap_x, map.wrap_y));
-            let capture = Capture { key: prepared.key, units, main_count: prepared.main_count };
+            let capture = Capture { key: state.key, units, main_count: state.main_count };
             let previous = CAPTURE.load();
             if previous.as_deref().map(|p| (p.key, p.main_count, p.units.len())) != Some((capture.key, capture.main_count, capture.units.len())) {
-                log::debug!("world units: {} in the game camera, {} visible across the map; {} effect animations", capture.main_count, capture.units.len(), prepared.effect_ptrs.len());
+                log::debug!(
+                    "world units: {} in the game camera, {} visible across the map ({} animated this tick); {} effect animations",
+                    capture.main_count,
+                    capture.units.len(),
+                    state.animated_ptrs.len(),
+                    state.effect_count,
+                );
             }
             CAPTURE.publish(capture);
         }
     }
 
-    struct Prepared {
+    struct CaptureState {
         key: MapKey,
-        ids: Vec<i32>,
+        units: Vec<DrawnUnit>,
+        animated_indices: Vec<usize>,
+        animated_ptrs: Vec<u32>,
+        main_count: usize,
+        effect_count: usize,
+        active_tiles: Vec<(i32, i32)>,
+        current_unit_addr: u32,
+    }
+
+    struct Prepared {
+        state: CaptureState,
         unit_ptrs: Vec<u32>,
         // Keeps the backing allocation alive through the original call.
         effect_ptrs: Vec<u32>,
         effect_header: [u32; 4],
-        main_count: usize,
     }
 
     /// Extend the game's one animation tick to the complete visible map.
@@ -375,30 +760,44 @@ mod live {
         let build_selector = std::sync::Arc::clone(&selector);
         let animator = game.addrs.main_screen_form + L::MAIN_SCREEN_FORM_ANIMATOR;
         let advance = advance_animations::install_at_start(sites.advance_animations.0, sites.advance_animations.1, move |call| {
+            crate::pin_game_thread();
             // Other callers can animate UI previews. They retain their own
             // arrays and timing; only the main map's invocation expands.
             if call.units != animator + L::ANIMATOR_UNITS || call.effects != animator + 0x18DC {
                 return call.original();
             }
-            note_frame(animator);
-            match selector.prepare(call) {
+            let pending = sys::pending_unit_queue(game).unwrap_or_default();
+            note_frame(pending.any_moving);
+            match selector.prepare(call, &pending.tiles) {
                 Ok(prepared) => {
+                    let Prepared { state, unit_ptrs, effect_ptrs, effect_header } = prepared;
                     advance_and_capture(call.seconds, |seconds| {
-                        call.original_with(call.images, seconds, prepared.unit_ptrs.as_ptr() as usize as u32,
-                            prepared.unit_ptrs.len() as u32, prepared.effect_header.as_ptr() as usize as u32);
-                    }, || selector.capture(&prepared));
+                        let _keep = &effect_ptrs;
+                        call.original_with(
+                            call.images,
+                            seconds,
+                            unit_ptrs.as_ptr() as usize as u32,
+                            unit_ptrs.len() as u32,
+                            effect_header.as_ptr() as usize as u32,
+                        );
+                    }, || selector.capture(state));
                 }
                 Err(error) => {
                     log::debug!("world animation selection: {error}");
                     CAPTURE.clear();
                     SELECTION.set(None);
+                    MOVE_CACHE.with_borrow_mut(MovePointsCache::clear);
                     call.original();
                 }
             }
         }).map_err(|err| e("world animation tick", err))?;
         let build = build_unit_list::install_at_start(sites.build_unit_list.0, sites.build_unit_list.1, move |call| {
+            crate::pin_game_thread();
             crate::native_camera::maintain(game);
-            build_selector.clear_membership();
+            // Do not clear all non-native Unit+0x24D flags before `call.original()`:
+            // `Animator::build_unit_list` only clears its small parked-camera list
+            // and marks units inside the parked rect without skipping already-marked
+            // units. `after_build()` diffs live `DisplayFlags.anim_member` once.
             call.original();
             // Membership, like frame capture, must not panic into the
             // generic hook fallback after the original already ran.
@@ -416,18 +815,14 @@ mod live {
         Ok(())
     }
 
-    /// One frame of the animator's (`crate::anim_steps`): a unit moves
-    /// while one in its queue of one-shot animations (+0x100C, count at
-    /// +0x180C) has its moving byte (+0x5D, set by the step loop 0x5BAB70).
-    fn note_frame(animator: u32) {
+    /// Records one animation frame for `crate::anim_steps` using the already-read
+    /// `any_moving` flag from `pending_unit_queue`.
+    fn note_frame(moving: bool) {
         thread_local! {
             static STEPS: RefCell<crate::anim_steps::Steps> = RefCell::new(Default::default());
             static EPOCH: Instant = Instant::now();
         }
         let now = EPOCH.with(|e| e.elapsed().as_nanos() as u64);
-        let count = Ptr32::<i32>::new(animator + 0x180C).read().unwrap_or(0).clamp(0, 16) as usize;
-        let moving = Ptr32::<u32>::new(animator + 0x100C).read_array(count).unwrap_or_default().into_iter()
-            .any(|unit| unit != 0 && Ptr32::<u8>::new(unit + 0x5D).read().is_ok_and(|b| b != 0));
         let at = crate::anim_steps::Sample { now, moving, cpu: inproc::process::thread_cpu_ns(), accesses: inproc::mem::thread_accesses() };
         if let Some(line) = STEPS.with_borrow_mut(|s| s.frame(at, inproc::hook_time::snapshot)) {
             log::info!("{line}");
@@ -661,5 +1056,85 @@ mod tests {
         let mut a=view(); a.tile_x.0=80; a.tile_y.0=40;
         let full=complete_units(vec![unit(1,90,40)],vec![unit(2,2,40),unit(3,90,2),unit(4,4,2)],&a,(100,60),(true,true));
         assert_eq!(ids(&full),vec![2,1,4,3]);
+    }
+
+    #[test]
+    fn move_points_cache_hits_invalidates_and_honors_force_and_ttl() {
+        let mut cache = MovePointsCache::default();
+        let key1 = MapKey { tiles: 0x1000, width: 100, height: 100, seed: 1, player: 1 };
+        let key2 = MapKey { seed: 2, ..key1 };
+        let t0 = Instant::now();
+        let u = unit(7, 10, 10);
+        let mut calls = 0;
+
+        // First call computes and caches.
+        assert_eq!(cache.get_or_compute(key1, &u, t0, false, |_| { calls += 1; 6 }), Some(6));
+        assert_eq!(calls, 1);
+        // Within TTL, returns cached value without invoking native getter.
+        assert_eq!(cache.get_or_compute(key1, &u, t0 + Duration::from_millis(200), false, |_| { calls += 1; 99 }), Some(6));
+        assert_eq!(calls, 1);
+        // `force_refresh` (selected / moving / active tile) always invokes native getter.
+        assert_eq!(cache.get_or_compute(key1, &u, t0 + Duration::from_millis(250), true, |_| { calls += 1; 9 }), Some(9));
+        assert_eq!(calls, 2);
+        // Past staggered TTL (1000 + id%500 ms), refreshes automatically.
+        assert_eq!(cache.get_or_compute(key1, &u, t0 + Duration::from_millis(1600), false, |_| { calls += 1; 12 }), Some(12));
+        assert_eq!(calls, 3);
+        // Identity change (e.g. unit upgraded type or army size changed) misses immediately.
+        let upgraded = DrawnUnit { unit_type: 5, ..u };
+        assert_eq!(cache.get_or_compute(key1, &upgraded, t0 + Duration::from_millis(1610), false, |_| { calls += 1; 15 }), Some(15));
+        assert_eq!(calls, 4);
+        // Map switch invalidates all entries.
+        assert_eq!(cache.get_or_compute(key2, &u, t0 + Duration::from_millis(1620), false, |_| { calls += 1; 3 }), Some(3));
+        assert_eq!(calls, 5);
+        // Oversized cache prunes dead units while preserving live entries.
+        for id in 100..500 {
+            let dead = unit(id, 2, 2);
+            cache.get_or_compute(key2, &dead, t0 + Duration::from_millis(1620), false, |_| 4);
+        }
+        assert!(cache.entries.len() > 300);
+        cache.prune_if_oversized(&[u]);
+        assert_eq!(cache.entries.len(), 1);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn viewport_scoping_keeps_visible_moving_and_active_units_at_full_rate() {
+        let size = (100, 60);
+        let rects = [[10, 30, 10, 20]];
+        // Empty rects => everything in-view (safe startup fallback).
+        assert!(tile_in_any_view((90, 50), &[], size, (false, false), VIEW_MARGIN_TILES));
+        // Inside rect and within ±4 tile margin.
+        assert!(tile_in_any_view((20, 14), &rects, size, (false, false), VIEW_MARGIN_TILES));
+        assert!(tile_in_any_view((6, 14), &rects, size, (false, false), VIEW_MARGIN_TILES));
+        assert!(!tile_in_any_view((5, 14), &rects, size, (false, false), VIEW_MARGIN_TILES));
+        // Wrap-X across seam: rect [98..104] expanded by 4 covers tile x=4.
+        assert!(tile_in_any_view((4, 14), &[[98, 102, 10, 20]], size, (true, false), VIEW_MARGIN_TILES));
+        assert!(!tile_in_any_view((4, 14), &[[98, 102, 10, 20]], size, (false, false), VIEW_MARGIN_TILES));
+
+        let idle_offscreen = unit(3, 80, 40);
+        let moving_offscreen = DrawnUnit { moving: true, ..idle_offscreen };
+        let fortifying_offscreen = DrawnUnit { animation: 4, ..idle_offscreen };
+        assert!(should_animate_unit(&moving_offscreen, false, false, false, false, 0));
+        assert!(should_animate_unit(&fortifying_offscreen, false, false, false, false, 0));
+        assert!(should_animate_unit(&idle_offscreen, true, false, false, false, 0));
+        assert!(should_animate_unit(&idle_offscreen, false, false, true, false, 0));
+        assert!(should_animate_unit(&idle_offscreen, false, false, false, true, 0));
+        // Off-screen idle unit animates only on its 1-in-16 rotating tick.
+        let active_ticks: Vec<u32> = (0..16).filter(|&t| should_animate_unit(&idle_offscreen, false, false, false, false, t)).collect();
+        assert_eq!(active_ticks, vec![3]);
+    }
+
+    #[test]
+    fn membership_diff_writes_zero_steady_state_flags_and_heals_cleared_units() {
+        let native = HashSet::from([1]);
+        // Steady state: 2 and 3 already have Unit+0x24D == 1 -> zero writes!
+        let (to_clear, to_set) = membership_diff(&[2, 3], &[2, 3], &native, |id| matches!(id, 2 | 3));
+        assert!(to_clear.is_empty());
+        assert!(to_set.is_empty());
+        // Unit 2 had its flag cleared by Civ3 leaving parked rect, 3 retired, 4 newly visible.
+        let (to_clear, to_set) = membership_diff(&[2, 3], &[2, 4], &native, |_| false);
+        assert_eq!(to_clear, vec![3]);
+        assert_eq!(to_set, vec![2, 4]);
     }
 }
